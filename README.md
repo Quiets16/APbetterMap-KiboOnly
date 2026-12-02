@@ -18,7 +18,7 @@
 
 ## 🚀 快速开始
 
-- **GitHub Releases**：[APbetterMap-KiboOnly-v1.0-win64.zip](https://github.com/Quiets16/APbetterMap-KiboOnly/releases)
+- **GitHub Releases**：[APbetterMap-KiboOnly-v1.0-win64.zip](https://github.com/Quiets16/APbetterMap-KiboOnly/releases/download/v1.0/APbetterMap-KiboOnly-v1.0-win64.zip)（[查看全部版本](https://github.com/Quiets16/APbetterMap-KiboOnly/releases)）
 - **中国移动云盘**：[点击下载](https://yun.139.com/shareweb/#/w/i/2yA8Y9zURZVbc)（`https://yun.139.com/shareweb/#/w/i/2yA8Y9zURZVbc`）
 
 解压到可写目录后双击 `APbetterMap-KiboOnly.exe`（游戏需窗口或无边框全屏；更新时直接覆盖原目录即可保留 `data/` 与 `config.json`）。
