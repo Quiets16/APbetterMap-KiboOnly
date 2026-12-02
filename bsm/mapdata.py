@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
+import zlib
 
 import cv2
 import numpy as np
@@ -50,28 +51,31 @@ def _decode_tile_bytes(data, source):
     return image
 
 
-def _get_pack_archive(pack_path):
+def _get_pack_archive_locked(pack_path):
+    """在持有 _PACK_LOCK 时获取并校验已打开的瓦片 ZipFile。"""
     key = Path(pack_path)
     try:
         st = key.stat()
     except OSError as error:
         raise OSError(f"无法读取瓦片包：{key}") from error
     stamp = (st.st_size, st.st_mtime_ns)
-    with _PACK_LOCK:
-        entry = _PACK_CACHE.get(key)
-        if entry is not None:
-            cached_stamp, archive, names = entry
-            if cached_stamp == stamp:
-                return archive, names
-            try:
-                archive.close()
-            except OSError:
-                pass
-            _PACK_CACHE.pop(key, None)
+    entry = _PACK_CACHE.get(key)
+    if entry is not None:
+        cached_stamp, archive, names = entry
+        if cached_stamp == stamp and getattr(archive, "fp", None) is not None:
+            return archive, names
+        try:
+            archive.close()
+        except OSError:
+            pass
+        _PACK_CACHE.pop(key, None)
+    try:
         archive = ZipFile(key, "r")
         names = frozenset(archive.namelist())
-        _PACK_CACHE[key] = (stamp, archive, names)
-        return archive, names
+    except (OSError, BadZipFile) as error:
+        raise OSError(f"无法读取瓦片包：{key}") from error
+    _PACK_CACHE[key] = (stamp, archive, names)
+    return archive, names
 
 
 def read_packed_tile(pack_path, x, y):
@@ -83,14 +87,22 @@ def read_packed_tile(pack_path, x, y):
 
 @lru_cache(maxsize=64)
 def _read_packed_tile(pack_path, x, y):
-    archive, names = _get_pack_archive(pack_path)
-    for ext in (".webp", ".png"):
-        member = f"{x}_{y}{ext}"
-        if member in names:
-            with _PACK_LOCK:
-                data = archive.read(member)
-            return _decode_tile_bytes(data, f"{pack_path}!{member}")
-    raise OSError(f"瓦片包中缺少瓦片：{pack_path}!{x}_{y}")
+    member = None
+    data = None
+    with _PACK_LOCK:
+        archive, names = _get_pack_archive_locked(pack_path)
+        for ext in (".webp", ".png"):
+            candidate = f"{x}_{y}{ext}"
+            if candidate in names:
+                member = candidate
+                try:
+                    data = archive.read(candidate)
+                except (OSError, BadZipFile, KeyError, ValueError, zlib.error) as error:
+                    raise OSError(f"无法读取瓦片包成员：{pack_path}!{candidate}") from error
+                break
+    if member is None:
+        raise OSError(f"瓦片包中缺少瓦片：{pack_path}!{x}_{y}")
+    return _decode_tile_bytes(data, f"{pack_path}!{member}")
 
 
 def read_tile(path):
@@ -146,10 +158,9 @@ def _tile_entries(root, region):
     return result
 
 
-def _pack_entries(pack_path):
-    archive, names = _get_pack_archive(pack_path)
+def _list_pack_entries(archive):
     by_coord = {}
-    for member in sorted(names):
+    for member in sorted(archive.namelist()):
         if "/" in member or "\\" in member:
             continue
         stem, ext = os.path.splitext(member)
@@ -163,7 +174,21 @@ def _pack_entries(pack_path):
         if -16 <= x < 16 and -16 <= y < 16:
             if (x, y) not in by_coord or ext == ".webp":
                 by_coord[(x, y)] = (x, y, member)
-    return archive, [by_coord[k] for k in sorted(by_coord)]
+    return [by_coord[k] for k in sorted(by_coord)]
+
+
+def _pack_signature(pack_path, st):
+    """基于包文件名、大小与目录 CRC 生成签名（不依赖解压后会变动的 mtime）。"""
+    try:
+        with ZipFile(pack_path, "r") as archive:
+            manifest = json.dumps(
+                [(info.filename, info.file_size, info.CRC) for info in archive.infolist()],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+    except (OSError, BadZipFile) as error:
+        raise OSError(f"无法读取瓦片包：{pack_path}") from error
+    return json.dumps([pack_path.name, st.st_size, zlib.crc32(manifest)]).encode("utf-8")
 
 
 def _tile_source(root, region):
@@ -254,7 +279,7 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
             continue
         if kind == "pack":
             st = source.stat()
-            signature = json.dumps([(source.name, st.st_size, st.st_mtime_ns)]).encode("utf-8")
+            signature = _pack_signature(source, st)
         else:
             signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in source]).encode("utf-8")
         stamp = cache / f"{region}.json"
@@ -275,25 +300,28 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
         any_valid = False
         complete = True
         if kind == "pack":
-            archive, entries = _pack_entries(source)
-            tile_count = len(entries)
-            for x, y, member in entries:
-                try:
-                    with _PACK_LOCK:
-                        raw = archive.read(member)
-                    tile = _decode_tile_bytes(raw, f"{source}!{member}")
-                except OSError:
-                    complete = False
-                    continue
-                any_valid = True
-                left, top = tile_pixel(x, y)
-                for factor in LEVELS:
-                    step = 256 // factor
-                    lx, ty = left // factor, top // factor
-                    canvases[factor][ty:ty + step, lx:lx + step] = cv2.resize(
-                        tile, (step, step), interpolation=cv2.INTER_AREA
-                    )
-                    coverages[factor][ty:ty + step, lx:lx + step] = 255
+            try:
+                with ZipFile(source, "r") as archive:
+                    entries = _list_pack_entries(archive)
+                    tile_count = len(entries)
+                    for x, y, member in entries:
+                        try:
+                            raw = archive.read(member)
+                            tile = _decode_tile_bytes(raw, f"{source}!{member}")
+                        except (OSError, BadZipFile, KeyError, zlib.error):
+                            complete = False
+                            continue
+                        any_valid = True
+                        left, top = tile_pixel(x, y)
+                        for factor in LEVELS:
+                            step = 256 // factor
+                            lx, ty = left // factor, top // factor
+                            canvases[factor][ty:ty + step, lx:lx + step] = cv2.resize(
+                                tile, (step, step), interpolation=cv2.INTER_AREA
+                            )
+                            coverages[factor][ty:ty + step, lx:lx + step] = 255
+            except (OSError, BadZipFile) as error:
+                raise OSError(f"无法读取瓦片包：{source}") from error
         else:
             tile_count = len(source)
             with ThreadPoolExecutor(max_workers=4) as pool:

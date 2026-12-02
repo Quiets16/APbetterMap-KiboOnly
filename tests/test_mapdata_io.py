@@ -98,6 +98,63 @@ class MapImageIOTests(unittest.TestCase):
         matcher = locator.Matcher({"xysg": d_xysg, "fls": d_fls})
         self.assertIsInstance(matcher.levels["fls"][2][0], np.ndarray)
 
+    def test_webp_zip_pack_survives_mtime_change_and_concurrent_clear_tiles(self):
+        import os
+        import threading
+
+        rng = np.random.default_rng(7)
+        for region in ("xysg", "fls", "xll"):
+            pack = self.root / "tiles" / f"{region}.zip"
+            with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
+                for idx in range(4):
+                    tex = rng.integers(20, 230, (256, 256, 3), dtype=np.uint8)
+                    ok, webp_bytes = cv2.imencode(".webp", tex, [int(cv2.IMWRITE_WEBP_QUALITY), 90])
+                    self.assertTrue(ok)
+                    zf.writestr(f"0_{idx}.webp", webp_bytes.tobytes())
+        shutil.rmtree(self.root / "tiles" / "xysg")
+        self.addCleanup(mapdata.clear_tiles)
+
+        # 并发 clear_tiles() 不得关闭 build_maps / read_packed_tile 使用中的 ZipFile
+        stop = threading.Event()
+        clear_errors = []
+
+        def hammer_clear():
+            while not stop.is_set():
+                try:
+                    mapdata.clear_tiles()
+                except Exception as exc:  # noqa: BLE001
+                    clear_errors.append(exc)
+
+        thread = threading.Thread(target=hammer_clear, daemon=True)
+        thread.start()
+        try:
+            built = mapdata.build_maps(self.root, regions=("xysg", "fls", "xll"))
+            self.assertEqual(built, ["xysg", "fls", "xll"])
+            data_xysg = mapdata.MapData("xysg", self.root / "cache", preload_d2=False)
+            for idx in range(4):
+                self.assertIsNotNone(data_xysg.read_raw_tile(0, idx))
+        finally:
+            stop.set()
+            thread.join(timeout=3)
+        self.assertEqual(clear_errors, [])
+
+        # 模拟解压发布包导致 .zip 文件时间戳变化：缓存签名仍命中且不触发重建
+        stamp = self.root / "cache" / "xysg.json"
+        cache_img, _ = mapdata.cache_paths(self.root / "cache", "xysg", 2)
+        before_mtime = cache_img.stat().st_mtime_ns
+        pack_xysg = self.root / "tiles" / "xysg.zip"
+        os.utime(pack_xysg, ns=(before_mtime + 5_000_000_000, before_mtime + 5_000_000_000))
+        with patch.object(mapdata, "_list_pack_entries", side_effect=AssertionError("不应重建缓存")):
+            self.assertEqual(mapdata.build_maps(self.root, regions=("xysg",)), ["xysg"])
+        self.assertEqual(cache_img.stat().st_mtime_ns, before_mtime)
+        self.assertTrue(stamp.is_file())
+
+    def test_corrupt_zip_pack_raises_oserror(self):
+        shutil.rmtree(self.root / "tiles" / "xysg")
+        (self.root / "tiles" / "xysg.zip").write_bytes(b"not-a-zip")
+        with self.assertRaises(OSError):
+            mapdata.build_maps(self.root, regions=("xysg",))
+
     def test_slim_poi_load_and_fallback(self):
         poi_dir = self.root / "poi"
         poi_dir.mkdir(parents=True, exist_ok=True)
