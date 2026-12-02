@@ -4,7 +4,7 @@ import sys
 from threading import Event
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bsm.assets import download_all
+from tools.fetch_common import download_all
 from bsm.mapdata import TILE_REGIONS
 
 

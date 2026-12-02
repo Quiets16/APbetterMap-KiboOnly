@@ -13,16 +13,10 @@ from bsm.store import UserStore
 
 class Worker:
     def __init__(self):
-        self.events, self.selection, self.stop = queue.SimpleQueue(), queue.SimpleQueue(), Event()
+        self.events, self.stop = queue.SimpleQueue(), Event()
 
     def drain(self):
         return iter(())
-
-    def start_asset_download(self):
-        return False
-
-    def cancel_asset_download(self):
-        pass
 
 
 class ToolbarTests(unittest.TestCase):
@@ -34,13 +28,14 @@ class ToolbarTests(unittest.TestCase):
                 with mock.patch.object(ui, "UserStore", lambda: UserStore(Path(directory) / "user.json")):
                     window = ui.MapWindow(root, {"region": "auto", "zoom": 1, "geometry": "1200x800+0+0",
                                                  "hz": 5}, Worker(), lambda *a, **k: None, None)
+                self.assertFalse(hasattr(window, "region_picker"))
                 top = window.sidebar_button.master
                 for width in (1200, 700, 400):  # 宽窗口一行、窄窗口多行都要检查
                     top.event_generate("<Configure>", width=width, height=40)
                     root.update_idletasks()
                     order = [str(w) for w in top.winfo_children()]  # 堆叠顺序：靠后的在上层
-                    for widget in (window.sidebar_button, window.region_picker, window.follow_button,
-                                   window.chip, window.overlay_button.master):
+                    for widget in (window.sidebar_button, window.follow_button,
+                                   window.tools, window.chip, window.win_controls):
                         container = widget.winfo_manager() and widget.pack_info()["in"]
                         self.assertGreater(order.index(str(widget)), order.index(str(container)),
                                            f"{widget} 被 {container} 盖住了（宽度 {width}）")

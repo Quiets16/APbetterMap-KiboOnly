@@ -48,11 +48,32 @@ class Fix:
 class Matcher:
     def __init__(self, maps, kind="gray"):
         self.kind = kind
-        self.levels = {
-            region: {d: (features(bgr, kind), cov, x, y)
-                     for d, (bgr, cov, x, y) in data.levels.items()}
-            for region, data in maps.items()
-        }
+        self.maps = maps
+        self._static_levels = {}
+        for region, data in maps.items():
+            if hasattr(data, "get_level_features"):
+                # 仅预先准备常驻的 d8 特征；d2 按需读取并在 LRU 淘汰时同步释放，避免全区常驻内存。
+                data.get_level_features(8, kind)
+            else:
+                self._static_levels[region] = {
+                    d: (features(bgr, kind), cov, x, y)
+                    for d, (bgr, cov, x, y) in data.levels.items()
+                }
+
+    @property
+    def levels(self):
+        return {region: self._region_levels(region) for region in self.maps}
+
+    def _region_levels(self, region):
+        if region in self._static_levels:
+            return self._static_levels[region]
+        data = self.maps[region]
+        return {d: data.get_level_features(d, self.kind) for d in (2, 8)}
+
+    def _level_data(self, region, factor):
+        if region in self._static_levels:
+            return self._static_levels[region][factor]
+        return self.maps[region].get_level_features(factor, self.kind)
 
     @staticmethod
     def template(frame, scale, factor, kind, radius=113):
@@ -74,7 +95,7 @@ class Matcher:
         return features(warped, kind), mask, half
 
     def peaks(self, region, factor, scale, template, around=None, count=1, distinct=44):
-        image, coverage, ox, oy = self.levels[region][factor]
+        image, coverage, ox, oy = self._level_data(region, factor)
         target, mask, half = template
         h, w = image.shape[:2]
         left = top = 0
@@ -128,18 +149,35 @@ class Matcher:
 
     def global_search(self, frame, scales, region=None, refine_scale=False):
         frame = normalized(frame)
-        regions = [region] if region in self.levels else list(self.levels) if not region else []
+        regions = [region] if region in self.maps else list(self.maps) if not region else []
         hits = []
         for scale in scales:
             template = self.template(frame, scale, 8, self.kind)
             for name in regions:
                 hits.extend(self.peaks(name, 8, scale, template, count=3))
+        candidates = self.distinct(hits, 6)
+        # 按区域分组精定位，把已驻留 d2 的区域排在前面，避免在同一轮搜索中反复淘汰并重载同一张 d2。
+        region_best = {}
+        for hit in candidates:
+            score = region_best.get(hit.region, -math.inf)
+            if hit.score > score:
+                region_best[hit.region] = hit.score
+        candidates.sort(
+            key=lambda hit: (
+                not getattr(self.maps.get(hit.region), "has_d2", False),
+                -region_best[hit.region],
+                -hit.score,
+            )
+        )
         refined = []
-        for hit in self.distinct(hits, 6):
-            ratios = (.94, 1, 1.06) if refine_scale else (1,)
+        ratios = (.94, 1, 1.06) if refine_scale else (1,)
+        tpl_cache = {}
+        for hit in candidates:
             for ratio in ratios:
                 scale = hit.scale * ratio
-                tpl = self.template(frame, scale, 2, self.kind)
+                tpl = tpl_cache.get(scale)
+                if tpl is None:
+                    tpl = tpl_cache[scale] = self.template(frame, scale, 2, self.kind)
                 refined.extend(self.peaks(hit.region, 2, scale, tpl, (hit.x, hit.y, 24)))
         return self.best(refined)
 
@@ -303,7 +341,9 @@ class Tracker:
                 self.lost_since = now
             elapsed = now - self.lost_since
             if elapsed <= 3 and now >= self.next_local:
-                self.next_local = now + .5
+                # Retry once on the next 5 Hz sample after a transient HUD interruption.
+                # Subsequent local retries keep the normal throttle and confidence checks.
+                self.next_local = now + (.18 if elapsed == 0 else .5)
                 hit = self.matcher.reacquire(frame, self.last_fix, 90 + 40 * elapsed)
                 # Require strong single-frame confidence outside the tracking radius.
                 if hit and hit.score >= STRONG_SCORE and hit.margin >= STRONG_MARGIN:

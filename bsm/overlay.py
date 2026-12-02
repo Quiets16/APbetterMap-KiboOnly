@@ -1,54 +1,87 @@
-"""Player-centered Windows overlay and physical-pixel placement."""
+"""Unified floating overlay Win32 controller, HUD positioning math, and mini handle."""
+from collections import deque
 import ctypes as c
-import math
 from ctypes import wintypes as w
 import logging
+import sys
 from time import perf_counter
 import tkinter as tk
 
-from PIL import Image, ImageTk
-
-from . import capture
-from .mapdata import REGIONS
-from .render import pin, player_marker, screen_point, viewport_image
+from . import capture, widgets
+from .hotkey import hotkey_hint
 from .theme import C
 
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
+APPWINDOW = 0x00040000
 NO_ACTIVATE_POS = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0004, 0x0020
+SWP_SHOWWINDOW = 0x0040
+GW_HWNDPREV = 3
+HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+HANDLE_ACTIONS = ("zoom_out", "zoom_in", "edit", "expand")
+HANDLE_WIDTH = 104
+HANDLE_HEIGHT = 24
 WARNING = "悬浮窗挡住了游戏小地图，请挪开或开启「对截屏隐身」"
 
 
-def draw_lines(image, strokes, center, zoom, width, height):
-    """把玩家画的线画进悬浮窗底图：深色描边 + 彩色主线 + 末端箭头。"""
-    from PIL import ImageDraw
-    draw = ImageDraw.Draw(image)
-    for stroke in strokes:
-        pts = [screen_point(x, y, center, zoom, width, height) for x, y in stroke["points"]]
-        if len(pts) < 2:
-            continue
-        draw.line(pts, fill="#10151F", width=6, joint="curve")
-        draw.line(pts, fill=stroke["color"], width=3, joint="curve")
-        (x1, y1), (x2, y2) = pts[-2], pts[-1]
-        angle = math.atan2(y2 - y1, x2 - x1)
-        head = [(x2 + 9 * math.cos(angle), y2 + 9 * math.sin(angle)),
-                (x2 + 7 * math.cos(angle + 2.4), y2 + 7 * math.sin(angle + 2.4)),
-                (x2 + 7 * math.cos(angle - 2.4), y2 + 7 * math.sin(angle - 2.4))]
-        draw.polygon(head, fill=stroke["color"], outline="#10151F")
+def needs_topmost_raise(hud_hwnd, handle_hwnd, game_hwnd, *, get_style, get_window_fn, max_steps=64):
+    """检查紧凑小窗或工具条是否失去置顶/被游戏遮挡/样式异常而需要重新置顶。"""
+    if not hud_hwnd or get_style is None or get_window_fn is None:
+        return False
+    hud_style = get_style(hud_hwnd, -20)
+    if not (hud_style & TOPMOST):
+        return True
+    if handle_hwnd:
+        h_style = get_style(handle_hwnd, -20)
+        if not (h_style & TOPMOST) or (h_style & TRANSPARENT) or not (h_style & NOACTIVATE):
+            return True
+
+    seen_handle = False
+    cur = hud_hwnd
+    visited = {cur}
+    for _ in range(max_steps):
+        cur = get_window_fn(cur, GW_HWNDPREV)
+        if not cur or cur in visited:
+            break
+        visited.add(cur)
+        if game_hwnd and cur == game_hwnd:
+            return True
+        if handle_hwnd and cur == handle_hwnd:
+            seen_handle = True
+
+    if handle_hwnd:
+        if not seen_handle:
+            return True
+        cur = handle_hwnd
+        visited = {cur}
+        for _ in range(max_steps):
+            cur = get_window_fn(cur, GW_HWNDPREV)
+            if not cur or cur in visited:
+                break
+            visited.add(cur)
+            if cur == hud_hwnd or (game_hwnd and cur == game_hwnd):
+                return True
+    return False
 
 
-def overlay_style(style, editing):
-    required = style | TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE
+def compact_style(style, editing):
+    required = (style | TOPMOST | LAYERED | NOACTIVATE | APPWINDOW) & ~TOOLWINDOW
     return required & ~TRANSPARENT if editing else required | TRANSPARENT
+
+
+def expanded_style(style, topmost=True):
+    required = (style | LAYERED | APPWINDOW) & ~(TRANSPARENT | NOACTIVATE | TOOLWINDOW)
+    return required | TOPMOST if topmost else required & ~TOPMOST
 
 
 def relative_to_screen(position, client):
     x, y, width, height = client
-    return x + round(position[0]*width), y + round(position[1]*height)
+    return x + round(position[0] * width), y + round(position[1] * height)
 
 
 def screen_to_relative(position, client):
     x, y, width, height = client
-    return (position[0]-x)/width, (position[1]-y)/height
+    return (position[0] - x) / width, (position[1] - y) / height
 
 
 def clamp_rect(rect, client):
@@ -56,8 +89,49 @@ def clamp_rect(rect, client):
     left, top, cw, ch = client
     width = min(cw, 600, max(160, width))
     height = min(ch, 600, max(160, height))
-    return (max(left, min(x, left+cw-width)), max(top, min(y, top+ch-height)),
+    return (max(left, min(x, left + cw - width)), max(top, min(y, top + ch - height)),
             width, height)
+
+
+def intersect_bounds(a, b):
+    """Return the intersection of (x, y, w, h) rectangles `a` and `b`, or `b` if disjoint."""
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[0] + a[2], b[0] + b[2])
+    y2 = min(a[1] + a[3], b[1] + b[3])
+    return (x1, y1, x2 - x1, y2 - y1) if x2 > x1 and y2 > y1 else b
+
+
+def resize_rect_edges(rect, edges, dx, dy, min_size=(160, 160), max_size=(600, 600), bounds=None):
+    """Resize a (x, y, w, h) rectangle from any combination of (left, right, top, bottom) edges."""
+    rx, ry, rw, rh = rect
+    left, right, top, bottom = edges
+    minw, minh = min_size
+    maxw, maxh = max_size
+    if right:
+        limit = min(maxw, bounds[0] + bounds[2] - rx) if bounds else maxw
+        nw = max(minw, min(limit, rw + dx))
+        nx = rx
+    elif left:
+        right_edge = rx + rw
+        limit = min(maxw, right_edge - bounds[0]) if bounds else maxw
+        nw = max(minw, min(limit, rw - dx))
+        nx = right_edge - nw
+    else:
+        nx, nw = rx, rw
+
+    if bottom:
+        limit = min(maxh, bounds[1] + bounds[3] - ry) if bounds else maxh
+        nh = max(minh, min(limit, rh + dy))
+        ny = ry
+    elif top:
+        bottom_edge = ry + rh
+        limit = min(maxh, bottom_edge - bounds[1]) if bounds else maxh
+        nh = max(minh, min(limit, rh - dy))
+        ny = bottom_edge - nh
+    else:
+        ny, nh = ry, rh
+    return clamp_rect((nx, ny, nw, nh), bounds) if bounds else (nx, ny, nw, nh)
 
 
 def intersects_roi(rect, roi, margin=12):
@@ -65,49 +139,46 @@ def intersects_roi(rect, roi, margin=12):
         return False
     x, y, width, height = rect
     left, top, rw, rh = roi
-    return (x < left+rw+margin and left-margin < x+width
-            and y < top+rh+margin and top-margin < y+height)
+    return (x < left + rw + margin and left - margin < x + width
+            and y < top + rh + margin and top - margin < y + height)
 
 
-class OverlayWindow:
-    def __init__(self, master, settings, changed):
-        self.master, self.settings, self.changed = master, settings, changed
-        self.editing = self.shown = False
-        self.preview = False  # 主窗口里打开了悬浮窗设置卡片：显示出来方便边看边调
-        self.lines = lambda region: ()  # 玩家画的线（由主窗口提供）
-        self.hwnd = self.window = self.rect = self.client = self.drag = None
-        self.failed = False
-        self.overlap = self.affinity_error = False
-        self.last_input = 0
-        self.drag_cursor = None
-        self.opacity = self.affinity = None
-        self.wheel_delta = 0
-        self.last_fix = None
-        self.draw_key = self.crop_key = self.chrome_key = None
-        self.next_draw = 0
-        self.toast = None
+def handle_rect(hud_rect, width=HANDLE_WIDTH, height=HANDLE_HEIGHT, margin=4):
+    """Anchor the mini 4-button HUD toolbar at the top-right corner of the compact HUD."""
+    hx, hy, hw, _ = hud_rect
+    return hx + max(0, hw - width - margin), hy + margin, width, height
+
+
+class HudHandle:
+    """Non-click-through mini bar docked to the compact HUD for zoom, move, and expand."""
+
+    def __init__(self, master):
+        self.master = master
+        self.window = self.canvas = self.hwnd = None
+        self.shown = self.editing = self.failed = False
+        self.hover = None
+        self.rect = self.opacity = self.affinity = None
+        self.affinity_error = False
+        self.get_style = self.set_style = self.position = self.set_affinity = self.cursor = None
+        self.mouse_handler = None
+        self._subclassed = []
+        self._remove_subclass = None
+        self.pending_actions = deque()
 
     def create(self):
         window = self.window = tk.Toplevel(self.master, takefocus=False)
         window.withdraw()
         window.overrideredirect(True)
-        window.title("APbetterMap · 悬浮小地图")
-        window.wm_attributes("-toolwindow", True, "-topmost", True, "-alpha", .85)
-        canvas = self.canvas = tk.Canvas(window, bg=C.CANVAS, highlightthickness=0, takefocus=False)
+        window.title("蓝原更好的地图 · 一网打尽 · 小窗工具条")
+        window.wm_attributes("-toolwindow", True, "-topmost", True, "-alpha", .88)
+        canvas = self.canvas = tk.Canvas(window, bg=C.PANEL, highlightthickness=1,
+                                         highlightbackground=C.BORDER, takefocus=False,
+                                         cursor="hand2", width=HANDLE_WIDTH, height=HANDLE_HEIGHT)
         canvas.pack(fill="both", expand=True)
-        self.map_item = canvas.create_image(0, 0, anchor="nw")
-        self.border = canvas.create_rectangle(0, 0, 0, 0, width=2)
-        self.status_bg = canvas.create_rectangle(0, 0, 0, 0, width=0)
-        self.status = canvas.create_text(0, 0, anchor="nw", font=("Microsoft YaHei UI", 9))
-        self.hint_bg = canvas.create_rectangle(0, 0, 0, 0, width=0)
-        self.hint = canvas.create_text(0, 0, anchor="sw", justify="left", font=("Microsoft YaHei UI", 9))
-        self.grip = canvas.create_line(0, 0, 0, 0, width=2)
+        canvas.bind("<Configure>", lambda _: self.paint())
+        canvas.bind("<Motion>", self._on_motion)
+        canvas.bind("<Leave>", lambda _: self._set_hover(None))
 
-        self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
-        self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
-                                             font=("Microsoft YaHei UI", 9))
-
-        # Tk_MapWindow creates the native wrapper and leaves it hidden in WithdrawnState.
         version = tk.TkVersion
         library = c.CDLL(f"tk{str(version).replace('.', '')}t.dll")
         bind = capture.bind
@@ -118,96 +189,453 @@ class OverlayWindow:
         interp = window.tk.interpaddr()
         token = find(interp, str(window).encode("utf-8"), main_window(interp))
         if not token:
-            raise RuntimeError("无法初始化悬浮窗")
+            raise RuntimeError("无法初始化迷你展开按钮")
         prepare(token)
         hwnd = int(window.wm_frame(), 0)
         if hwnd == window.winfo_id() or capture.visible(hwnd):
-            raise RuntimeError("无法创建隐藏的悬浮窗")
-        user = capture.user
-        self.get_style = bind(user, "GetWindowLongW", w.LONG, w.HWND, c.c_int)
-        self.set_style = bind(user, "SetWindowLongW", w.LONG, w.HWND, c.c_int, w.LONG)
-        self.position = bind(user, "SetWindowPos", w.BOOL, w.HWND, w.HWND, *([c.c_int]*4), w.UINT)
-        self.set_affinity = bind(user, "SetWindowDisplayAffinity", w.BOOL, w.HWND, w.DWORD)
-        self.cursor = bind(user, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
+            raise RuntimeError("无法创建隐藏的迷你展开按钮")
+        self.get_style = capture.get_window_long
+        self.set_style = capture.set_window_long
+        self.position = capture.set_window_pos
+        self.set_affinity = capture.set_display_affinity
+        self.cursor = capture.cursor_pos
         self.hwnd = hwnd
-        self.apply_style()
-        self.install_mouse_handler(window.winfo_id(), canvas.winfo_id())
-        self.apply_opacity()
+        # Never apply WS_EX_TRANSPARENT on the handle so mouse clicks always work.
+        style = self.get_style(hwnd, -20)
+        wanted = (style | TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE) & ~TRANSPARENT
+        self.set_style(hwnd, -20, wanted)
+        self._install_mouse_handler(window.winfo_id(), canvas.winfo_id())
+        self.paint()
 
-    def install_mouse_handler(self, *children):
-        # Handle presses before Tk's implicit pointer grab. Poll only during a local drag.
-        callback = c.WINFUNCTYPE(w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM, c.c_size_t, c.c_size_t)
-        bind = capture.bind
-        controls = c.WinDLL("comctl32")
-        subclass = bind(controls, "SetWindowSubclass", w.BOOL, w.HWND, callback, c.c_size_t, c.c_size_t)
-        default = bind(controls, "DefSubclassProc", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+    def _install_mouse_handler(self, *children):
+        self._remove_subclass = capture.remove_subclass
 
-        @callback
         def handler(hwnd, message, wp, lp, _id, _ref):
+            # Never invoke Tkinter/Tcl methods inside a Win32 subclass callback while Tcl_DoOneEvent
+            # may hold no Python thread state; enqueue pure-Python actions for the poll loop instead.
             if message == 0x21:  # WM_MOUSEACTIVATE
                 return 3  # MA_NOACTIVATE
             if message in (0x201, 0x203):  # WM_LBUTTONDOWN / WM_LBUTTONDBLCLK
-                if self.editing and self.shown and self.rect:
+                idx = None
+                count = len(HANDLE_ACTIONS)
+                if self.rect and self.cursor:
                     point = w.POINT()
                     if self.cursor(c.byref(point)):
-                        x, y, width, height = self.rect
-                        resize = point.x >= x+width-20 and point.y >= y+height-20
-                        self.drag = (point.x-x, point.y-y, width, height, resize)
-                        self.drag_cursor = (point.x, point.y)
-                        self.last_input = perf_counter()
+                        rx, ry, rw, rh = self.rect
+                        if rx <= point.x < rx + rw and ry <= point.y < ry + rh:
+                            idx = int((point.x - rx) * count // max(1, rw))
+                if idx is None:
+                    lx = c.c_short(lp & 0xFFFF).value
+                    w_ref = self.rect[2] if self.rect else HANDLE_WIDTH
+                    idx = int(lx * count // max(1, w_ref))
+                idx = max(0, min(count - 1, idx))
+                self.pending_actions.append(HANDLE_ACTIONS[idx])
                 return 0
-            if message == 0x20A:  # WM_MOUSEWHEEL
-                if self.editing and self.shown:
-                    self.wheel_delta += c.c_short(wp >> 16).value
-                    self.last_input = perf_counter()
+            if message in (0x202, 0x204, 0x205, 0x207):  # WM_LBUTTONUP / WM_RBUTTON* / WM_MBUTTONDOWN
                 return 0
-            # Keep Tk from taking an implicit grab for the other mouse buttons too.
-            if message in (0x204, 0x206, 0x207, 0x209, 0x20B, 0x20D):
-                return 1 if message in (0x20B, 0x20D) else 0
-            return default(hwnd, message, wp, lp)
+            return capture.def_subclass(hwnd, message, wp, lp)
 
-        self.mouse_handler = handler
-        for hwnd in (self.hwnd, *children):
-            if not subclass(hwnd, handler, 1, 0):
-                raise RuntimeError("无法初始化悬浮窗鼠标交互")
+        self.mouse_handler, self._subclassed = capture.install_subclass(handler, 2, self.hwnd, *children)
 
-    def apply_style(self):
-        wanted = overlay_style(self.get_style(self.hwnd, -20), self.editing)
-        self.set_style(self.hwnd, -20, wanted)
-        if self.get_style(self.hwnd, -20) != wanted:
-            raise RuntimeError("无法设置悬浮窗的窗口样式")
+    def drain_actions(self):
+        actions = []
+        while self.pending_actions:
+            actions.append(self.pending_actions.popleft())
+        return tuple(actions)
 
-    def apply_opacity(self):
-        opacity = self.settings["opacity"]
-        if self.opacity != opacity:
-            self.window.wm_attributes("-alpha", opacity)
-            self.opacity = opacity
+    def _on_motion(self, event):
+        if self.canvas is None:
+            return
+        w_cur = max(1, self.canvas.winfo_width())
+        idx = max(0, min(len(HANDLE_ACTIONS) - 1, int(event.x * len(HANDLE_ACTIONS) // w_cur)))
+        self._set_hover(idx)
 
-    def set_editing(self, editing, now):
-        self.editing = editing
-        self.last_input = now
-        if not editing:
-            self.drag = None
-            self.wheel_delta = 0
-        if self.hwnd:
-            self.apply_style()
-        self.changed()
+    def _set_hover(self, hovered):
+        if hovered != self.hover:
+            self.hover = hovered
+            self.paint()
+
+    def paint(self):
+        if self.canvas is None:
+            return
+        c_widget = self.canvas
+        w_cur = c_widget.winfo_width()
+        h_cur = c_widget.winfo_height()
+        width = w_cur if w_cur > 1 else (self.rect[2] if self.rect else HANDLE_WIDTH)
+        height = h_cur if h_cur > 1 else (self.rect[3] if self.rect else HANDLE_HEIGHT)
+        c_widget.configure(bg=C.PANEL, highlightbackground=C.ACCENT if self.editing else C.BORDER)
+        c_widget.delete("all")
+        glyphs = ("−", "+", "✓" if self.editing else "✥", "⤢")
+        count = len(glyphs)
+        cell_w = width / count
+        for i, glyph in enumerate(glyphs):
+            x1 = round(i * cell_w)
+            x2 = round((i + 1) * cell_w)
+            is_edit_on = self.editing and i == 2
+            is_hover = self.hover == i
+            if is_edit_on:
+                fill = C.ON_HOVER if is_hover else C.ON_FILL
+                fg = C.ON_TEXT
+            elif is_hover:
+                fill = C.HOVER
+                fg = C.ACCENT_TEXT
+            else:
+                fill = C.PANEL
+                fg = C.TEXT
+            c_widget.create_rectangle(x1, 0, x2, height, fill=fill, width=0)
+            if i > 0:
+                c_widget.create_line(x1, 3, x1, max(4, height - 3), fill=C.BORDER)
+            c_widget.create_text((x1 + x2) / 2, height / 2, text=glyph, fill=fg,
+                                 font=("Microsoft YaHei UI", 10, "bold"))
+
+    def ensure_topmost(self, force=False):
+        if not self.shown or not self.hwnd or not self.position:
+            return
+        if self.get_style and self.set_style:
+            style = self.get_style(self.hwnd, -20)
+            wanted = (style | TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE) & ~TRANSPARENT
+            if style != wanted:
+                self.set_style(self.hwnd, -20, wanted)
+        self.position(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | NO_ACTIVATE_POS | SWP_SHOWWINDOW)
+
+    def show_at(self, hud_rect, editing, opacity, exclude_capture, force_top=False):
+        if self.failed:
+            return
+        if not self.hwnd:
+            try:
+                self.create()
+            except (OSError, AttributeError, RuntimeError, tk.TclError):
+                logging.exception("初始化迷你展开按钮失败")
+                self.failed = True
+                if self.window is not None:
+                    self.window.destroy()
+                self.hwnd = self.window = self.canvas = None
+                return
+        scale = widgets.SCALE
+        w_px = min(max(80, hud_rect[2] - 8), round(HANDLE_WIDTH * scale))
+        h_px = round(HANDLE_HEIGHT * scale)
+        rect = handle_rect(hud_rect, width=w_px, height=h_px)
+        size_changed = self.rect is None or rect[2:] != self.rect[2:]
+        editing_changed = self.editing != editing
+        if editing_changed:
+            self.editing = editing
+        alpha = max(.65, min(1.0, float(opacity) + 0.08))
+        if self.opacity != alpha:
+            self.window.wm_attributes("-alpha", alpha)
+            self.opacity = alpha
+        if self.affinity != exclude_capture and self.set_affinity:
+            self.affinity = exclude_capture
+            self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if exclude_capture else 0)
+        if rect != self.rect or not self.shown or force_top:
+            if (force_top or not self.shown) and self.get_style and self.set_style:
+                style = self.get_style(self.hwnd, -20)
+                wanted = (style | TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE) & ~TRANSPARENT
+                if style != wanted:
+                    self.set_style(self.hwnd, -20, wanted)
+            if size_changed:
+                self.window.geometry(f"{rect[2]}x{rect[3]}")
+            if not self.position(self.hwnd, HWND_TOPMOST, *rect, NO_ACTIVATE_POS | SWP_SHOWWINDOW):
+                return
+            if not self.shown:
+                self.position(self.hwnd, HWND_TOPMOST, *rect, NO_ACTIVATE_POS)
+            self.rect = rect
+            self.shown = True
+        if size_changed or editing_changed:
+            self.paint()
 
     def hide(self):
-        if self.shown:
+        self.pending_actions.clear()
+        if self.shown and self.hwnd:
             capture.show_window(self.hwnd, 0)
-            self.shown = False
+        self.shown = False
+        self.hover = None
+        self.rect = None
+
+    def destroy(self):
+        self.hide()
+        if self._remove_subclass and self.mouse_handler:
+            for hwnd in self._subclassed:
+                try:
+                    self._remove_subclass(hwnd, self.mouse_handler, 2)
+                except OSError:
+                    pass
+        self._subclassed.clear()
+        if self.window is not None:
+            try:
+                self.window.destroy()
+            except tk.TclError:
+                pass
+        self.window = self.canvas = self.hwnd = None
+
+
+class FloatingController:
+    """Manages Win32 styles, click-through state, HUD positioning, and mini handle."""
+
+    def __init__(self, master, settings, changed, on_handle_action):
+        self.master = master
+        self.settings = settings
+        self.changed = changed
+        self.on_handle_action = on_handle_action
+        self.handle = HudHandle(master)
+        self.mode = "expanded"
+        self.editing = False
+        self.hwnd = None
+        self.rect = None
+        self.client = None
         self.drag = None
+        self.drag_cursor = None
         self.wheel_delta = 0
+        self.last_input = 0
+        self.overlap = False
+        self.affinity = None
+        self.affinity_error = False
+        self.opacity = None
+        self.hotkey_hint_until = 0
+        self.shown_game = None
+        self.minimized = False
+        self._last_foreground = None
+        self.get_style = self.set_style = self.position = self.set_affinity = self.cursor = None
+        self.mouse_handler = None
+
+    def attach(self, hwnd, *children):
+        if not hwnd or self.hwnd == hwnd:
+            return
+        self.hwnd = hwnd
+        self.get_style = capture.get_window_long
+        self.set_style = capture.set_window_long
+        self.position = capture.set_window_pos
+        self.set_affinity = capture.set_display_affinity
+        self.cursor = capture.cursor_pos
+        style = self.get_style(hwnd, -16)
+        if not style & 0x00020000:  # WS_MINIMIZEBOX：无边框窗口也能正常最小化到任务栏
+            self.set_style(hwnd, -16, style | 0x00020000)
+        targets = tuple(dict.fromkeys(t for t in (hwnd, *children) if t))
+        self._install_mouse_handler(*targets)
+
+    def _install_mouse_handler(self, *targets):
+        def handler(hwnd, message, wp, lp, _id, _ref):
+            if self.mode == "compact":
+                if message == 0x21:  # WM_MOUSEACTIVATE
+                    return 3  # MA_NOACTIVATE
+                if message in (0x201, 0x203):  # WM_LBUTTONDOWN / WM_LBUTTONDBLCLK
+                    if self.editing and self.rect and self.cursor:
+                        point = w.POINT()
+                        if self.cursor(c.byref(point)):
+                            x, y, width, height = self.rect
+                            edges = (
+                                point.x < x + 16,
+                                point.x >= x + width - 16,
+                                point.y < y + 16,
+                                point.y >= y + height - 16,
+                            )
+                            self.drag = (point.x, point.y, x, y, width, height, edges)
+                            self.drag_cursor = (point.x, point.y)
+                            self.last_input = perf_counter()
+                    return 0
+                if message == 0x20A:  # WM_MOUSEWHEEL
+                    if self.editing:
+                        self.wheel_delta += c.c_short(wp >> 16).value
+                        self.last_input = perf_counter()
+                    return 0
+                if message in (0x204, 0x206, 0x207, 0x209, 0x20B, 0x20D):
+                    return 1 if message in (0x20B, 0x20D) else 0
+            return capture.def_subclass(hwnd, message, wp, lp)
+
+        self.mouse_handler, _ = capture.install_subclass(handler, 1, *targets)
+
+    def apply_window_mode(self, mode, editing=False):
+        self.mode = mode
+        self.editing = editing and mode == "compact"
+        if not self.editing:
+            self.drag = None
+            self.wheel_delta = 0
+        self.apply_opacity()
+        self.apply_affinity()
+        want_topmost = True if mode == "compact" else bool(self.settings.get("expanded_topmost", True))
+        if self.master is not None:
+            try:
+                self.master.wm_attributes("-topmost", want_topmost)
+            except tk.TclError:
+                pass
+        if self.hwnd and self.get_style and self.set_style and self.position:
+            current = self.get_style(self.hwnd, -20)
+            if mode == "compact":
+                wanted = compact_style(current, self.editing)
+                insert_after = HWND_TOPMOST
+            else:
+                wanted = expanded_style(current, want_topmost)
+                insert_after = HWND_TOPMOST if want_topmost else HWND_NOTOPMOST
+            if current != wanted:
+                self.set_style(self.hwnd, -20, wanted)
+            self.position(self.hwnd, insert_after, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | NO_ACTIVATE_POS)
+        if mode == "compact":
+            if self.handle.shown and self.handle.hwnd:
+                self.handle.ensure_topmost(force=True)
+        else:
+            self.overlap = False
+            self.rect = None
+            self.handle.hide()
+
+    def ensure_topmost(self, game_hwnd=None, force=False):
+        if self.mode != "compact" or self.minimized or not self.hwnd or not self.position:
+            return False
+        handle_hwnd = self.handle.hwnd if (self.handle.shown and self.handle.hwnd) else None
+        if not force:
+            get_win = getattr(capture, "get_window", None)
+            if not needs_topmost_raise(
+                self.hwnd, handle_hwnd, game_hwnd,
+                get_style=self.get_style, get_window_fn=get_win,
+            ):
+                return False
+        if self.get_style and self.set_style:
+            cur = self.get_style(self.hwnd, -20)
+            wanted = compact_style(cur, self.editing)
+            if cur != wanted:
+                self.set_style(self.hwnd, -20, wanted)
+        self.position(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | NO_ACTIVATE_POS)
+        if self.handle.shown and self.handle.hwnd:
+            self.handle.ensure_topmost(force=True)
+        return True
+
+    def apply_opacity(self):
+        target = self.settings["opacity"] if self.mode == "compact" else 1.0
+        if self.opacity != target and self.master is not None:
+            try:
+                self.master.wm_attributes("-alpha", target)
+            except tk.TclError:
+                pass
+            self.opacity = target
+
+    def apply_affinity(self):
+        want = bool(self.settings.get("exclude_capture", False))
+        if self.hwnd and self.set_affinity and self.affinity != want:
+            self.affinity = want
+            self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if want else 0)
+
+    def poll_handle_actions(self):
+        for action in self.handle.drain_actions():
+            if self.on_handle_action is not None:
+                self.on_handle_action(action)
+
+    def set_editing(self, editing, now):
+        self.last_input = now
+        self.apply_window_mode("compact", editing=editing)
+        if self.rect:
+            self.handle.show_at(self.rect, self.editing, self.settings["opacity"],
+                                self.settings.get("exclude_capture", False), force_top=True)
+        self.changed()
+
+    def screen_bounds(self, point=None, rect=None):
+        """Return the (x, y, w, h) bounds of the monitor containing `point`/`rect` (never outside screen)."""
+        if sys.platform == "win32":
+            try:
+                if point is not None:
+                    px, py = int(point[0]), int(point[1])
+                    probe = w.RECT(px, py, px + 1, py + 1)
+                elif rect is not None:
+                    rx, ry, rw, rh = (int(v) for v in rect)
+                    probe = w.RECT(rx, ry, rx + max(1, rw), ry + max(1, rh))
+                else:
+                    probe = w.RECT(0, 0, 1, 1)
+                hmon = capture.monitor_from_rect(c.byref(probe), 2)  # MONITOR_DEFAULTTONEAREST
+                info = capture.MONITORINFO(cbSize=c.sizeof(capture.MONITORINFO))
+                if hmon and capture.get_monitor_info(hmon, c.byref(info)):
+                    mon = info.rcMonitor
+                    if mon.right > mon.left and mon.bottom > mon.top:
+                        return mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top
+            except (OSError, AttributeError):
+                pass
+        if self.master is not None:
+            try:
+                return 0, 0, max(1, self.master.winfo_screenwidth()), max(1, self.master.winfo_screenheight())
+            except tk.TclError:
+                pass
+        if sys.platform == "win32":
+            return 0, 0, max(1, capture.user.GetSystemMetrics(0)), max(1, capture.user.GetSystemMetrics(1))
+        return 0, 0, 1920, 1080
+
+    def compute_compact_rect(self, snapshot):
+        hwnd, previous_client, roi = snapshot
+        cfg = self.settings
+        client = capture.window_client(hwnd) if hwnd else None
+        self.client = client
+        w_val = min(600, max(160, cfg["w"] or 600))
+        h_val = min(600, max(160, cfg["h"] or 600))
+        if client:
+            screen = self.screen_bounds(rect=client)
+            rect = clamp_rect((*relative_to_screen((cfg["x"], cfg["y"]), screen), w_val, h_val), screen)
+            if roi and previous_client and previous_client[2:] == client[2:]:
+                roi = (roi[0] + client[0] - previous_client[0],
+                       roi[1] + client[1] - previous_client[1], *roi[2:])
+            else:
+                roi = None
+            self.overlap = intersects_roi(rect, roi) and (not cfg["exclude_capture"] or self.affinity_error)
+            return rect
+        self.overlap = False
+        dx, dy = cfg.get("desktop_x"), cfg.get("desktop_y")
+        probe_rect = None
+        if dx is not None and dy is not None:
+            probe_rect = (int(dx), int(dy), w_val, h_val)
+        elif self.master is not None:
+            try:
+                if self.master.winfo_width() > 1:
+                    probe_rect = (self.master.winfo_rootx(), self.master.winfo_rooty(),
+                                  self.master.winfo_width(), self.master.winfo_height())
+            except tk.TclError:
+                pass
+        bounds = self.screen_bounds(rect=probe_rect)
+        if dx is None:
+            dx = bounds[0] + max(0, bounds[2] - w_val)
+        if dy is None:
+            dy = bounds[1]
+        return clamp_rect((int(dx), int(dy), w_val, h_val), bounds)
+
+    def sync_compact_geometry(self, now, snapshot):
+        if self.mode != "compact":
+            return
+        hwnd = snapshot[0]
+        if hwnd != self.shown_game:
+            self.shown_game = hwnd
+            if hwnd:
+                self.hotkey_hint_until = now + 5
+        fg_changed = False
+        if sys.platform == "win32" and hasattr(capture, "foreground"):
+            fg = capture.foreground()
+            fg_changed = fg != self._last_foreground
+            self._last_foreground = fg
+        timed_out = False
+        if self.editing and now - self.last_input >= 60:
+            self.set_editing(False, now)
+            timed_out = True
+        self.edit_input(now)
+        self.apply_opacity()
+        self.apply_affinity()
+        rect = self.compute_compact_rect(snapshot)
+        moved = rect != self.rect
+        if moved:
+            self.rect = rect
+            if self.hwnd and self.position:
+                insert_after = HWND_TOPMOST
+                self.position(self.hwnd, insert_after, *rect, NO_ACTIVATE_POS)
+            elif self.master is not None:
+                self.master.geometry(f"{rect[2]}x{rect[3]}+{rect[0]}+{rect[1]}")
+        self.handle.show_at(rect, self.editing, self.settings["opacity"],
+                            self.settings.get("exclude_capture", False),
+                            force_top=(moved or timed_out or fg_changed))
+        if not moved:
+            self.ensure_topmost(hwnd, force=fg_changed)
 
     def edit_input(self, now):
         steps = int(self.wheel_delta / 120)
         if steps:
             self.wheel_delta -= steps * 120
-            self.settings["opacity"] = round(min(1, max(.3, self.settings["opacity"] + steps*.05)), 2)
+            self.settings["opacity"] = round(min(1, max(.3, self.settings["opacity"] + steps * .05)), 2)
             self.last_input = now
             self.changed()
-        if not self.drag:
+        if not self.drag or not self.cursor:
             return
         if not capture._key_state(1) & 0x8000:
             self.drag = None
@@ -218,170 +646,33 @@ class OverlayWindow:
         if self.drag_cursor != (point.x, point.y):
             self.drag_cursor = (point.x, point.y)
             self.last_input = now
-        ox, oy, width, height, resize = self.drag
-        if resize:
-            x, y = self.rect[:2]
-            left, top, cw, ch = self.client
-            x, y = min(max(x, left), left+max(0, cw-160)), min(max(y, top), top+max(0, ch-160))
-            rect = x, y, min(left+cw-x, point.x-x+width-ox), min(top+ch-y, point.y-y+height-oy)
+        x0, y0, rx0, ry0, width, height, edges = self.drag
+        dx, dy = point.x - x0, point.y - y0
+        bounds = self.screen_bounds(point=(point.x, point.y))
+        if any(edges):
+            rect = resize_rect_edges((rx0, ry0, width, height), edges, dx, dy, bounds=bounds)
         else:
-            rect = point.x-ox, point.y-oy, width, height
-        rect = clamp_rect(rect, self.client)
+            rect = clamp_rect((rx0 + dx, ry0 + dy, width, height), bounds)
         if rect != self.rect:
-            self.settings["x"], self.settings["y"] = screen_to_relative(rect[:2], self.client)
-            self.settings["w"], self.settings["h"] = (max(160, size) for size in rect[2:])
+            if self.client:
+                self.settings["x"], self.settings["y"] = screen_to_relative(rect[:2], bounds)
+            else:
+                self.settings["desktop_x"], self.settings["desktop_y"] = int(rect[0]), int(rect[1])
+            self.settings["w"], self.settings["h"] = (max(160, int(size)) for size in rect[2:])
             self.changed()
 
-    def update(self, now, snapshot, fix, heading, maps, pins, revision, sweep_mask=None):
-        hwnd, previous_client, roi = snapshot
-        if fix:
-            self.last_fix = (fix.region, (fix.x, fix.y), None if heading is None else round(heading/5) % 72)
-        if self.editing and now-self.last_input >= 60:
-            self.set_editing(False, now)
-        self.client = capture.window_client(hwnd) if hwnd and self.settings["enabled"] else None
-        if self.failed or not self.client:
-            self.overlap = False
-            self.hide()
-            return
-        show = self.editing or self.preview or capture.foreground() == hwnd
-        if not show:
-            self.hide()
-        else:
-            self.prepare_to_show()
-            if not self.hwnd:
-                return
-            self.edit_input(now)
-        cfg = self.settings
-        default_size = max(180, round(300*self.client[3]/1440))
-        rect = clamp_rect((*relative_to_screen((cfg["x"], cfg["y"]), self.client),
-                           cfg["w"] or default_size, cfg["h"] or default_size), self.client)
-        if roi and previous_client[2:] == self.client[2:]:
-            roi = (roi[0]+self.client[0]-previous_client[0],
-                   roi[1]+self.client[1]-previous_client[1], *roi[2:])
-        else:
-            roi = None
-        if self.hwnd and self.affinity != cfg["exclude_capture"]:
-            self.affinity = cfg["exclude_capture"]
-            self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if self.affinity else 0)
-        self.overlap = intersects_roi(rect, roi) and (not cfg["exclude_capture"] or self.affinity_error)
-        if not show:
-            return
-        self.apply_opacity()
-        if rect != self.rect or not self.shown:
-            if self.rect is None or rect[2:] != self.rect[2:]:
-                self.window.geometry(f"{rect[2]}x{rect[3]}")
-            first_show = not self.shown
-            before = capture.foreground() if first_show else None
-            if not self.position(self.hwnd, -1, *rect, NO_ACTIVATE_POS | 0x0040):
-                return
-            # Tk handles a native show as a state transition and may ignore its size.
-            if first_show:
-                self.position(self.hwnd, -1, *rect, NO_ACTIVATE_POS)
-                after = capture.foreground()
-                if before != after and after == self.hwnd:
-                    logging.error("显示悬浮窗时前台窗口发生变化")
-                if self.affinity and self.affinity_error:
-                    self.affinity_error = not self.set_affinity(self.hwnd, 0x11)
-                    self.overlap = intersects_roi(rect, roi) and self.affinity_error
-            self.rect, self.shown = rect, True
-        self.draw_chrome(*rect[2:], fix is None)
-        self.draw(now, *rect[2:], fix is None, maps, pins, revision, sweep_mask=sweep_mask)
+    def shortcut_reminder(self, now):
+        if self.mode == "compact" and (now < self.hotkey_hint_until or self.settings.get("hotkey_footer")):
+            return hotkey_hint(self.settings), now < self.hotkey_hint_until
+        return "", False
 
-        self.draw_toast(now, *rect[2:])
+    def minimize(self):
+        self.handle.hide()
+        self.minimized = True
+        if self.hwnd:
+            capture.show_window_async(self.hwnd, 6)  # SW_MINIMIZE（异步，避免重入 Tk 闪退）
 
-    def show_toast(self, message, deadline):
-        if self.shown:
-            self.toast = message, deadline
-
-    def draw_toast(self, now, width, height):
-        canvas = self.canvas
-        if self.toast and now < self.toast[1]:
-            canvas.coords(self.toast_text, width / 2, height / 2)
-            canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
-                                 fill=C.TEXT, state="normal")
-            left, top, right, bottom = canvas.bbox(self.toast_text)
-            canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
-            canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
-            canvas.tag_raise(self.toast_bg)
-            canvas.tag_raise(self.toast_text)
-        else:
-            self.toast = None
-            canvas.itemconfigure(self.toast_bg, state="hidden")
-            canvas.itemconfigure(self.toast_text, state="hidden")
-
-    def prepare_to_show(self):
-        if not self.hwnd:
-            try:
-                self.create()
-            except (OSError, AttributeError, RuntimeError, tk.TclError):
-                logging.exception("初始化悬浮窗失败")
-                self.failed = True
-                if self.window is not None:
-                    self.window.destroy()
-                self.hwnd = self.window = None
-
-    def draw_chrome(self, width, height, stale):
-        region = self.last_fix[0] if self.last_fix else None
-        key = width, height, region, stale, self.editing, self.overlap, C.name, self.settings["hotkey"]
-        if key == self.chrome_key:
-            return
-        self.chrome_key = key
-        canvas = self.canvas
-        canvas.configure(bg=C.CANVAS)
-        canvas.coords(self.border, 2, 2, width-2, height-2)
-        canvas.itemconfigure(self.border, outline=C.ACCENT if self.editing else C.BORDER,
-                             dash=(5, 4) if self.editing else ())
-        status = REGIONS.get(region, "")
-        status = " · ".join(filter(None, (status, "定位丢失" if stale and region else
-                                          "等待定位" if stale else "已定位")))
-        canvas.coords(self.status, 8, 6)
-        canvas.itemconfigure(self.status, text=status, fill=C.TEXT)
-        hint = ""
-        if self.editing:
-            hint = f"拖动调整 · 滚轮调透明度 · 再按 Ctrl+Alt+{self.settings['hotkey']} 或点「锁定」完成"
-        if self.overlap:
-            hint = "\n".join(filter(None, (hint, WARNING)))
-        canvas.coords(self.hint, 8, height-18)
-        canvas.itemconfigure(self.hint, text=hint, width=max(1, width-16), fill=C.ACCENT_TEXT)
-        canvas.coords(self.grip, width-18, height-5, width-5, height-18, width-5, height-5, width-18, height-5)
-        canvas.itemconfigure(self.grip, fill=C.ACCENT, state="normal" if self.editing else "hidden")
-        for label, background in ((self.status, self.status_bg), (self.hint, self.hint_bg)):
-            if canvas.itemcget(label, "text"):
-                x1, y1, x2, y2 = canvas.bbox(label)
-                canvas.coords(background, x1-3, y1-1, x2+3, y2+1)
-                canvas.itemconfigure(background, fill=C.PANEL, state="normal")
-            else:
-                canvas.itemconfigure(background, state="hidden")
-
-    def draw(self, now, width, height, stale, maps, pins, revision, sweep_mask=None):
-        region, center, heading = self.last_fix or (None, None, None)
-        data = maps.get(region)
-        zoom = self.settings["zoom"]
-        crop_key = (region, center, zoom, width, height, id(data), revision, C.name)
-        key = crop_key, heading, stale
-        if key == self.draw_key or now < self.next_draw:
-            return
-        if crop_key != self.crop_key:
-            self.base = Image.new("RGBA", (width, height), C.CANVAS)
-            if data is not None:
-                crop = viewport_image(data, center, zoom, width, height,
-                                      sweep_mask=sweep_mask, theme_name=C.name)
-                if crop:
-                    self.base.paste(crop[0], crop[1:])
-                draw_lines(self.base, self.lines(region), center, zoom, width, height)
-                points, done = pins(region, center, zoom, width, height)
-                for p in points:
-                    x, y = screen_point(p.x, p.y, center, zoom, width, height)
-                    icon = pin(p.category, p.id in done)
-                    self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
-            self.crop_key = crop_key
-        image = self.base.copy()
-        if center is not None:
-            marker = player_marker(heading)
-            image.alpha_composite(marker, ((width-marker.width)//2, (height-marker.height)//2))
-        if stale and center is not None:
-            image = Image.blend(image, Image.new("RGBA", image.size, C.CANVAS), .5)
-        self.photo = ImageTk.PhotoImage(image, master=self.window)
-        self.canvas.itemconfigure(self.map_item, image=self.photo)
-        self.draw_key = key
-        self.next_draw = now+.2
+    def restore(self):
+        self.minimized = False
+        if self.hwnd:
+            capture.show_window_async(self.hwnd, 9)  # SW_RESTORE

@@ -1,4 +1,4 @@
-﻿"""游戏窗口定位与只读抓屏。"""
+"""游戏窗口定位与只读抓屏。"""
 from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
@@ -9,8 +9,10 @@ import sys
 
 import numpy as np
 
-from .calibrate import clipped_roi, detect_minimap, pad_roi, plausible, roi_bounds, search_size
+from .calibrate import (calibrate_minimap, clipped_roi, pad_roi, plausible,
+                        prior_circle, prior_distance, roi_bounds, search_size)
 from .config import load, save_calibration
+from .mount import mount_roi
 
 REFERENCE_ROI = (40, 20, 350, 310)
 
@@ -52,6 +54,9 @@ if sys.platform == "win32":
     unhook = bind(user, "UnhookWindowsHookEx", w.BOOL, w.HHOOK)
     thread_id = bind(kernel, "GetCurrentThreadId", w.DWORD)
     show_window = bind(user, "ShowWindow", w.BOOL, w.HWND, c.c_int)
+    # 从 Tk 回调里改变 Tk 窗口的显示状态必须用异步版本：同步 ShowWindow 会立即重入 Tk 窗口过程，
+    # 在没有 Python 线程状态时触发 PyEval_RestoreThread 致命错误（进程直接退出）。
+    show_window_async = bind(user, "ShowWindowAsync", w.BOOL, w.HWND, c.c_int)
     set_foreground = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
     is_window = bind(user, "IsWindow", w.BOOL, w.HWND)
     _key_state = bind(user, "GetAsyncKeyState", c.c_short, c.c_int)
@@ -62,6 +67,36 @@ if sys.platform == "win32":
     close_handle = bind(kernel, "CloseHandle", w.BOOL, w.HANDLE)
     process_image = bind(kernel, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE,
                          w.DWORD, w.LPWSTR, c.POINTER(w.DWORD))
+    get_window_long = bind(user, "GetWindowLongW", w.LONG, w.HWND, c.c_int)
+    set_window_long = bind(user, "SetWindowLongW", w.LONG, w.HWND, c.c_int, w.LONG)
+    set_window_pos = bind(user, "SetWindowPos", w.BOOL, w.HWND, w.HWND, *([c.c_int] * 4), w.UINT)
+    set_display_affinity = bind(user, "SetWindowDisplayAffinity", w.BOOL, w.HWND, w.DWORD)
+    cursor_pos = bind(user, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
+
+    class MONITORINFO(c.Structure):
+        _fields_ = [
+            ("cbSize", w.DWORD),
+            ("rcMonitor", w.RECT),
+            ("rcWork", w.RECT),
+            ("dwFlags", w.DWORD),
+        ]
+
+    monitor_from_rect = bind(user, "MonitorFromRect", w.HMONITOR, c.POINTER(w.RECT), w.DWORD)
+    monitor_from_window = bind(user, "MonitorFromWindow", w.HMONITOR, w.HWND, w.DWORD)
+    get_monitor_info = bind(user, "GetMonitorInfoW", w.BOOL, w.HMONITOR, c.POINTER(MONITORINFO))
+    get_window = bind(user, "GetWindow", w.HWND, w.HWND, w.UINT)
+    _comctl32 = c.WinDLL("comctl32")
+    SUBCLASS_PROC = c.WINFUNCTYPE(w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM, c.c_size_t, c.c_size_t)
+    set_subclass = bind(_comctl32, "SetWindowSubclass", w.BOOL, w.HWND, SUBCLASS_PROC, c.c_size_t, c.c_size_t)
+    remove_subclass = bind(_comctl32, "RemoveWindowSubclass", w.BOOL, w.HWND, SUBCLASS_PROC, c.c_size_t)
+    def_subclass = bind(_comctl32, "DefSubclassProc", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+    dwm_set_window_attribute = bind(c.WinDLL("dwmapi"), "DwmSetWindowAttribute", w.LONG,
+                                    w.HWND, w.DWORD, c.c_void_p, w.DWORD)
+
+    def install_subclass(callback, subclass_id, *targets):
+        handler = SUBCLASS_PROC(callback)
+        installed = [hwnd for hwnd in targets if hwnd and set_subclass(hwnd, handler, subclass_id, 0)]
+        return handler, installed
 
 
 def configure_process():
@@ -160,9 +195,11 @@ class Capture:
         self.hwnd = None
         self.next_find = 0
         self.next_calibration = 0
-        self.invisible_since = None
+        self.last_good = 0
         self.client_key = None
         self.circle = None
+        self.check_cache = False
+        self.logged_calibration = None
         self._window_snapshot = (None, None, None)
         self.calibration = load()["calibration"]
 
@@ -174,39 +211,86 @@ class Capture:
         return self._window_snapshot
 
     def report(self, state, now):
-        if state != "小地图不可见" or foreground() != self.hwnd:
-            self.invisible_since = None
-        elif self.invisible_since is None:
-            self.invisible_since = now
+        if self.client_key is None:
+            return
+        if state == "已定位" or state.startswith("跟踪中"):
+            self.last_good = now
+        if state == "已定位" and self.circle is not None:
+            _, width, height = self.client_key
+            self._save_calibration(f"{width}x{height}")
+
+    def _save_calibration(self, size):
+        if self.calibration.get(size) == list(self.circle):
+            return
+        try:
+            save_calibration(size, self.circle)
+        except OSError:
+            logging.exception("保存小地图校准失败")
+        else:
+            self.calibration[size] = list(self.circle)
+
+    def _use_circle(self, size, circle, source):
+        self.circle = circle
+        previous = self.logged_calibration
+        if (previous is None or previous[:2] != (size, source)
+                or max(abs(a-b) for a, b in zip(previous[2], circle)) > 2):
+            logging.info("小地图校准: %s %s -> 中心(%.0f,%.0f) 半径%.0f", size, source, *circle)
+            self.logged_calibration = size, source, circle
 
     def _grab(self, roi):
         return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
 
-    def grab_client(self):
-        """在游戏窗口处于前台时截取完整客户区画面（供抓捕结算识别）。"""
+    def _foreground_client(self):
         if not self.hwnd or foreground() != self.hwnd:
             return None
-        client = window_client(self.hwnd)
+        return window_client(self.hwnd)
+
+    def grab_client(self):
+        """在游戏窗口处于前台时截取完整客户区画面（供抓捕结算识别）。"""
+        client = self._foreground_client()
         if client is None:
             return None
         left, top, width, height = client
         return self._grab(dict(left=left, top=top, width=width, height=height))
+
+    def grab_catch_panel(self):
+        """仅截取底部提示面板小区域（约整屏 14% 像素）预检是否可能处于抓捕结算界面。"""
+        client = self._foreground_client()
+        if client is None:
+            return None
+        left, top, width, height = client
+        if height < 120 or width < 200:
+            return None
+        x1, x2 = int(width * 0.20), int(width * 0.80)
+        y1, y2 = int(height * 0.68), int(height * 0.92)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return self._grab(dict(left=left + x1, top=top + y1, width=x2 - x1, height=y2 - y1))
+
+    def grab_mount_roi(self):
+        """仅截取右下角技能栏区域（供骑乘与冲刺冷却识别，避免整屏拷贝）。"""
+        client = self._foreground_client()
+        if client is None:
+            return None, None
+        left, top, width, height = client
+        roi = mount_roi(width, height)
+        if roi is None:
+            return None, None
+        rx, ry, rw, rh = roi
+        return self._grab(dict(left=left + rx, top=top + ry, width=rw, height=rh)), (width, height)
 
     def _calibrate(self, left, top, width, height, size):
         sw, sh = search_size(width, height)
         if min(sw, sh) < 20:
             return
         frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
-        detection = detect_minimap(frame, (width, height))
+        cached = self.circle if self.check_cache else None
+        detection, source = calibrate_minimap(frame, (width, height), cached)
+        self.check_cache = False
         if detection is not None:
-            self.circle = detection[:3]
-            if self.calibration.get(size) != list(self.circle):
-                self.calibration[size] = list(self.circle)
-                try:
-                    save_calibration(size, self.circle)
-                except OSError:
-                    logging.exception("保存小地图校准失败")
-            logging.info("小地图校准: %s -> 中心(%.0f,%.0f) 半径%.0f", size, *self.circle)
+            self._use_circle(size, detection[:3], source)
+            if prior_distance(self.circle, prior_circle(width, height)) <= .05:
+                self._save_calibration(size)
 
     def grab(self, now, calibrating=lambda: None):
         if now >= self.next_find:
@@ -222,7 +306,9 @@ class Capture:
         size = f"{width}x{height}"
         if key != self.client_key:
             self.client_key = key
-            self.invisible_since = None
+            self.last_good = now
+            self.check_cache = False
+            self.logged_calibration = None
             cached = self.calibration.get(size)
             self.circle = None
             if (isinstance(cached, list) and len(cached) == 3
@@ -230,8 +316,12 @@ class Capture:
                 x, y, r = cached
                 if plausible(x, y, r, height) and r <= x < width-r and r <= y < height-r:
                     self.circle = tuple(cached)
-        stale = self.invisible_since is not None and now-self.invisible_since > 5
-        if now >= self.next_calibration and (self.circle is None or stale) and foreground() == self.hwnd:
+                    self.check_cache = prior_distance(self.circle, prior_circle(width, height)) > .05
+                    if not self.check_cache:
+                        self._use_circle(size, self.circle, "cache")
+        stale = now-self.last_good > 6
+        if (now >= self.next_calibration and (self.circle is None or self.check_cache or stale)
+                and foreground() == self.hwnd):
             self.next_calibration = now + 3
             calibrating()
             self._calibrate(*client, size)

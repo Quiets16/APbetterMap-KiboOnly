@@ -14,7 +14,6 @@ from PIL import Image
 
 from bsm.lan import LanServer, is_local_ipv4
 from bsm.poi import Point
-from bsm.store import UserStore
 
 
 class LocalAddressTests(unittest.TestCase):
@@ -27,18 +26,6 @@ class LocalAddressTests(unittest.TestCase):
                         "0.0.0.0", "8.8.8.8", "::1", "::ffff:127.0.0.1", "broken"):
             with self.subTest(address=address):
                 self.assertFalse(is_local_ipv4(address))
-
-    def test_requested_completion_is_idempotent(self):
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "user.json"
-            store = UserStore(path)
-            self.assertEqual(store.data["lan"], {"enabled": False, "port": 8765})
-            self.assertTrue(store.set_done("xysg", "one", True))
-            self.assertFalse(store.set_done("xysg", "one", True))
-            store.save()
-            self.assertEqual(UserStore(path).done("xysg"), {"one"})
-            self.assertFalse(store.toggle("xysg", "one"))
-            self.assertEqual(UserStore(path).done("xysg"), set())
 
 
 class LanTests(unittest.TestCase):
@@ -56,17 +43,17 @@ class LanTests(unittest.TestCase):
         maps = {"xysg": FakeMap()}
         self.server = LanServer(lambda: maps, root / "lan.json")
         self.server.publish_state(dict(region="xysg", fix=True, x=25, y=50, trail=[(20, 49)]))
-        self.points = [Point("one", "宝箱一", "宝箱", 25, 50),
-                       Point("two", "隐藏传送点", "传送点", 26, 50),
-                       Point("three", "已完成", "宝箱", 27, 50)]
+        self.points = [Point("one", "奇波一", "可捕捉奇波", 25, 50),
+                       Point("two", "首领一", "地区首领", 26, 50),
+                       Point("three", "奇波蛋一", "奇波蛋", 27, 50)]
         self.publish()
         self.server.start(port=0, host="127.0.0.1")
         self.addCleanup(self.server.stop)
         self.base = f"http://127.0.0.1:{self.server.port}"
         self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
 
-    def publish(self, hide=False):
-        self.server.publish_pois("xysg", self.points, {"传送点": False}, {"three"}, hide)
+    def publish(self, points=None):
+        self.server.publish_pois("xysg", self.points if points is None else points)
 
     def request(self, path, *, data=None, headers=None):
         request = Request(self.base + path, data=data, headers=headers or {})
@@ -75,7 +62,11 @@ class LanTests(unittest.TestCase):
     def login(self):
         with self.request("/?k=" + self.server.token) as response:
             self.assertIn("HttpOnly; SameSite=Strict", response.headers["Set-Cookie"])
-            self.assertIn(b"EventSource", response.read())
+            html = response.read().decode("utf-8")
+            self.assertIn("EventSource", html)
+            self.assertIn('id="sweepBtn"', html)
+            self.assertNotIn('id="done"', html)
+            self.assertNotIn("/api/done", html)
 
     def assert_status(self, code, path, **options):
         with self.assertRaises(HTTPError) as caught:
@@ -98,15 +89,17 @@ class LanTests(unittest.TestCase):
         self.login()
         with self.request("/api/pois?region=xysg") as response:
             first = json.load(response)
-        self.assertEqual({p["id"]: p["done"] for p in first["points"]}, {"one": False, "three": True})
-        for key in (first["categories"]["宝箱"]["icon"], "done"):
-            with self.request(f"/icons/{key}.png") as response:
-                self.assertTrue(response.read().startswith(b"\x89PNG"))
-        self.publish(hide=True)
+        self.assertEqual([p["id"] for p in first["points"]], ["two", "one", "three"])
+        self.assertTrue(all("done" not in p for p in first["points"]))
+        icon_key = first["categories"]["可捕捉奇波"]["icon"]
+        with self.request(f"/icons/{icon_key}.png") as response:
+            self.assertTrue(response.read().startswith(b"\x89PNG"))
+        self.assert_status(404, "/icons/done.png")
+        self.publish([])
         with self.request("/api/pois?region=xysg") as response:
             second = json.load(response)
         self.assertGreater(second["version"], first["version"])
-        self.assertEqual([p["id"] for p in second["points"]], ["one"])
+        self.assertEqual(second["points"], [])
 
     def test_tiles_and_traversal(self):
         self.login()
@@ -122,17 +115,17 @@ class LanTests(unittest.TestCase):
         self.assert_status(404, "/tiles/xysg/0/../../data/lan.json")
         self.assert_status(404, "/icons/%2e%2e%2fdata%2flan.json")
 
-    def test_done_payload_and_limit(self):
+    def test_done_endpoint_removed_and_sweep_post_limits(self):
         self.login()
         headers = {"Content-Type": "application/json"}
-        data = b'{"region":"xysg","id":"one","done":true}'
-        with self.request("/api/done", data=data, headers=headers) as response:
+        self.assert_status(404, "/api/done", data=b'{"region":"xysg","id":"one","done":true}', headers=headers)
+        data = b'{"region":"xysg","action":"toggle"}'
+        with self.request("/api/sweep", data=data, headers=headers) as response:
             self.assertEqual(response.status, 202)
-        self.assertEqual(self.server.next_action(), ("xysg", "one", True))
-        self.assert_status(413, "/api/done", data=b" " * 4097, headers=headers)
-        self.assert_status(400, "/api/done", data=data.replace(b"true", b"1"), headers=headers)
-        self.assert_status(404, "/api/done", data=data.replace(b'"one"', b'"two"'), headers=headers)
-        self.assert_status(415, "/api/done", data=data)
+        self.assertEqual(self.server.next_sweep_action(), ("xysg", "toggle"))
+        self.assert_status(413, "/api/sweep", data=b" " * 4097, headers=headers)
+        self.assert_status(400, "/api/sweep", data=b'{"region":"xysg","action":"bad"}', headers=headers)
+        self.assert_status(415, "/api/sweep", data=data)
 
     def test_sse_sends_state_and_poi_revision(self):
         self.login()
@@ -144,7 +137,7 @@ class LanTests(unittest.TestCase):
             self.assertEqual(response.readline(), b"event: pois\n")
             version = int(response.readline()[6:])
             self.assertEqual(response.readline(), b"\n")
-            self.publish(hide=True)
+            self.publish([])
             self.assertEqual(response.readline(), b"event: pois\n")
             self.assertGreater(int(response.readline()[6:]), version)
 

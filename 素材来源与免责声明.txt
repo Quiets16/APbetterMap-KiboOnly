@@ -1,0 +1,14 @@
+﻿蓝原更好的地图 · 一网打尽（APbetterMap-KiboOnly）—— 附带地图素材的来源与免责声明
+
+本项目基于开源项目「蓝原更好的地图 APbetterMap」（https://github.com/KaCarl19/APbetterMap）二次开发，专注大世界奇波扫图与特殊奇波刷取；如需完整大地图功能，请前往原仓库 https://github.com/KaCarl19/APbetterMap 下载。
+本压缩包附带的地图素材均来自第三方，版权归原作者所有，本项目未获得其授权：
+- maps/tiles/  大地图底图瓦片：B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（wiki.biligame.com/ap；与星原档案室互动地图所用底图相同）
+- maps/poi/    互动地图点位数据与图标：星原档案室 互动地图（promilia.wiki）
+- maps/native/ 夏露露村底图：星原档案室 互动地图（promilia.wiki）
+- 内置奇波扫图路线矢量数据（新芽山谷全图 / 极简 / 幻蝶×影蝠定向，弗利斯城邦全图 / 极简）：依据 B 站攻略作者「故障杭州人」视频《蓝色星原》闪光/异色奇波刷新扫图路线一图流（https://www.bilibili.com/video/BV1Db1rzeEpw/）绘制为程序内矢量坐标（本软件不附带原始攻略图片）
+- 地图美术、图标原画等游戏内容版权归《蓝色星原：旅谣》开发商积咪网络、发行商蛮啾网络所有
+
+附带这些素材，是为了避免每位用户都去原站重复抓取、给原站服务器带来压力。
+素材仅供个人非商业使用，请勿二次分发或用于商业用途。
+本项目为玩家个人制作的非官方工具，与游戏官方及上述站点均无关联。
+如权利人认为不妥，请在 https://github.com/Quiets16/APbetterMap-KiboOnly/issues 联系，我们会及时删除相关素材。

@@ -14,7 +14,7 @@ from bsm.store import UserStore
 
 class Worker:
     def __init__(self):
-        self.events, self.selection, self.stop = queue.SimpleQueue(), queue.SimpleQueue(), Event()
+        self.events, self.stop = queue.SimpleQueue(), Event()
 
     def drain(self):
         while True:

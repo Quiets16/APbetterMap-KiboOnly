@@ -8,7 +8,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from bsm.calibrate import crop_roi, detect_minimap, roi_bounds, search_size
+from bsm.calibrate import crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
 from bsm.capture import Capture, capture_roi
 from bsm import config
 from bsm.mapdata import read_image
@@ -59,6 +59,7 @@ class CalibrationTests(unittest.TestCase):
     def tearDownClass(cls):
         cv2.setNumThreads(cls.threads)
 
+    @unittest.skipUnless((SAMPLES / "hud_topleft_2560.png").is_file(), "缺少本地截图样本")
     def test_detection(self):
         for case, detected, expected, _ in measure_cases():
             with self.subTest(case=case):
@@ -69,6 +70,54 @@ class CalibrationTests(unittest.TestCase):
                 if case == (2560, 1440, 1):
                     self.assertEqual(roi_bounds(*detected[:3]), (40, 20, 350, 310))
 
+    def test_prior_layout(self):
+        for size, expected in (((1280, 720), (96.2, 82.2, 61.5)),
+                               ((1920, 1080), (144.6, 123.6, 92.3)),
+                               ((2560, 1440), (193, 165, 123)),
+                               ((800, 600), (59.9, 51.2, 38.4))):
+            with self.subTest(size=size):
+                np.testing.assert_allclose(prior_circle(*size), expected, atol=.4)
+
+    @unittest.skipUnless((SAMPLES / "hud_topleft_2560.png").is_file(), "缺少本地截图样本")
+    def test_live_samples_use_prior_without_hough(self):
+        files = ["hud_topleft_2560.png", *(f"calib_fail_2560_{i}.png" for i in range(3))]
+        for name in files:
+            with self.subTest(name=name), patch("bsm.calibrate._detect_hough") as hough:
+                circle = detect_minimap(read_image(SAMPLES / name), (2560, 1440))
+                np.testing.assert_allclose(circle[:3], REFERENCE, atol=3)
+                hough.assert_not_called()
+
+    @unittest.skipUnless((SAMPLES / "calib_fail_2560_2.png").is_file(), "缺少本地截图样本")
+    def test_divergent_invisible_cache_is_replaced_on_first_frame(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(config, "PATH", Path(directory) / "config.json"),
+              patch("mss.mss"), patch("bsm.capture.find_game", return_value=17),
+              patch("bsm.capture.window_client", return_value=(0, 0, 2560, 1440)),
+              patch("bsm.capture.foreground", return_value=17, create=True),
+              patch("bsm.capture.window_from_point", create=True),
+              patch("bsm.capture.ancestor", return_value=17, create=True)):
+            config.save_calibration("2560x1440", (108.7, 332.4, 53.3))
+            source = Capture()
+            source._grab = lambda roi: read_image(SAMPLES / "calib_fail_2560_2.png")
+            source.grab(0)
+            np.testing.assert_allclose(source.circle, REFERENCE, atol=3)
+            self.assertEqual(config.load()["calibration"]["2560x1440"], list(source.circle))
+
+    def test_hough_circle_requires_confirmed_fix_before_saving(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(config, "PATH", Path(directory) / "config.json"),
+              patch("mss.mss"), patch.object(Capture, "_grab"),
+              patch("bsm.capture.calibrate_minimap", return_value=((260, 165, 123, 10), "hough"))):
+            source = Capture()
+            source.client_key = 17, 2560, 1440
+            source._calibrate(0, 0, 2560, 1440, "2560x1440")
+            for state in ("搜索中", "小地图不可见", "跟踪中(弱)"):
+                source.report(state, 1)
+                self.assertEqual(config.load()["calibration"], {})
+            source.report("已定位", 2)
+            self.assertEqual(config.load()["calibration"], {"2560x1440": [260, 165, 123]})
+
+    @unittest.skipUnless((SAMPLES / "seq5" / "0594.png").is_file(), "缺少本地截图样本")
     def test_cutscenes(self):
         w, h = 2560, 1440
         frame = np.full((h, w, 3), 12, dtype=np.uint8)
@@ -78,6 +127,7 @@ class CalibrationTests(unittest.TestCase):
                 frame[20:310, 40:350] = image
                 self.assertIsNone(detect_minimap(frame))
 
+    @unittest.skipUnless((SAMPLES / "hud_topleft_2560.png").is_file(), "缺少本地截图样本")
     def test_dim_and_bright_low_contrast_crops(self):
         hud = read_image(SAMPLES / "hud_topleft_2560.png")
         for bias in (0, 130):
@@ -105,6 +155,7 @@ class CalibrationTests(unittest.TestCase):
                                  {"2560x1440": [190, 160, 120], "1280x720": [96, 82, 61]})
                 self.assertEqual(config.load()["zoom"], 2)
 
+    @unittest.skipUnless((SAMPLES / "hud_topleft_2560.png").is_file(), "缺少本地截图样本")
     def test_shifted_hud_in_partial_capture(self):
         w, h = 1920, 1080
         frame, expected = synthetic_hud(read_image(SAMPLES / "hud_topleft_2560.png"), w, h, 1)
@@ -147,7 +198,8 @@ class CalibrationTests(unittest.TestCase):
             client.return_value = (400, 200, 2560, 1440)
             source.grab(1)
             grab.assert_called_with(dict(left=440, top=220, width=310, height=290))
-            source.report("小地图不可见", 1)
+            for now, state in enumerate(("小地图不可见", "搜索中") * 3, 1):
+                source.report(state, now)
             source.grab(6)
             calibrate.assert_not_called()
             focus.return_value = 18
@@ -155,13 +207,13 @@ class CalibrationTests(unittest.TestCase):
             calibrate.assert_not_called()
             source.report("小地图不可见", 7)
             focus.return_value = 17
-            source.report("小地图不可见", 8)
-            source.grab(14)
+            source.report("搜索中", 8)
+            source.grab(8)
             calibrate.assert_called_once_with(400, 200, 2560, 1440, "2560x1440")
             client.return_value = (400, 200, 1920, 1080)
-            source.grab(15)
+            source.grab(9)
             self.assertEqual(calibrate.call_count, 1)
-            source.grab(17)
+            source.grab(11)
             calibrate.assert_called_with(400, 200, 1920, 1080, "1920x1080")
 
 

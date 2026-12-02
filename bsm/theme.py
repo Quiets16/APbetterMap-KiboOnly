@@ -8,6 +8,8 @@ from ctypes import wintypes as w
 from types import SimpleNamespace
 from tkinter import ttk
 
+from . import capture
+
 PALETTES = {
     "dark": {
         "PANEL": "#1B2331", "TEXT": "#E8ECF3", "MUTED": "#9AA8BC", "ACCENT": "#EBC57A",
@@ -20,7 +22,7 @@ PALETTES = {
         "THUMB": "#3B4859", "THUMB_ACTIVE": "#6A7C94", "HINT": "#6E7B8F", "OK_RING": "#2C5E4C",
         "SCALE_BG": (17, 25, 37, 220), "SCALE_TEXT": "#EBEEF5",
         "GROUPS": {"传送": "#80B9F1", "收集": "#EBC57A", "玩法": "#C1A7F8", "生物": "#F0A0C8",
-                   "首领": "#F39B91", "任务": "#D5BB9C", "我的": "#8DD6C8"},
+                   "首领": "#F39B91", "任务": "#D5BB9C"},
     },
     "light": {
         "PANEL": "#F3F5F9", "TEXT": "#1D2533", "MUTED": "#5B687C", "ACCENT": "#C08A2B",
@@ -33,7 +35,7 @@ PALETTES = {
         "THUMB": "#C5CEDA", "THUMB_ACTIVE": "#93A1B5", "HINT": "#98A3B3", "OK_RING": "#BFE6D6",
         "SCALE_BG": (255, 255, 255, 228), "SCALE_TEXT": "#1D2533",
         "GROUPS": {"传送": "#2F6FB0", "收集": "#A57414", "玩法": "#6C4BC2", "生物": "#B23F78",
-                   "首领": "#C0392B", "任务": "#8A6A45", "我的": "#23877A"},
+                   "首领": "#C0392B", "任务": "#8A6A45"},
     },
 }
 
@@ -76,7 +78,7 @@ def recolor(widget, mapping):
                     value = str(widget.itemcget(item, option)).lower()
                 except Exception:  # noqa: BLE001 — 图片元素没有 fill/outline
                     continue
-                if value in mapping:
+                if value in mapping and "fixed-color" not in widget.gettags(item):
                     widget.itemconfigure(item, **{option: mapping[value]})
     paint = getattr(widget, "paint", None)
     if callable(paint):
@@ -86,21 +88,15 @@ def recolor(widget, mapping):
 
 
 def dark_title(hwnd, enabled=True):
-    set_attribute = c.windll.dwmapi.DwmSetWindowAttribute
-    set_attribute.argtypes = (w.HWND, w.DWORD, c.c_void_p, w.DWORD)
     value = w.BOOL(bool(enabled))
-    if set_attribute(hwnd, 20, c.byref(value), c.sizeof(value)):
-        set_attribute(hwnd, 19, c.byref(value), c.sizeof(value))
+    if capture.dwm_set_window_attribute(hwnd, 20, c.byref(value), c.sizeof(value)):
+        capture.dwm_set_window_attribute(hwnd, 19, c.byref(value), c.sizeof(value))
 
 
 def set_noactivate(hwnd, enabled):
-    get_style = c.windll.user32.GetWindowLongW
-    set_style = c.windll.user32.SetWindowLongW
-    get_style.argtypes = (w.HWND, c.c_int)
-    set_style.argtypes = (w.HWND, c.c_int, w.LONG)
-    style = get_style(hwnd, -20)
+    style = capture.get_window_long(hwnd, -20)
     flag = 0x08000000
-    set_style(hwnd, -20, style | flag if enabled else style & ~flag)
+    capture.set_window_long(hwnd, -20, style | flag if enabled else style & ~flag)
     return bool(style & flag)
 
 

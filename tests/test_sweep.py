@@ -93,7 +93,6 @@ class SweepRecordingTests(unittest.TestCase):
         self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
 
         # Brief fix loss does not reset 15s scan cooldown.
-        tracker.break_stroke()
         self.assertFalse(tracker.record("xysg", mid_x, 1000, now=now, mono=15.5))
 
         # Triggering 1/2/3 stamps immediately and resets cooldown.
@@ -201,6 +200,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
             "sweep": {
                 "enabled": True,
                 "visible": "bad",
+                "keep_swept_pins": False,
                 "auto_sprint": True,
                 "day": "2026-12-02",
                 "strokes": {
@@ -211,22 +211,27 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         })["sweep"]
         self.assertTrue(cleaned["enabled"])
         self.assertTrue(cleaned["visible"])
+        self.assertFalse(cleaned["keep_swept_pins"])
         self.assertTrue(cleaned["auto_sprint"])
         self.assertEqual(cleaned["day"], "2026-12-02")
         self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0, 35.0], [0.0, 8192.0]]]})
+
+        tracker = SweepTracker(enabled=True, keep_swept_pins=False, day="2026-12-02")
+        tracker.record("xysg", 1000, 1000, mono=10.0)
+        idx = POIIndex([
+            Point("k_in", "已扫奇波", "可捕捉奇波", 1020, 1000),
+            Point("k_out", "未扫奇波", "可捕捉奇波", 5000, 5000),
+        ])
+        self.assertEqual([p.id for p in idx.visible((3000, 3000), 0.3, 4000, 4000)], ["k_in", "k_out"])
+        self.assertEqual([p.id for p in idx.visible((3000, 3000), 0.3, 4000, 4000,
+                                                   sweep_mask=tracker.mask("xysg"))], ["k_out"])
 
         with TemporaryDirectory() as directory:
             path = Path(directory) / "user.json"
             store = UserStore(path)
             store.data["sweep"] = cleaned
-            store.set_done("xysg", "p1", True)
             store.save()
             self.assertEqual(UserStore(path).data["sweep"], cleaned)
-
-            exported = Path(directory) / "export.json"
-            store.export_to(exported)
-            payload = json.loads(exported.read_text(encoding="utf-8"))
-            self.assertNotIn("sweep", payload)
 
     def test_viewport_image_composites_sweep_mask_and_uncovered_dots(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
@@ -253,7 +258,7 @@ class SweepLanTests(unittest.TestCase):
         root = Path(temporary.name)
         self.server = LanServer(lambda: {}, root / "lan.json")
         self.server.publish_state(dict(region="xysg", fix=True, x=100, y=100, trail=[]))
-        self.server.publish_pois("xysg", (), {}, set(), False)
+        self.server.publish_pois("xysg", ())
         self.server.start(port=0, host="127.0.0.1")
         self.addCleanup(self.server.stop)
         self.base = f"http://127.0.0.1:{self.server.port}"
@@ -308,16 +313,10 @@ class SweepUITests(unittest.TestCase):
 
         class Worker:
             def __init__(self):
-                self.events, self.selection, self.stop = queue.SimpleQueue(), queue.SimpleQueue(), Event()
+                self.events, self.stop = queue.SimpleQueue(), Event()
 
             def drain(self):
                 return iter(())
-
-            def start_asset_download(self):
-                return False
-
-            def cancel_asset_download(self):
-                pass
 
         with TemporaryDirectory() as directory:
             root = tk.Tk()

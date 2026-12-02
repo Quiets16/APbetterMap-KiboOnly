@@ -212,13 +212,18 @@ def detect_rainbow_talent(frame_bgr):
     return False
 
 
+def is_bottom_white_panel(panel_bgr):
+    """判断底部面板 ROI 是否呈现抓捕结算界面的浅色面板特征。"""
+    if panel_bgr is None or panel_bgr.size == 0:
+        return False
+    hsv = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2HSV)
+    return float(hsv[:, :, 2].mean()) >= 170.0 and float(hsv[:, :, 1].mean()) <= 65.0
+
+
 def _has_bottom_white_panel(frame_bgr):
     h, w = frame_bgr.shape[:2]
     panel = frame_bgr[int(h * 0.68):int(h * 0.92), int(w * 0.20):int(w * 0.80)]
-    if panel.size == 0:
-        return False
-    hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
-    return float(hsv[:, :, 2].mean()) >= 170.0 and float(hsv[:, :, 1].mean()) <= 65.0
+    return is_bottom_white_panel(panel)
 
 
 def _has_green_power_pill(frame_bgr):

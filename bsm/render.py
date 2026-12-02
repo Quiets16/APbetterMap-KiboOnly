@@ -4,7 +4,7 @@ import math
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter
 
 from .mapdata import SIZE
 from .poi import CATEGORIES, FALLBACK, ICONS
@@ -70,7 +70,116 @@ def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, ma
     return scaled_bgr
 
 
-def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=()):
+def _hex_to_bgr(hex_color):
+    value = str(hex_color or "").lstrip("#")
+    if len(value) != 6:
+        return (91, 100, 255)
+    return int(value[4:6], 16), int(value[2:4], 16), int(value[0:2], 16)
+
+
+def composite_routes_bgr(scaled_bgr, routes, map_left, map_top, map_right, map_bottom,
+                         theme_name="dark", highlight_id=None):
+    """在视口底图 BGR 上叠加矢量扫图路线（深色描边、方向箭头、起点编号与终点环）。"""
+    if not routes:
+        return scaled_bgr
+    out_h, out_w = scaled_bgr.shape[:2]
+    span_x = map_right - map_left
+    span_y = map_bottom - map_top
+    if out_w <= 0 or out_h <= 0 or span_x <= 0 or span_y <= 0:
+        return scaled_bgr
+
+    scale_x = out_w / span_x
+    scale_y = out_h / span_y
+    zoom = 0.5 * (scale_x + scale_y)
+    pad = 32.0 / max(zoom, 0.05)
+    outline_bgr = (43, 37, 28)
+    halo_bgr = (255, 255, 255) if theme_name == "light" else (160, 224, 245)
+    arrow_fill = (250, 255, 255)
+    badge_text_bgr = (24, 29, 40)
+
+    ordered = sorted(
+        routes,
+        key=lambda seg: (seg.id == highlight_id, not getattr(seg, "optional", False)),
+    )
+    for seg in ordered:
+        pts_raw = seg.points
+        if len(pts_raw) < 2:
+            continue
+        xs = [pt[0] for pt in pts_raw]
+        ys = [pt[1] for pt in pts_raw]
+        if (max(xs) < map_left - pad or min(xs) > map_right + pad
+                or max(ys) < map_top - pad or min(ys) > map_bottom + pad):
+            continue
+
+        pts_f = [((px - map_left) * scale_x, (py - map_top) * scale_y) for px, py in pts_raw]
+        pts = np.array([[round(x), round(y)] for x, y in pts_f], dtype=np.int32)
+        color_bgr = _hex_to_bgr(seg.color)
+        is_hl = seg.id == highlight_id
+
+        core_w = max(2, min(5, round(2.2 + zoom * 2.5)))
+        outline_w = core_w + 4
+        if is_hl:
+            cv2.polylines(scaled_bgr, [pts], False, halo_bgr, outline_w + 4, cv2.LINE_AA)
+            core_w += 1
+            outline_w += 1
+        cv2.polylines(scaled_bgr, [pts], False, outline_bgr, outline_w, cv2.LINE_AA)
+        cv2.polylines(scaled_bgr, [pts], False, color_bgr, core_w, cv2.LINE_AA)
+
+        ah_len = max(5.5, min(9.5, 5.0 + zoom * 4.0))
+        ah_w = ah_len * 0.72
+        for i in range(len(pts_f) - 1):
+            ax, ay = pts_f[i]
+            bx, by = pts_f[i + 1]
+            seg_len = math.hypot(bx - ax, by - ay)
+            if seg_len < 24.0:
+                continue
+            ux, uy = (bx - ax) / seg_len, (by - ay) / seg_len
+            nx, ny = -uy, ux
+            n_arrows = max(1, int(seg_len // 115))
+            for k in range(1, n_arrows + 1):
+                t = k / (n_arrows + 1)
+                cx = ax + (bx - ax) * t
+                cy = ay + (by - ay) * t
+                if not (-20 <= cx <= out_w + 20 and -20 <= cy <= out_h + 20):
+                    continue
+                tip = (round(cx + ux * ah_len), round(cy + uy * ah_len))
+                lpt = (round(cx - ux * (ah_len * 0.65) + nx * ah_w),
+                       round(cy - uy * (ah_len * 0.65) + ny * ah_w))
+                rpt = (round(cx - ux * (ah_len * 0.65) - nx * ah_w),
+                       round(cy - uy * (ah_len * 0.65) - ny * ah_w))
+                tri = np.array([tip, lpt, rpt], dtype=np.int32)
+                cv2.fillConvexPoly(scaled_bgr, tri, arrow_fill, cv2.LINE_AA)
+                cv2.polylines(scaled_bgr, [tri], True, outline_bgr, 1, cv2.LINE_AA)
+
+        ex, ey = int(pts[-1][0]), int(pts[-1][1])
+        if -20 <= ex <= out_w + 20 and -20 <= ey <= out_h + 20:
+            er = max(4, min(7, round(4.0 + zoom * 3.0)))
+            cv2.circle(scaled_bgr, (ex, ey), er, outline_bgr, 4, cv2.LINE_AA)
+            cv2.circle(scaled_bgr, (ex, ey), er, color_bgr, 2, cv2.LINE_AA)
+
+        sx, sy = int(pts[0][0]), int(pts[0][1])
+        if -24 <= sx <= out_w + 24 and -24 <= sy <= out_h + 24:
+            sr = max(6, min(11, round(5.5 + zoom * 5.0))) + (1 if is_hl else 0)
+            if is_hl:
+                cv2.circle(scaled_bgr, (sx, sy), sr + 4, halo_bgr, -1, cv2.LINE_AA)
+            cv2.circle(scaled_bgr, (sx, sy), sr + 2, outline_bgr, -1, cv2.LINE_AA)
+            cv2.circle(scaled_bgr, (sx, sy), sr, color_bgr, -1, cv2.LINE_AA)
+            badge = getattr(seg, "badge", "")
+            if badge and sr >= 6:
+                font_scale = max(0.32, min(0.48, sr * 0.044)) * (0.85 if len(badge) > 1 else 1.0)
+                thickness = 2 if sr >= 10 else 1
+                (tw, th), _ = cv2.getTextSize(badge, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+                cv2.putText(
+                    scaled_bgr, badge,
+                    (sx - tw // 2, sy + (th + 1) // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, badge_text_bgr, thickness, cv2.LINE_AA,
+                )
+
+    return scaled_bgr
+
+
+def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=(),
+                   routes=(), highlight_route_id=None):
     factor = 8 if zoom <= .125 else 2
     if zoom >= .75 and hasattr(data, "original_crop"):
         factor = 1
@@ -89,6 +198,9 @@ def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_nam
     if sweep_mask is not None or uncovered:
         composite_sweep_bgr(scaled, sweep_mask, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
                             theme_name, uncovered)
+    if routes:
+        composite_routes_bgr(scaled, routes, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
+                             theme_name, highlight_id=highlight_route_id)
     return Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)), round((x1-left)*z), round((y1-top)*z)
 
 
@@ -96,11 +208,9 @@ def screen_point(x, y, center, zoom, width, height):
     return width/2+(x-center[0])*zoom, height/2+(y-center[1])*zoom
 
 
-@lru_cache(maxsize=128)
-def pin(category, done=False):
-    icon, color, _ = CATEGORIES.get(category, FALLBACK)
-    if done:
-        icon, color = "check", "#525A67"
+@lru_cache(maxsize=32)
+def pin(category):
+    icon, color = CATEGORIES.get(category, FALLBACK)
     disk = Image.new("RGBA", (42, 42))
     draw = ImageDraw.Draw(disk)
     draw.ellipse((1, 1, 40, 40), fill=color, outline="#F5F4EB", width=3)
@@ -119,6 +229,12 @@ def pin(category, done=False):
     elif icon == "boss":
         draw.polygon([(21, 7), (34, 21), (21, 35), (8, 21)], fill="#FFFFFF")
         draw.ellipse((18, 17, 24, 25), fill=color)
+    elif icon == "teleport-star":
+        draw.polygon(
+            [(21, 7), (25, 17), (35, 21), (25, 25), (21, 35), (17, 25), (7, 21), (17, 17)],
+            fill="#FFFFFF",
+        )
+        draw.polygon([(21, 16), (25, 21), (21, 26), (17, 21)], fill=color)
     else:
         draw.line((13, 21, 29, 21), fill="white", width=3)
         draw.line((21, 13, 21, 29), fill="white", width=3)
@@ -131,27 +247,13 @@ def scale_length(zoom):
     return int(max(value for value in (1, 2, 5) if value*power <= target)*power)
 
 
-@lru_cache(maxsize=32)
-def scale_pill(region, zoom, theme=None):  # theme 只用于区分缓存
+def scale_metrics(region, zoom):
+    """计算当前区域与缩放倍率对应的比例尺标签与像素长度。"""
     ratio = METERS_PER_PIXEL.get(region, 1)
-    length = scale_length(zoom/ratio)
-    line = round(length*zoom/ratio)
+    length = scale_length(zoom / ratio)
+    line = round(length * zoom / ratio)
     label = f"{length} " + ("米" if region in METERS_PER_PIXEL else "地图像素")
-    font = ui_font(13)
-    image = Image.new("RGBA", (max(line, math.ceil(font.getlength(label)))+20, 35))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((0, 0, image.width-1, 34), radius=11, fill=C.SCALE_BG)
-    draw.text((10, 4), label, font=font, fill=C.SCALE_TEXT)
-    draw.line(((10, 23), (10, 27), (10+line, 27), (10+line, 23)), fill=C.SCALE_TEXT, width=2)
-    return image
-
-
-@lru_cache(maxsize=16)
-def ui_font(size):
-    try:
-        return ImageFont.truetype("msyh.ttc", size)
-    except OSError:
-        return ImageFont.load_default(size=size)
+    return label, line
 
 
 @lru_cache(maxsize=1)
@@ -189,3 +291,59 @@ def player_marker(heading_step):
                                       outline="#FFF6E0", width=int(2.5*k))
         return image.resize((size, size), Image.Resampling.LANCZOS)
     return _player_base().rotate(-heading_step*5, resample=Image.Resampling.BICUBIC)
+
+
+@lru_cache(maxsize=16)
+def location_pin_icon(size=20, color="#E8ECF3"):
+    """绘制顶栏「回到当前位置」单色简图定位图标。"""
+    k = 8
+    h = max(12, int(size)) * k
+    w = round(h * 0.78)
+    image = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    cx = w / 2.0
+    stroke = max(1.4, size * 0.085) * k
+    pad = max(1.2, size * 0.06) * k + stroke * 0.5
+    r = w / 2.0 - pad
+    cy = pad + r
+    tip_y = h - pad
+    dy = tip_y - cy
+
+    sin_a = min(0.98, r / dy)
+    a_start = math.asin(sin_a)
+    total = math.pi + 2 * a_start
+    pts = [(cx, tip_y)]
+    for i in range(73):
+        ang = a_start - total * (i / 72)
+        pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    pts.append(pts[0])
+
+    draw = ImageDraw.Draw(image)
+    draw.line(pts, fill=color, width=round(stroke), joint="curve")
+    tip_r = stroke * 0.45
+    draw.ellipse((cx - tip_r, tip_y - tip_r, cx + tip_r, tip_y + tip_r), fill=color)
+    hr = r * 0.42
+    draw.ellipse((cx - hr, cy - hr, cx + hr, cy + hr), outline=color, width=round(stroke))
+    return image.resize((round(size * 0.78), int(size)), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=16)
+def phone_icon(size=18, color="#E8ECF3"):
+    """绘制顶栏「手机同步」单色极简手机图标。"""
+    k = 8
+    h = max(12, int(size)) * k
+    w = round(h * 0.68)
+    image = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    stroke = max(1.3, size * 0.085) * k
+    pad = stroke * 0.7
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((pad, pad, w - pad, h - pad), radius=round(w * 0.22),
+                           outline=color, width=round(stroke))
+    cx = w / 2.0
+    sw = max(2, round(stroke * 0.85))
+    top_y = pad + stroke * 1.9
+    sp_w = w * 0.18
+    draw.line((cx - sp_w, top_y, cx + sp_w, top_y), fill=color, width=sw)
+    bot_y = h - pad - stroke * 1.9
+    bar_w = w * 0.20
+    draw.line((cx - bar_w, bot_y, cx + bar_w, bot_y), fill=color, width=sw)
+    return image.resize((round(size * 0.68), int(size)), Image.Resampling.LANCZOS)

@@ -17,6 +17,6 @@ def poi_bytes(points):
     return b'const data="' + base64.b64encode(payload) + b'";'
 
 
-POINT = {"id": "poi-0123456789", "categoryLabel": "宝箱", "displayName": "测试点位",
+POINT = {"id": "poi-0123456789", "categoryLabel": "可捕捉奇波", "displayName": "测试奇波",
          "markerType": "normal", "map": {"lng": 10, "lat": 20}}
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>'

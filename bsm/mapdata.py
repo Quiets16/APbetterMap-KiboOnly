@@ -1,4 +1,5 @@
 """地图坐标与缓存。"""
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from itertools import batched
@@ -6,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Lock
+from zipfile import ZipFile
 
 import cv2
 import numpy as np
@@ -26,10 +29,68 @@ TILE_REGIONS = ("xysg", "fls")
 NATIVE = {"xll": ("tex_minimap_200000.webp", 2048, 3072)}
 # 缓存只保留 1/2 和 1/8 缩小版；全分辨率直接读原始瓦片（界面放大、手机网页、离线工具都这样取）。
 LEVELS = (2, 8)
+MAX_RESIDENT_D2 = 1
+_D2_LOCK = Lock()
+_D2_RESIDENT = OrderedDict()
+_PACK_LOCK = Lock()
+_PACK_CACHE = {}
 
 
 def tile_pixel(x, y, px=0, py=0):
     return ((x + 16) * 256 + px, (y + 16) * 256 + py)
+
+
+def _decode_tile_bytes(data, source):
+    if not data:
+        raise OSError(f"无法解码地图瓦片或尺寸不符：{source}")
+    encoded = np.frombuffer(data, np.uint8)
+    image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    if image is None or image.shape != (256, 256, 3) or image.dtype != np.uint8:
+        raise OSError(f"无法解码地图瓦片或尺寸不符：{source}")
+    return image
+
+
+def _get_pack_archive(pack_path):
+    key = Path(pack_path)
+    try:
+        st = key.stat()
+    except OSError as error:
+        raise OSError(f"无法读取瓦片包：{key}") from error
+    stamp = (st.st_size, st.st_mtime_ns)
+    with _PACK_LOCK:
+        entry = _PACK_CACHE.get(key)
+        if entry is not None:
+            cached_stamp, archive, names = entry
+            if cached_stamp == stamp:
+                return archive, names
+            try:
+                archive.close()
+            except OSError:
+                pass
+            _PACK_CACHE.pop(key, None)
+        archive = ZipFile(key, "r")
+        names = frozenset(archive.namelist())
+        _PACK_CACHE[key] = (stamp, archive, names)
+        return archive, names
+
+
+def read_packed_tile(pack_path, x, y):
+    try:
+        return _read_packed_tile(Path(pack_path), int(x), int(y))
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=64)
+def _read_packed_tile(pack_path, x, y):
+    archive, names = _get_pack_archive(pack_path)
+    for ext in (".webp", ".png"):
+        member = f"{x}_{y}{ext}"
+        if member in names:
+            with _PACK_LOCK:
+                data = archive.read(member)
+            return _decode_tile_bytes(data, f"{pack_path}!{member}")
+    raise OSError(f"瓦片包中缺少瓦片：{pack_path}!{x}_{y}")
 
 
 def read_tile(path):
@@ -49,10 +110,14 @@ def _read_tile(path):
 
 def clear_tiles():
     _read_tile.cache_clear()
-
-
-def tile_paths(root, region):
-    return [(x, y, path) for x, y, path, _ in _tile_entries(root, region)]
+    _read_packed_tile.cache_clear()
+    with _PACK_LOCK:
+        for _, archive, _ in _PACK_CACHE.values():
+            try:
+                archive.close()
+            except OSError:
+                pass
+        _PACK_CACHE.clear()
 
 
 def _tile_entries(root, region):
@@ -63,22 +128,71 @@ def _tile_entries(root, region):
     except FileNotFoundError:
         return result
     with entries:
+        by_coord = {}
         for entry in sorted(entries, key=lambda entry: entry.name):
             path = directory / entry.name
-            if path.suffix.lower() != ".png" or not entry.is_file():
+            ext = path.suffix.lower()
+            if ext not in (".png", ".webp") or not entry.is_file():
                 continue
             try:
                 x, y = map(int, path.stem.split("_"))
             except ValueError:
                 continue
             if -16 <= x < 16 and -16 <= y < 16:
-                result.append((x, y, path, entry.stat()))
+                # 同一坐标优先保留 .png（开发/测试兼容性），否则 .webp
+                if (x, y) not in by_coord or ext == ".png":
+                    by_coord[(x, y)] = (x, y, path, entry.stat())
+        result = [by_coord[k] for k in sorted(by_coord)]
     return result
+
+
+def _pack_entries(pack_path):
+    archive, names = _get_pack_archive(pack_path)
+    by_coord = {}
+    for member in sorted(names):
+        if "/" in member or "\\" in member:
+            continue
+        stem, ext = os.path.splitext(member)
+        ext = ext.lower()
+        if ext not in (".webp", ".png"):
+            continue
+        try:
+            x, y = map(int, stem.split("_"))
+        except ValueError:
+            continue
+        if -16 <= x < 16 and -16 <= y < 16:
+            if (x, y) not in by_coord or ext == ".webp":
+                by_coord[(x, y)] = (x, y, member)
+    return archive, [by_coord[k] for k in sorted(by_coord)]
+
+
+def _tile_source(root, region):
+    tiles = _tile_entries(root, region)
+    if tiles:
+        return "dir", tiles
+    pack = root / "tiles" / f"{region}.zip"
+    if pack.is_file():
+        return "pack", pack
+    return None, None
+
+
+def _is_valid_png_tile_header(path):
+    """仅读取 PNG IHDR 头校验是否为 256x256 有效瓦片，避免启动时全量解压。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(24)
+    except OSError:
+        return False
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return False
+    w = int.from_bytes(head[16:20], "big")
+    h = int.from_bytes(head[20:24], "big")
+    return w == 256 and h == 256
 
 
 def cache_paths(cache, region, factor):
     stem = f"{region}_z7" + (f"_d{factor}" if factor > 1 else "")
-    return cache / f"{stem}.png", cache / f"{stem}_mask.png"
+    return cache / f"{stem}.jpg", cache / f"{stem}_mask.png"
 
 
 def ensure_native_tiles(root=ROOT / "maps", regions=None):
@@ -87,16 +201,20 @@ def ensure_native_tiles(root=ROOT / "maps", regions=None):
         if regions is not None and region not in regions:
             continue
         source = root / "native" / name
+        pack = root / "tiles" / f"{region}.zip"
         if not source.is_file():
+            continue
+        mtime = source.stat().st_mtime_ns
+        if pack.is_file() and pack.stat().st_mtime_ns >= mtime:
             continue
         target = root / "tiles" / region
         first = offset // 256 - 16
         count = size // 256
         names = [target / f"{first + i}_{first + j}.png" for j in range(count) for i in range(count)]
-        mtime = source.stat().st_mtime_ns
-        if all(n.is_file() and n.stat().st_mtime_ns >= mtime
-               and (tile := read_image(n)) is not None and tile.shape == (256, 256, 3)
-               for n in names):
+        # 检查所有瓦片文件头是否为有效图像且尺寸未变；正常 PNG/WEBP 仅读取 32 字节头或轻量校验，
+        # 避免对 64 张全彩图重复做完整解压。
+        if all(n.is_file() and n.stat().st_size >= 64 and n.stat().st_mtime_ns >= mtime
+               and _is_valid_png_tile_header(n) for n in names):
             continue
         (root / "cache" / f"{region}.json").unlink(missing_ok=True)
         image = read_image(source, cv2.IMREAD_UNCHANGED)
@@ -116,10 +234,13 @@ def ensure_native_tiles(root=ROOT / "maps", regions=None):
         clear_tiles()
 
 
-def _drop_full_resolution(cache, region):
-    """旧版本生成过全分辨率缓存（每张约 100 MB），现在不再使用，顺手删掉。"""
-    for path in cache_paths(cache, region, 1):
-        path.unlink(missing_ok=True)
+def _drop_obsolete_caches(cache, region):
+    """清理旧版全分辨率缓存与旧版 PNG 彩色缓存。"""
+    for factor in (1, *LEVELS):
+        stem = f"{region}_z7" + (f"_d{factor}" if factor > 1 else "")
+        (cache / f"{stem}.png").unlink(missing_ok=True)
+    (cache / f"{region}_z7.jpg").unlink(missing_ok=True)
+    (cache / f"{region}_z7_mask.png").unlink(missing_ok=True)
 
 
 def build_maps(root=ROOT / "maps", status=None, regions=None):
@@ -128,14 +249,18 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
     cache = root / "cache"
     available = []
     for region in regions:
-        tiles = _tile_entries(root, region)
-        if not tiles:
+        kind, source = _tile_source(root, region)
+        if kind is None:
             continue
-        signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in tiles]).encode("utf-8")
+        if kind == "pack":
+            st = source.stat()
+            signature = json.dumps([(source.name, st.st_size, st.st_mtime_ns)]).encode("utf-8")
+        else:
+            signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in source]).encode("utf-8")
         stamp = cache / f"{region}.json"
         if (stamp.is_file() and stamp.read_bytes() == signature
                 and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
-            _drop_full_resolution(cache, region)
+            _drop_obsolete_caches(cache, region)
             available.append(region)
             continue
         if status:
@@ -145,64 +270,234 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
         except OSError as error:
             raise OSError(f"无法创建地图缓存目录 {cache}（{error}）") from error
         stamp.unlink(missing_ok=True)
-        canvas = np.zeros((SIZE, SIZE, 3), np.uint8)
-        coverage = np.zeros((SIZE, SIZE), np.uint8)
+        canvases = {f: np.zeros((SIZE // f, SIZE // f, 3), np.uint8) for f in LEVELS}
+        coverages = {f: np.zeros((SIZE // f, SIZE // f), np.uint8) for f in LEVELS}
+        any_valid = False
         complete = True
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for batch in batched(tiles, 64):
-                images = pool.map(read_image, (path for _, _, path, _ in batch))
-                for (x, y, _, _), tile in zip(batch, images):
-                    if tile is None or tile.shape != (256, 256, 3):
-                        complete = False
-                        continue
-                    left, top = tile_pixel(x, y)
-                    canvas[top:top+256, left:left+256] = tile
-                    coverage[top:top+256, left:left+256] = 255
-        if not cv2.countNonZero(coverage):
-            raise OSError(f"{REGIONS.get(region, region)}的 {len(tiles)} 张瓦片均无法解码（{root / 'tiles' / region}）")
-        for factor in LEVELS:
-            for array, path in zip((canvas, coverage), cache_paths(cache, region, factor)):
-                level = cv2.resize(array, (SIZE // factor, SIZE // factor), interpolation=cv2.INTER_AREA)
+        if kind == "pack":
+            archive, entries = _pack_entries(source)
+            tile_count = len(entries)
+            for x, y, member in entries:
                 try:
-                    imwrite_any(path, level, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                    with _PACK_LOCK:
+                        raw = archive.read(member)
+                    tile = _decode_tile_bytes(raw, f"{source}!{member}")
+                except OSError:
+                    complete = False
+                    continue
+                any_valid = True
+                left, top = tile_pixel(x, y)
+                for factor in LEVELS:
+                    step = 256 // factor
+                    lx, ty = left // factor, top // factor
+                    canvases[factor][ty:ty + step, lx:lx + step] = cv2.resize(
+                        tile, (step, step), interpolation=cv2.INTER_AREA
+                    )
+                    coverages[factor][ty:ty + step, lx:lx + step] = 255
+        else:
+            tile_count = len(source)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for batch in batched(source, 64):
+                    images = pool.map(read_image, (path for _, _, path, _ in batch))
+                    for (x, y, _, _), tile in zip(batch, images):
+                        if tile is None or tile.shape != (256, 256, 3):
+                            complete = False
+                            continue
+                        any_valid = True
+                        left, top = tile_pixel(x, y)
+                        for factor in LEVELS:
+                            step = 256 // factor
+                            lx, ty = left // factor, top // factor
+                            canvases[factor][ty:ty + step, lx:lx + step] = cv2.resize(
+                                tile, (step, step), interpolation=cv2.INTER_AREA
+                            )
+                            coverages[factor][ty:ty + step, lx:lx + step] = 255
+        if not any_valid:
+            loc = source if kind == "pack" else (root / "tiles" / region)
+            raise OSError(f"{REGIONS.get(region, region)}的 {tile_count} 张瓦片均无法解码（{loc}）")
+        for factor in LEVELS:
+            img_path, mask_path = cache_paths(cache, region, factor)
+            for array, path, params in (
+                (canvases[factor], img_path, [cv2.IMWRITE_JPEG_QUALITY, 90]),
+                (coverages[factor], mask_path, [cv2.IMWRITE_PNG_COMPRESSION, 6]),
+            ):
+                try:
+                    imwrite_any(path, array, params)
                 except OSError as error:
                     raise OSError(f"无法写入地图缓存 {path}（{error}）") from error
-        del canvas, coverage, array, level
-        _drop_full_resolution(cache, region)
+        del canvases, coverages
+        _drop_obsolete_caches(cache, region)
         if complete:
             atomic_write(stamp, signature)
         available.append(region)
     return available
 
 
+class _CroppedCanvas:
+    """把裁剪后保存的有效区域映射回完整 (SIZE//factor, SIZE//factor, 3) 画布切片。"""
+
+    def __init__(self, owner, factor):
+        self.owner = owner
+        self.factor = factor
+        side = SIZE // factor
+        self.shape = (side, side, 3)
+
+    def __getitem__(self, key):
+        ys, xs = key
+        side = self.shape[0]
+        y1, y2, _ = ys.indices(side)
+        x1, x2, _ = xs.indices(side)
+        if y2 <= y1 or x2 <= x1:
+            return np.zeros((max(0, y2 - y1), max(0, x2 - x1), 3), np.uint8)
+        bgr, _, ox, oy = self.owner._get_level(self.factor)
+        bh, bw = bgr.shape[:2]
+        if ox <= x1 and x2 <= ox + bw and oy <= y1 and y2 <= oy + bh:
+            return bgr[y1 - oy:y2 - oy, x1 - ox:x2 - ox]
+        out = np.zeros((y2 - y1, x2 - x1, 3), np.uint8)
+        ix1, iy1 = max(x1, ox), max(y1, oy)
+        ix2, iy2 = min(x2, ox + bw), min(y2, oy + bh)
+        if ix2 > ix1 and iy2 > iy1:
+            out[iy1 - y1:iy2 - y1, ix1 - x1:ix2 - x1] = bgr[iy1 - oy:iy2 - oy, ix1 - ox:ix2 - ox]
+        return out
+
+
+class _DisplayProxy:
+    def __init__(self, owner):
+        self._owner = owner
+
+    def __contains__(self, factor):
+        return factor in LEVELS
+
+    def __getitem__(self, factor):
+        if factor not in LEVELS:
+            raise KeyError(factor)
+        return _CroppedCanvas(self._owner, factor)
+
+
+class _LevelsProxy:
+    def __init__(self, owner):
+        self._owner = owner
+
+    def __contains__(self, factor):
+        return factor in LEVELS
+
+    def __getitem__(self, factor):
+        return self._owner._get_level(factor)
+
+    def items(self):
+        return [(f, self._owner._get_level(f)) for f in LEVELS]
+
+
 class MapData:
-    def __init__(self, region, cache=ROOT / "maps" / "cache"):
+    def __init__(self, region, cache=ROOT / "maps" / "cache", preload_d2=True):
         self.region = region
         self.cache = cache
         self.tiles = cache.parent / "tiles" / region
-        try:
-            self._load_cache()
-        except OSError:
-            (cache / f"{region}.json").unlink(missing_ok=True)
-            build_maps(cache.parent, regions=[region])
-            self._load_cache()
+        self.tile_pack = cache.parent / "tiles" / f"{region}.zip"
+        self._init_proxies()
+        self._load_factor(8)
+        if preload_d2:
+            self.ensure_d2()
+
+    def _init_proxies(self):
+        self._levels = {}
+        self._grays = {}
+        self.display = _DisplayProxy(self)
+        self.levels = _LevelsProxy(self)
 
     def _load_cache(self):
-        self.display = {}
-        self.levels = {}
+        """兼容离线测试直接实例化后的只读缓存加载（不触发重建）。"""
+        self._init_proxies()
         for factor in LEVELS:
-            image, mask = cache_paths(self.cache, self.region, factor)
-            size = SIZE // factor
-            bgr = read_image(image, cv2.IMREAD_UNCHANGED)
-            if bgr is None or bgr.shape != (size, size, 3) or bgr.dtype != np.uint8:
-                raise OSError(f"无法解码地图缓存：{image}")
-            coverage = read_image(mask, cv2.IMREAD_UNCHANGED)
-            if (coverage is None or coverage.shape != (size, size)
-                    or coverage.dtype != np.uint8):
-                raise OSError(f"无法解码地图遮罩缓存：{mask}")
-            self.display[factor] = bgr
-            x, y, w, h = cv2.boundingRect(coverage)
-            self.levels[factor] = (bgr[y:y+h, x:x+w], coverage[y:y+h, x:x+w], x, y)
+            self._levels[factor] = self._read_level_arrays(factor)
+
+    def _read_level_arrays(self, factor):
+        image, mask = cache_paths(self.cache, self.region, factor)
+        size = SIZE // factor
+        bgr = read_image(image, cv2.IMREAD_UNCHANGED)
+        if bgr is None or bgr.shape != (size, size, 3) or bgr.dtype != np.uint8:
+            raise OSError(f"无法解码地图缓存：{image}")
+        coverage = read_image(mask, cv2.IMREAD_UNCHANGED)
+        if (coverage is None or coverage.shape != (size, size)
+                or coverage.dtype != np.uint8):
+            raise OSError(f"无法解码地图遮罩缓存：{mask}")
+        x, y, w, h = cv2.boundingRect(coverage)
+        if w <= 0 or h <= 0:
+            return bgr, coverage, 0, 0
+        # 复制为紧凑连续数组，立刻释放整张黑底大图
+        return bgr[y:y+h, x:x+w].copy(), coverage[y:y+h, x:x+w].copy(), x, y
+
+    def _load_factor(self, factor):
+        try:
+            level = self._read_level_arrays(factor)
+        except OSError:
+            (self.cache / f"{self.region}.json").unlink(missing_ok=True)
+            build_maps(self.cache.parent, regions=[self.region])
+            level = self._read_level_arrays(factor)
+        self._levels[factor] = level
+        return level
+
+    def ensure_d2(self):
+        with _D2_LOCK:
+            level = self._levels.get(2)
+            if level is not None:
+                _D2_RESIDENT[self] = None
+                _D2_RESIDENT.move_to_end(self)
+                return level
+        level = self._load_factor(2)
+        with _D2_LOCK:
+            self._levels[2] = level
+            _D2_RESIDENT[self] = None
+            _D2_RESIDENT.move_to_end(self)
+            while len(_D2_RESIDENT) > MAX_RESIDENT_D2:
+                old, _ = _D2_RESIDENT.popitem(last=False)
+                if old is not self:
+                    old.evict_d2()
+            return level
+
+    def evict_d2(self):
+        self._levels.pop(2, None)
+        self._grays.pop(2, None)
+
+    @property
+    def has_d2(self):
+        return 2 in self._levels
+
+    def _get_level(self, factor):
+        if factor == 2:
+            return self.ensure_d2()
+        level = self._levels.get(factor)
+        if level is None:
+            level = self._load_factor(factor)
+        return level
+
+    def get_level_features(self, factor, kind):
+        bgr, cov, x, y = self._get_level(factor)
+        if kind == "color":
+            return bgr, cov, x, y
+        if kind == "gray":
+            gray = self._grays.get(factor)
+            if gray is None:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                if factor in self._levels:
+                    self._grays[factor] = gray
+            return gray, cov, x, y
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        grad = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0),
+                             cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+        return grad, cov, x, y
+
+    def read_raw_tile(self, tx, ty):
+        tile = read_tile(self.tiles / f"{tx}_{ty}.png")
+        if tile is not None:
+            return tile
+        tile = read_tile(self.tiles / f"{tx}_{ty}.webp")
+        if tile is not None:
+            return tile
+        pack = getattr(self, "tile_pack", None)
+        if pack is not None and pack.is_file():
+            return read_packed_tile(pack, tx, ty)
+        return None
 
     @property
     def image(self):
@@ -211,6 +506,8 @@ class MapData:
 
     def original_crop(self, left, top, right, bottom):
         crop = np.empty((bottom-top, right-left, 3), np.uint8)
+        pack = getattr(self, "tile_pack", None)
+        has_pack = pack is not None and pack.is_file()
         for ty in range(top//256, (bottom-1)//256+1):
             y = ty*256
             y1, y2 = max(top, y), min(bottom, y+256)
@@ -218,6 +515,8 @@ class MapData:
                 x = tx*256
                 x1, x2 = max(left, x), min(right, x+256)
                 tile = read_tile(self.tiles / f"{tx-16}_{ty-16}.png")
+                if tile is None and has_pack:
+                    tile = read_packed_tile(pack, tx-16, ty-16)
                 if tile is None:
                     fallback = self.display[2][y//2:y//2+128, x//2:x//2+128]
                     tile = cv2.resize(fallback, (256, 256), interpolation=cv2.INTER_LINEAR)

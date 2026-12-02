@@ -3,7 +3,7 @@ import unittest
 import cv2
 import numpy as np
 
-from bsm.mount import MountMonitor, MountState, detect_mount_state
+from bsm.mount import MountMonitor, MountState, detect_mount_state, mount_roi
 
 
 def _draw_circle_slot(img, dx_h, cy_h, *, dark_bg=40, ring_v=None, icon=None):
@@ -57,9 +57,15 @@ def _make_unmounted_canvas(w=1280, h=720):
 class MountTests(unittest.TestCase):
     def test_detects_mounted_ready_cooldown_and_unmounted(self):
         for w, h in ((1024, 640), (1920, 1080), (2560, 1440)):
-            self.assertEqual(detect_mount_state(_make_mounted_canvas(w, h, dash_ready=True)), MountState(True, True))
-            self.assertEqual(detect_mount_state(_make_mounted_canvas(w, h, dash_ready=False)), MountState(True, False))
-            self.assertEqual(detect_mount_state(_make_unmounted_canvas(w, h)), MountState(False, False))
+            for full, expected in (
+                (_make_mounted_canvas(w, h, dash_ready=True), MountState(True, True)),
+                (_make_mounted_canvas(w, h, dash_ready=False), MountState(True, False)),
+                (_make_unmounted_canvas(w, h), MountState(False, False)),
+            ):
+                self.assertEqual(detect_mount_state(full), expected)
+                rx, ry, rw, rh = mount_roi(w, h)
+                crop = full[ry:ry + rh, rx:rx + rw]
+                self.assertEqual(detect_mount_state(crop, (w, h)), expected)
 
         self.assertEqual(detect_mount_state(np.zeros((720, 1280, 3), dtype=np.uint8)), MountState(False, False))
         self.assertEqual(detect_mount_state(np.full((720, 1280, 3), 240, dtype=np.uint8)), MountState(False, False))

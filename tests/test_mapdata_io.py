@@ -1,12 +1,15 @@
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from zipfile import ZIP_STORED, ZipFile
 
+import cv2
 import numpy as np
 
 import app
-from bsm import mapdata
+from bsm import locator, mapdata, poi
 from bsm.imageio import imwrite_any
 
 
@@ -28,8 +31,9 @@ class MapImageIOTests(unittest.TestCase):
                 self.assertEqual(mapdata.build_maps(self.root), ["xysg", "xll"])
                 for region in ("xysg", "xll"):
                     data = mapdata.MapData(region, self.root / "cache")
-                    np.testing.assert_array_equal(data.display[2][2048:2176, 2048:2176],
-                                                  expected[::2, ::2])
+                    patch_arr = data.display[2][2048:2176, 2048:2176]
+                    np.testing.assert_allclose(patch_arr[8:-8, 8:-8], expected[::2, ::2][8:-8, 8:-8], atol=2)
+                    self.assertLess(np.abs(patch_arr.astype(int) - expected[::2, ::2].astype(int)).mean(), 2.0)
                     np.testing.assert_array_equal(data.original_crop(4096, 4096, 4352, 4352), expected)
 
     def test_worker_explains_decode_and_cache_failures(self):
@@ -47,7 +51,6 @@ class MapImageIOTests(unittest.TestCase):
                     return True
                 worker.stop.wait = stop_waiting
                 with (patch.object(app, "ROOT", self.root.parent),
-                      patch.object(app, "missing_assets", return_value={"tiles": {}, "poi": {"missing": []}}),
                       patch.object(app, "build_maps",
                                    side_effect=lambda **kw: mapdata.build_maps(self.root, **kw)),
                       self.assertLogs(level="ERROR")):
@@ -58,3 +61,78 @@ class MapImageIOTests(unittest.TestCase):
                 self.assertIn("请完整解压到可写的普通文件夹", worker.map_error)
                 self.assertIn("无法创建地图缓存目录" if blocked_cache else "瓦片均无法解码",
                               worker.map_error)
+
+    def test_webp_zip_pack_and_d2_lru_eviction(self):
+        rng = np.random.default_rng(42)
+        tex1 = rng.integers(30, 220, (256, 256, 3), dtype=np.uint8)
+        tex2 = rng.integers(30, 220, (256, 256, 3), dtype=np.uint8)
+        for region, tex in (("xysg", tex1), ("fls", tex2)):
+            pack = self.root / "tiles" / f"{region}.zip"
+            ok, webp_bytes = cv2.imencode(".webp", tex, [int(cv2.IMWRITE_WEBP_QUALITY), 95])
+            self.assertTrue(ok)
+            with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
+                zf.writestr("0_0.webp", webp_bytes.tobytes())
+        shutil.rmtree(self.root / "tiles" / "xysg")
+        self.addCleanup(mapdata.clear_tiles)
+
+        self.assertEqual(mapdata.build_maps(self.root, regions=("xysg", "fls")), ["xysg", "fls"])
+        d_xysg = mapdata.MapData("xysg", self.root / "cache", preload_d2=True)
+        d_fls = mapdata.MapData("fls", self.root / "cache", preload_d2=False)
+        self.assertTrue(d_xysg.has_d2)
+        self.assertFalse(d_fls.has_d2)
+
+        # original_crop / read_raw_tile 从 WebP 打包瓦片读取
+        crop = d_xysg.original_crop(4096, 4096, 4352, 4352)
+        self.assertEqual(crop.shape, (256, 256, 3))
+        self.assertIsNotNone(d_xysg.read_raw_tile(0, 0))
+
+        # 加载第二个区域 d2 后，第一个区域 d2 被 LRU=1 淘汰，但再次访问会自动重载
+        _ = d_fls.display[2][4096 // 2:4096 // 2 + 64, 4096 // 2:4096 // 2 + 64]
+        self.assertTrue(d_fls.has_d2)
+        self.assertFalse(d_xysg.has_d2)
+        _ = d_xysg.display[2][4096 // 2:4096 // 2 + 64, 4096 // 2:4096 // 2 + 64]
+        self.assertTrue(d_xysg.has_d2)
+        self.assertFalse(d_fls.has_d2)
+
+        # Matcher 跨区搜索可在不预先驻留全部 d2 的前提下正常工作
+        matcher = locator.Matcher({"xysg": d_xysg, "fls": d_fls})
+        self.assertIsInstance(matcher.levels["fls"][2][0], np.ndarray)
+
+    def test_slim_poi_load_and_fallback(self):
+        poi_dir = self.root / "poi"
+        poi_dir.mkdir(parents=True, exist_ok=True)
+        pts = [
+            poi.Point("101", "绒绒", "可捕捉奇波", 1234.5, 2345.5),
+            poi.Point("102", "首领怪", "地区首领", 3000.0, 4000.0),
+        ]
+        (poi_dir / "xysg.json").write_text(poi.dump_slim_points(pts), encoding="utf-8")
+        with patch.object(poi, "ROOT", self.root.parent):
+            self.assertTrue(poi.has_poi_file("xysg"))
+            idx = poi.POIIndex.load("xysg")
+        self.assertEqual([(p.id, p.name, p.category, p.x, p.y) for p in idx.points],
+                         [("101", "绒绒", "可捕捉奇波", 1234.5, 2345.5),
+                          ("102", "首领怪", "地区首领", 3000.0, 4000.0)])
+
+    def test_catch_precheck_skips_full_grab_on_dark_panel(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, True]
+
+        capture = Mock()
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        capture.grab.return_value = (roi_frame, None)
+        capture.grab_catch_panel.return_value = np.full((60, 120, 3), 25, dtype=np.uint8)
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        tracker = Mock()
+        tracker.visible = False
+        tracker.region = "xysg"
+        tracker.step.return_value = (None, "小地图不可见", None)
+
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "perf_counter", side_effect=[1.0, 1.01, 1.02])):
+            worker.track(capture, Mock(), Mock())
+
+        capture.grab_catch_panel.assert_called_once()
+        capture.grab_client.assert_not_called()

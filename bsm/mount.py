@@ -11,32 +11,44 @@ class MountState:
     dash_ready: bool = False
 
 
-def _keycap_metrics(frame_bgr, dx_h):
+def mount_roi(width, height):
+    """返回右下角技能栏与按键胶囊所在的局部抓屏区域 (x, y, w, h)。"""
+    if width < 320 or height < 200:
+        return None
+    x1 = max(0, int(width - 0.35 * height) - 8)
+    y1 = max(0, int(0.88 * height) - 8)
+    return x1, y1, width - x1, height - y1
+
+
+def _keycap_metrics(frame_bgr, dx_h, full_w, full_h, ox, oy):
     """测量右下角技能槽正下方按键胶囊（Space / Shift / E）的高对比文本跨度。"""
-    h, w = frame_bgr.shape[:2]
-    cx = int(round(w - dx_h * h))
-    y1, y2 = int(round(0.954 * h)), min(h, int(round(0.985 * h)))
-    x1, x2 = max(0, cx - int(round(0.032 * h))), min(w, cx + int(round(0.032 * h)))
+    ch, cw = frame_bgr.shape[:2]
+    cx = int(round(full_w - dx_h * full_h)) - ox
+    y1 = max(0, int(round(0.954 * full_h)) - oy)
+    y2 = min(ch, int(round(0.985 * full_h)) - oy)
+    x1 = max(0, cx - int(round(0.032 * full_h)))
+    x2 = min(cw, cx + int(round(0.032 * full_h)))
     if y2 <= y1 or x2 <= x1:
         return 0.0, 0.0
     strip = frame_bgr[y1:y2, x1:x2]
     gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-    bg = cv2.GaussianBlur(gray, (0, 0), max(2.0, h * 0.008))
+    bg = cv2.GaussianBlur(gray, (0, 0), max(2.0, full_h * 0.008))
     diff = cv2.subtract(gray, bg)
     mask = (diff > 26) & (hsv[:, :, 2] > 140) & (hsv[:, :, 1] < 95)
     cols = np.where(mask.any(axis=0))[0]
-    span = (cols[-1] - cols[0] + 1) / h if cols.size >= 2 else 0.0
+    span = (cols[-1] - cols[0] + 1) / full_h if cols.size >= 2 else 0.0
     return span, float(mask.any(axis=0).mean())
 
 
-def _slot_metrics(frame_bgr, dx_h, cy_h=0.925):
+def _slot_metrics(frame_bgr, dx_h, cy_h, full_w, full_h, ox, oy):
     """提取右下角单个圆形技能槽的内盘亮度、外环高亮与亮像素横向分布特征。"""
-    h, w = frame_bgr.shape[:2]
-    cx, cy = int(round(w - dx_h * h)), int(round(cy_h * h))
-    r_out = max(8, int(round(0.036 * h)))
-    y1, y2 = max(0, cy - r_out), min(h, cy + r_out + 1)
-    x1, x2 = max(0, cx - r_out), min(w, cx + r_out + 1)
+    ch, cw = frame_bgr.shape[:2]
+    cx = int(round(full_w - dx_h * full_h)) - ox
+    cy = int(round(cy_h * full_h)) - oy
+    r_out = max(8, int(round(0.036 * full_h)))
+    y1, y2 = max(0, cy - r_out), min(ch, cy + r_out + 1)
+    x1, x2 = max(0, cx - r_out), min(cw, cx + r_out + 1)
     if y2 <= y1 or x2 <= x1:
         return {
             "med_v": 255.0, "p90_v": 0.0, "p95_v": 0.0, "w150": 0.0,
@@ -45,7 +57,7 @@ def _slot_metrics(frame_bgr, dx_h, cy_h=0.925):
     patch = frame_bgr[y1:y2, x1:x2]
     ph, pw = patch.shape[:2]
     yy, xx = np.ogrid[:ph, :pw]
-    dist = np.sqrt((xx - (cx - x1)) ** 2 + (yy - (cy - y1)) ** 2) / h
+    dist = np.sqrt((xx - (cx - x1)) ** 2 + (yy - (cy - y1)) ** 2) / full_h
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     v, s = hsv[:, :, 2], hsv[:, :, 1]
 
@@ -59,7 +71,7 @@ def _slot_metrics(frame_bgr, dx_h, cy_h=0.925):
     bright = in_c & (v > 150) & (s < 80)
     w150 = float(bright.sum()) / max(1, int(in_c.sum()))
     _, xs = np.where(bright)
-    r_px = max(1.0, 0.025 * h)
+    r_px = max(1.0, 0.025 * full_h)
     w_span = (xs.max() - xs.min() + 1) / (2 * r_px) if xs.size >= 2 else 0.0
     big_ring_hi = float((v[big_ring] > 180).mean()) if big_ring.any() else 0.0
     sm_ring_v = float(v[sm_ring].mean()) if sm_ring.any() else 255.0
@@ -76,21 +88,26 @@ def _slot_metrics(frame_bgr, dx_h, cy_h=0.925):
     }
 
 
-def detect_mount_state(frame_bgr):
+def detect_mount_state(frame_bgr, client_size=None):
     """检测是否处于坐骑骑乘状态，以及右下角坐骑冲刺（Shift）是否已冷却完毕。"""
     if frame_bgr is None or frame_bgr.size == 0:
         return MountState(False, False)
-    h, w = frame_bgr.shape[:2]
+    ch, cw = frame_bgr.shape[:2]
+    if client_size is None:
+        w, h, ox, oy = cw, ch, 0, 0
+    else:
+        w, h = client_size
+        ox, oy = w - cw, h - ch
     if h < 200 or w < 320:
         return MountState(False, False)
 
-    s1 = _slot_metrics(frame_bgr, 0.068, 0.922)
-    s2 = _slot_metrics(frame_bgr, 0.152, 0.925)
-    s3 = _slot_metrics(frame_bgr, 0.225, 0.925)
-    s4 = _slot_metrics(frame_bgr, 0.308, 0.926)
-    k2_span, k2_cols = _keycap_metrics(frame_bgr, 0.152)
-    k3_span, k3_cols = _keycap_metrics(frame_bgr, 0.225)
-    k4_span, _ = _keycap_metrics(frame_bgr, 0.308)
+    s1 = _slot_metrics(frame_bgr, 0.068, 0.922, w, h, ox, oy)
+    s2 = _slot_metrics(frame_bgr, 0.152, 0.925, w, h, ox, oy)
+    s3 = _slot_metrics(frame_bgr, 0.225, 0.925, w, h, ox, oy)
+    s4 = _slot_metrics(frame_bgr, 0.308, 0.926, w, h, ox, oy)
+    k2_span, k2_cols = _keycap_metrics(frame_bgr, 0.152, w, h, ox, oy)
+    k3_span, k3_cols = _keycap_metrics(frame_bgr, 0.225, w, h, ox, oy)
+    k4_span, _ = _keycap_metrics(frame_bgr, 0.308, w, h, ox, oy)
 
     slot2_dark_disc = (
         s2["med_v"] <= 85.0

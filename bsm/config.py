@@ -5,36 +5,50 @@ import logging
 import math
 from logging.handlers import RotatingFileHandler
 import os
+import re
 from threading import Lock
 
 from .mapdata import REGIONS, ROOT
 
-DEFAULTS = {"geometry": "840x650-30+80", "zoom": 1.0, "hz": 5, "region": "auto", "last_region": "xysg"}
+DEFAULTS = {"geometry": "980x760+80+60", "zoom": 1.0, "hz": 5, "region": "auto", "last_region": "xysg"}
 PATH = ROOT / "config.json"
 _SAVE_LOCK = Lock()
 
 
-def load():
+def read_settings(path=None):
     try:
-        settings = json.loads(PATH.read_text(encoding="utf-8-sig"))
-        settings = {**DEFAULTS, **settings}
-        if settings.get("last_region") not in REGIONS:
-            settings["last_region"] = DEFAULTS["last_region"]
-        if settings["region"] != "auto" and settings["region"] not in REGIONS:
-            settings["region"] = DEFAULTS["region"]
-        if not isinstance(settings["geometry"], str):
-            settings["geometry"] = DEFAULTS["geometry"]
-        for key in ("zoom", "hz"):
-            try:
-                value = float(settings[key])
-                settings[key] = value if math.isfinite(value) else DEFAULTS[key]
-            except (ValueError, TypeError, OverflowError):
-                settings[key] = DEFAULTS[key]
-        if not isinstance(settings.get("calibration"), dict):
-            settings["calibration"] = {}
-        return settings
-    except (OSError, ValueError, TypeError):
-        return {**DEFAULTS, "calibration": {}}
+        raw = json.loads((PATH if path is None else path).read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def valid_geometry(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"\d{1,8}x\d{1,8}[+-]-?\d{1,8}[+-]-?\d{1,8}", value.strip()))
+
+
+def sanitize_settings(raw):
+    settings = {**DEFAULTS, **raw}
+    for key in ("last_region", "region"):
+        value = settings[key]
+        if not isinstance(value, str) or (value not in REGIONS and (key, value) != ("region", "auto")):
+            settings[key] = DEFAULTS[key]
+    if not isinstance(settings["geometry"], str):
+        settings["geometry"] = DEFAULTS["geometry"]
+    for key in ("zoom", "hz"):
+        try:
+            value = float(settings[key])
+            settings[key] = value if math.isfinite(value) else DEFAULTS[key]
+        except (ValueError, TypeError, OverflowError):
+            settings[key] = DEFAULTS[key]
+    if not isinstance(settings.get("calibration"), dict):
+        settings["calibration"] = {}
+    return settings
+
+
+def load():
+    return sanitize_settings(read_settings())
 
 
 def save(settings):
@@ -45,7 +59,9 @@ def save(settings):
 
 def save_calibration(size, circle):
     with _SAVE_LOCK:
-        settings = load()
+        settings = read_settings()
+        if not isinstance(settings.get("calibration"), dict):
+            settings["calibration"] = {}
         settings["calibration"][size] = list(circle)
         _write(settings)
 

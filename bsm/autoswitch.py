@@ -1,6 +1,8 @@
 """扫图自动按 1/2/3 切换角色、骑乘自动冲刺与手动切人边沿检测（仅游戏前台且已定位时触发）。"""
 import ctypes as c
 from ctypes import wintypes as w
+from pathlib import Path
+import subprocess
 import sys
 from threading import Lock, Thread
 from time import perf_counter, sleep
@@ -119,13 +121,25 @@ def _process_elevated(handle):
         capture.close_handle(token)
 
 
+def is_process_admin():
+    """返回当前进程是否以管理员权限运行。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        elevated = _process_elevated(_current_process())
+        if elevated is not None:
+            return bool(elevated)
+        return bool(c.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def is_elevated_mismatch(game_hwnd):
     """检查游戏是否以管理员权限运行而本程序为普通权限（会导致 SendInput 被 UIPI 拦截）。"""
     if sys.platform != "win32" or not game_hwnd:
         return False
     try:
-        self_elevated = _process_elevated(_current_process())
-        if self_elevated:
+        if is_process_admin():
             return False
         pid = w.DWORD()
         capture.window_pid(game_hwnd, c.byref(pid))
@@ -142,6 +156,29 @@ def is_elevated_mismatch(game_hwnd):
             capture.close_handle(handle)
     except Exception:  # noqa: BLE001
         return False
+
+
+def restart_as_admin():
+    """以管理员权限（UAC）重新启动当前程序。"""
+    if sys.platform != "win32":
+        return False
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        argv = list(sys.argv[1:])
+        cwd = str(Path(sys.executable).resolve().parent)
+    else:
+        script = str(Path(sys.argv[0]).resolve())
+        exe = sys.executable
+        argv = [script, *sys.argv[1:]]
+        cwd = str(Path(sys.argv[0]).resolve().parent)
+    if "--wait-single" not in argv:
+        argv.append("--wait-single")
+    params = subprocess.list2cmdline(argv)
+    try:
+        rc = c.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
+    except OSError:
+        return False
+    return bool(rc and rc > 32)
 
 
 def _key_down(vk):

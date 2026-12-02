@@ -3,7 +3,6 @@ from dataclasses import dataclass
 import tkinter as tk
 from tkinter import font, ttk
 
-from .poi import CATEGORIES, FALLBACK
 from .theme import C
 
 ROW_HEIGHT = 32
@@ -20,16 +19,6 @@ def set_scale(value):
 def px(value):
     return value * SCALE
 FONT = ("Microsoft YaHei UI", 9)
-GROUPS = (
-    ("传送", None, "teleport-star teleport-simple", "飞空艇"),
-    ("收集", None, "chest astraxiom wumi viewpoint reading",
-     "伐木场 采石场 采矿场 采集小屋 采集建筑 采集物"),
-    ("玩法", None, "", ""),
-    ("生物", None, "egg kibo", "投食点 奇波刷新位置"),
-    ("首领", None, "boss", ""),
-    ("任务", None, "sidequest task-point", ""),
-    ("我的", None, "", "自定义标记"),
-)
 
 
 @dataclass(frozen=True)
@@ -39,29 +28,11 @@ class Row:
     suffix: str = ""
     toggle: bool | None = None
     color: str | None = None  # None = 跟随主题文字色
-    done: bool = False
 
 
 def row_color(row):
-    """行文字颜色：None 跟随主题文字色，"group:名称" 取当前主题的分组色。"""
-    if row.color is None:
-        return C.TEXT
-    if row.color.startswith("group:"):
-        return C.GROUPS[row.color[6:]]
-    return row.color
-
-
-def layer_groups(categories, totals, completed, is_enabled):
-    grouped = {name: [] for name, *_ in GROUPS}
-    by_icon = {icon: name for name, _, icons, _ in GROUPS for icon in icons.split()}
-    by_label = {label: name for name, _, _, labels in GROUPS for label in labels.split()}
-    for category in sorted(categories):
-        icon = CATEGORIES.get(category, FALLBACK)[0]
-        group = by_label.get(category, by_icon.get(icon, "玩法"))
-        grouped[group].append(Row(category, category, f"{completed[category]}/{totals[category]}",
-                                  is_enabled(category)))
-    return [(Row(name, toggle=all(row.toggle for row in grouped[name]), color="group:" + name),
-             grouped[name]) for name, *_ in GROUPS if grouped[name]]
+    """行文字颜色：None 跟随主题文字色。"""
+    return C.TEXT if row.color is None else row.color
 
 
 def rounded(canvas, x1, y1, x2, y2, radius, **options):
@@ -75,7 +46,8 @@ def rounded_coords(x1, y1, x2, y2, r):
 
 
 class Pill(tk.Canvas):
-    def __init__(self, parent, command, text="", compact=False, kind="normal", background=None):
+    def __init__(self, parent, command, text="", compact=False, kind="normal", background=None,
+                 icon_image=None):
         super().__init__(parent, background=background or C.PANEL, highlightthickness=0,
                          height=round(px(30)), cursor="hand2", takefocus=True)
         self.command = command
@@ -83,23 +55,59 @@ class Pill(tk.Canvas):
         self.font = font.Font(self, font=FONT)
         self.label, self.on, self.hover = text, False, False
         self.compact = compact
+        self.icon_image = icon_image
         self.bind("<Configure>", lambda _: self.paint())
+        self.tip = None
+        self.tip_label = self.tip_job = None
         self.bind("<Enter>", lambda _: self.highlight(True))
         self.bind("<Leave>", lambda _: self.highlight(False))
         self.bind("<FocusIn>", lambda _: self.paint())
         self.bind("<FocusOut>", lambda _: self.paint())
+        self.bind("<Unmap>", lambda _: self.highlight(False))
+        self.bind("<Destroy>", lambda _: self.hide_tip())
         for event in ("<Button-1>", "<space>", "<Return>"):
-            self.bind(event, lambda _: self.command())
+            self.bind(event, self.activate)
         self.update_label(text)
 
     def update_label(self, text, on=False):
         self.label, self.on = text, on
-        self.configure(width=max(round(px(28)), self.font.measure(text)+round(px(14 if self.compact else 22))))
+        text_w = self.font.measure(text) if text else 0
+        icon_w = (self.icon_image.width() + (round(px(4)) if text else 0)) if self.icon_image is not None else 0
+        min_w = round(px(30 if self.icon_image is not None and not text else 28))
+        self.configure(width=max(min_w, text_w + icon_w + round(px(14 if self.compact else 22))))
         self.paint()
 
     def highlight(self, hovered):
         self.hover = hovered
         self.paint()
+        self.hide_tip()
+        if hovered and self.tip:
+            self.tip_job = self.after(350, self.show_tip)
+
+    def activate(self, _):
+        self.hide_tip()
+        return self.command()
+
+    def hide_tip(self):
+        if self.tip_job is not None:
+            self.after_cancel(self.tip_job)
+            self.tip_job = None
+        if self.tip_label is not None:
+            self.tip_label.destroy()
+            self.tip_label = None
+
+    def show_tip(self):
+        """悬停提示：贴在本窗口里的小标签（不新建窗口，不抢焦点）。"""
+        self.tip_job = None
+        top = self.winfo_toplevel()
+        label = self.tip_label = tk.Label(top, text=self.tip, bg=C.FIELD, fg=C.TEXT,
+                                          font=FONT, padx=6, pady=2, highlightthickness=1,
+                                          highlightbackground=C.BORDER)
+        x = self.winfo_rootx() - top.winfo_rootx() + self.winfo_width() // 2
+        y = self.winfo_rooty() - top.winfo_rooty() + self.winfo_height() + 4
+        x = max(4, min(x - label.winfo_reqwidth() // 2, top.winfo_width() - label.winfo_reqwidth() - 4))
+        label.place(x=x, y=y)
+        label.lift()
 
     def paint(self):
         width = self.winfo_width()
@@ -117,18 +125,30 @@ class Pill(tk.Canvas):
         height = self.winfo_height()
         rounded(self, 1, 1, width-1, height-1, px(10), fill=fill,
                 outline=C.MUTED if self.focus_get() == self else (C.BORDER if self.kind == "normal" and not self.on else ""))
-        self.create_text(width/2, height/2, text=self.label, fill=color, font=self.font)
+        if self.icon_image is not None:
+            if self.label:
+                text_w = self.font.measure(self.label)
+                gap = round(px(4))
+                total = self.icon_image.width() + gap + text_w
+                x0 = (width - total) / 2
+                self.create_image(x0 + self.icon_image.width() / 2, height / 2, image=self.icon_image)
+                self.create_text(x0 + self.icon_image.width() + gap + text_w / 2, height / 2,
+                                 text=self.label, fill=color, font=self.font)
+            else:
+                self.create_image(width / 2, height / 2, image=self.icon_image)
+        else:
+            self.create_text(width/2, height/2, text=self.label, fill=color, font=self.font)
 
 
 class DarkList(ttk.Frame):
-    def __init__(self, parent, on_click, image_for):
+    def __init__(self, parent, on_click, image_for, on_toggle=None):
         super().__init__(parent)
         self.pack(fill="both", expand=True)
         self.rows = ()
         self.points = []
         self.selected = self.hover = None
         self.offset = 0
-        self.on_click, self.image_for = on_click, image_for
+        self.on_click, self.image_for, self.on_toggle = on_click, image_for, on_toggle
         self.canvas = tk.Canvas(self, bg=C.FIELD, highlightthickness=0, takefocus=True)
         self.thumb_hover = False
         self.thumb_drag = None  # (按下时的 y, 按下时的 offset)
@@ -174,6 +194,14 @@ class DarkList(ttk.Frame):
     def on_bar(self, x):
         return x >= self.canvas.winfo_width()-px(12) and self.thumb() is not None
 
+    def on_toggle_hit(self, row, x):
+        if self.on_toggle is None or not (0 <= row < len(self.rows)) or self.rows[row].toggle is None:
+            return False
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        scrollable = len(self.rows) * ROW_HEIGHT > height
+        right = width - px(15 if scrollable else 9)
+        return right - px(32) <= x <= right + px(4)
+
     def drag_thumb(self, event):
         if self.thumb_drag is None:
             return
@@ -196,12 +224,16 @@ class DarkList(ttk.Frame):
             self.thumb_hover = over
             self.paint()
         if over:
+            self.canvas.configure(cursor="")
             self.set_hover(None)
             return
         row = (event.y+self.offset)//ROW_HEIGHT
-        self.set_hover(row if row < len(self.rows) else None)
+        valid = row if row < len(self.rows) else None
+        self.canvas.configure(cursor="hand2" if valid is not None and self.on_toggle_hit(valid, event.x) else "")
+        self.set_hover(valid)
 
     def leave(self):
+        self.canvas.configure(cursor="")
         self.thumb_hover = False
         self.hover = None
         self.paint()
@@ -222,6 +254,9 @@ class DarkList(ttk.Frame):
             return
         row = (event.y+self.offset)//ROW_HEIGHT
         if row < len(self.rows):
+            if self.on_toggle_hit(row, event.x):
+                self.on_toggle(row)
+                return
             self.selected = row
             self.paint()
             self.activate()
@@ -263,7 +298,7 @@ class DarkList(ttk.Frame):
                 c.create_text(right, mid, text=row.suffix, fill=C.MUTED, font=self.font, anchor="e")
                 right -= self.font.measure(row.suffix)+8
             if row.category:
-                c.create_image(px(17), mid, image=self.image_for(row.category, row.done))
+                c.create_image(px(17), mid, image=self.image_for(row.category))
                 left = px(33)
             label = row.label
             if self.font.measure(label) > right-left:
@@ -380,30 +415,3 @@ class StatusChip(tk.Canvas):
             self.create_oval(px(10), mid-px(6), px(22), mid+px(6), fill="", outline=C.OK_RING, width=3)
         self.create_oval(px(12), mid-px(4), px(20), mid+px(4), fill=color, outline="")
         self.create_text(px(28), mid, text=self.text, fill=C.TEXT, font=self.font, anchor="w")
-
-
-class SearchField(tk.Frame):
-    """深色输入框，带占位提示文字。"""
-
-    def __init__(self, parent, variable, placeholder):
-        super().__init__(parent, background=C.FIELD, highlightthickness=1,
-                         highlightbackground=C.BORDER, highlightcolor=C.ACCENT)
-        self.variable, self.placeholder = variable, placeholder
-        self.icon = tk.Label(self, text="⌕", bg=C.FIELD, fg=C.MUTED, font=(FONT[0], 12))
-        self.icon.pack(side="left", padx=(8, 0))
-        self.entry = tk.Entry(self, textvariable=variable, bg=C.FIELD, fg=C.TEXT, relief="flat",
-                              insertbackground=C.TEXT, font=(FONT[0], 10), borderwidth=0,
-                              selectbackground=C.SELECTED, selectforeground=C.TEXT)
-        self.entry.pack(side="left", fill="x", expand=True, padx=(4, 8), pady=6)
-        self.hint = tk.Label(self, text=placeholder, bg=C.FIELD, fg=C.HINT, font=(FONT[0], 10))
-        self.hint.bind("<Button-1>", lambda _: self.entry.focus_set())
-        variable.trace_add("write", lambda *_: self.update_hint())
-        self.entry.bind("<FocusIn>", lambda _: self.update_hint(), add=True)
-        self.entry.bind("<FocusOut>", lambda _: self.update_hint(), add=True)
-        self.update_hint()
-
-    def update_hint(self):
-        if self.variable.get():
-            self.hint.place_forget()
-        else:
-            self.hint.place(in_=self.entry, x=1, rely=.5, anchor="w")

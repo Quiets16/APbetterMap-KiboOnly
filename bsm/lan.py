@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import cv2
 
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
-from .poi import CATEGORIES, FALLBACK, LANDMARKS, enabled
+from .poi import CATEGORIES, FALLBACK, LANDMARKS
 from .render import pin
 
 LOCAL_NETWORKS = tuple(map(IPv4Network, (
@@ -26,7 +26,7 @@ LOCAL_NETWORKS = tuple(map(IPv4Network, (
 )))
 TOKEN = re.compile(r"[A-Za-z0-9_-]{12}")
 TILE = re.compile(r"/tiles/([a-z]+)/([0-5])/([0-9]{1,2})_([0-9]{1,2})\.jpg")
-ICON = re.compile(r"/icons/([0-9]{1,3}|done)\.png")
+ICON = re.compile(r"/icons/([0-9]{1,3})\.png")
 ICON_NAMES = (*CATEGORIES, None)
 ICON_KEYS = {name: str(i) for i, name in enumerate(ICON_NAMES)}
 MAX_BODY = 4096
@@ -81,9 +81,7 @@ def json_bytes(value):
 
 @lru_cache(maxsize=128)
 def pin_png(key):
-    if key == "done":
-        image = pin(None, True)
-    elif int(key) < len(ICON_NAMES):
+    if int(key) < len(ICON_NAMES):
         image = pin(ICON_NAMES[int(key)])
     else:
         return None
@@ -94,7 +92,10 @@ def pin_png(key):
 
 def encode_tile(data, level, tx, ty):
     if level == 0:
-        image = read_tile(data.tiles / f"{tx-16}_{ty-16}.png")
+        if hasattr(data, "read_raw_tile"):
+            image = data.read_raw_tile(tx - 16, ty - 16)
+        else:
+            image = read_tile(data.tiles / f"{tx-16}_{ty-16}.png")
     else:
         factor = 8 if level >= 3 else 2
         side = (256 << level) // factor
@@ -154,12 +155,10 @@ class LanServer:
     def __init__(self, maps_getter=lambda: {}, token_path=ROOT / "data" / "lan.json"):
         self.maps_getter = maps_getter
         self.token_path = Path(token_path)
-        self._actions = SimpleQueue()
         self.lock = Lock()
         self.stopped = Event()
         self.http = self.thread = None
         self.clients = 0
-        self._pending = 0
         self.state = {}
         self.points = {}
         self.version = 0
@@ -229,45 +228,34 @@ class LanServer:
         pin_png.cache_clear()
         self.icon_revision = secrets.token_hex(6)
 
-    def publish_pois(self, region, points, filters, done, hide_done=False):
-        visible = [p for p in points if enabled(p.category, filters)
-                   and (not hide_done or p.id not in done)]
-        visible.sort(key=lambda p: (CATEGORIES.get(p.category, FALLBACK)[0] not in LANDMARKS,
-                                    p.category, p.id))
-        records, categories, ids = [], {}, set()
+    def publish_pois(self, region, points):
+        visible = sorted(points, key=lambda p: (CATEGORIES.get(p.category, FALLBACK)[0] not in LANDMARKS,
+                                                p.category, p.id))
+        records, categories = [], {}
         for p in visible[:3000]:
-            group, color, _ = CATEGORIES.get(p.category, FALLBACK)
+            group, color = CATEGORIES.get(p.category, FALLBACK)
             categories[p.category] = {"icon": ICON_KEYS.get(p.category, ICON_KEYS[None]),
                                       "color": color, "group": group}
-            records.append(dict(id=p.id, name=p.name, category=p.category, x=p.x, y=p.y,
-                                done=p.id in done))
-            if p.category != "自定义标记":
-                ids.add(p.id)
+            records.append(dict(id=p.id, name=p.name, category=p.category, x=p.x, y=p.y))
         with self.lock:
-            self.points[region] = (records, categories, ids)
+            self.points[region] = (records, categories)
             self.version += 1
 
-    def enqueue_done(self, region, point_id, done, stopped):
-        with self.lock:
-            _, _, ids = self.points.get(region, ((), {}, ()))
-            if point_id not in ids:
-                return 404
-            if self._pending >= 128 or stopped.is_set():
-                return 503
-            self._actions.put((region, point_id, done))
-            self._pending += 1
-            return 202
-
-    def next_action(self):
-        with self.lock:
-            action = self._actions.get_nowait()
-            self._pending -= 1
-            return action
-
     def publish_sweep(self, region, payload):
+        raw_routes = payload.get("routes")
+        if isinstance(raw_routes, dict):
+            routes = {
+                "visible": bool(raw_routes.get("visible", True)),
+                "preset_id": str(raw_routes.get("preset_id", "")),
+                "preset_name": str(raw_routes.get("preset_name", "")),
+                "segments": [dict(seg) for seg in raw_routes.get("segments", ()) if isinstance(seg, dict)],
+            }
+        else:
+            routes = {"visible": True, "preset_id": "", "preset_name": "", "segments": []}
         snapshot = {
             "enabled": bool(payload.get("enabled", False)),
             "visible": bool(payload.get("visible", True)),
+            "keep_swept_pins": bool(payload.get("keep_swept_pins", True)),
             "auto_switch": bool(payload.get("auto_switch", False)),
             "switch_interval": float(payload.get("switch_interval", 2.8)),
             "auto_sprint": bool(payload.get("auto_sprint", False)),
@@ -277,6 +265,7 @@ class LanServer:
             "stats": dict(payload.get("stats", {})),
             "catches": [dict(c) for c in payload.get("catches", ())],
             "catch_summary": dict(payload.get("catch_summary", {})),
+            "routes": routes,
         }
         with self.lock:
             self.sweep_data[region] = snapshot
@@ -301,7 +290,7 @@ class LanServer:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "APbetterMap"
+    server_version = "APbetterMap-KiboOnly"
 
     def setup(self):
         self.request.settimeout(5)
@@ -400,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404)
                 return
             with self.lan.lock:
-                points, categories, _ = self.lan.points.get(region, ((), {}, ()))
+                points, categories = self.lan.points.get(region, ((), {}))
                 version = self.lan.version
             self.reply(200, json_bytes(dict(version=version, points=points, categories=categories)),
                        "application/json")
@@ -411,10 +400,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with self.lan.lock:
                 data = dict(self.lan.sweep_data.get(region, {
-                    "enabled": False, "visible": True,
+                    "enabled": False, "visible": True, "keep_swept_pins": True,
                     "auto_switch": False, "switch_interval": 2.8, "auto_sprint": False, "radius_m": 100.0,
                     "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
                     "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
+                    "routes": {"visible": True, "preset_id": "", "preset_name": "", "segments": []},
                 }))
                 version = self.lan.sweep_version
             data["version"] = version
@@ -447,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.authorize()
         if auth is None:
             return
-        if auth[0] not in ("/api/done", "/api/sweep"):
+        if auth[0] != "/api/sweep":
             self.reply(404)
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -462,29 +452,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             self.reply(415)
             return
-        if auth[0] == "/api/sweep":
-            try:
-                payload = json.loads(self.rfile.read(int(length)))
-                region, action = payload["region"], payload["action"]
-            except (ValueError, TypeError, KeyError, RecursionError):
-                self.reply(400)
-                return
-            if not isinstance(region, str) or not isinstance(action, str):
-                self.reply(400)
-                return
-            self.reply(self.lan.enqueue_sweep_action(region, action, self.server.stopped))
-            return
         try:
             payload = json.loads(self.rfile.read(int(length)))
-            region, point_id, done = (payload[key] for key in ("region", "id", "done"))
+            region, action = payload["region"], payload["action"]
         except (ValueError, TypeError, KeyError, RecursionError):
             self.reply(400)
             return
-        if (not isinstance(region, str) or region not in REGIONS
-                or not isinstance(point_id, str) or type(done) is not bool):
+        if not isinstance(region, str) or not isinstance(action, str):
             self.reply(400)
             return
-        self.reply(self.lan.enqueue_done(region, point_id, done, self.server.stopped))
+        self.reply(self.lan.enqueue_sweep_action(region, action, self.server.stopped))
 
     def events(self):
         with self.lan.lock:

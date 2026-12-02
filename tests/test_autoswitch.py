@@ -1,8 +1,11 @@
 import ctypes as c
 import sys
 import unittest
+from unittest.mock import patch
 
-from bsm.autoswitch import INPUT, KEY_SCANCODES, KEY_VK, AutoSprint, AutoSwitcher
+from bsm import autoswitch
+from bsm.autoswitch import (INPUT, KEY_SCANCODES, KEY_VK, AutoSprint, AutoSwitcher,
+                            is_elevated_mismatch, is_process_admin, restart_as_admin)
 
 
 class AutoSwitchTests(unittest.TestCase):
@@ -105,6 +108,24 @@ class AutoSwitchTests(unittest.TestCase):
         self.assertFalse(sprint.step(2.8, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
         self.assertTrue(sprint.step(3.5, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
         self.assertEqual(sprints, ["shift", "shift"])
+
+    def test_admin_detection_and_restart_as_admin(self):
+        with patch.object(autoswitch, "_process_elevated", return_value=True):
+            self.assertTrue(is_process_admin())
+            self.assertFalse(is_elevated_mismatch(12345))
+
+        with patch.object(autoswitch, "_process_elevated", return_value=False):
+            self.assertFalse(is_process_admin())
+
+        if sys.platform == "win32":
+            with patch("ctypes.windll.shell32.ShellExecuteW", return_value=42) as shell_exec:
+                self.assertTrue(restart_as_admin())
+            args = shell_exec.call_args.args
+            self.assertEqual(args[1], "runas")
+            self.assertIn("--wait-single", args[3])
+
+            with patch("ctypes.windll.shell32.ShellExecuteW", return_value=5):
+                self.assertFalse(restart_as_admin())
 
 
 if __name__ == "__main__":

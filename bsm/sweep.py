@@ -11,6 +11,7 @@ import numpy as np
 
 from .imageio import imwrite_any
 from .mapdata import ROOT, SIZE
+from .poi import BOSS_CATEGORIES, EGG_CATEGORIES, KIBO_CATEGORIES
 from .render import METERS_PER_PIXEL
 from .store import BEIJING
 
@@ -21,9 +22,6 @@ MASK_SCALE = 4
 MASK_SIZE = SIZE // MASK_SCALE
 MAX_POINTS_PER_REGION = 20000
 
-KIBO_CATEGORIES = frozenset({"可捕捉奇波", "奇波候选出生位置"})
-BOSS_CATEGORIES = frozenset({"地区首领"})
-EGG_CATEGORIES = frozenset({"奇波蛋", "奇波蛋刷新候选"})
 TARGET_CATEGORIES = KIBO_CATEGORIES | BOSS_CATEGORIES
 
 
@@ -121,11 +119,13 @@ def delete_catch_image(rel_path, root=None):
 class SweepTracker:
     """记录当日扫图覆盖与抓捕记录，并维护 100 米覆盖掩膜。"""
 
-    def __init__(self, enabled=False, visible=True, auto_switch=False,
-                 switch_interval=2.8, switch_keys=None, auto_sprint=False,
+    def __init__(self, enabled=False, visible=True, keep_swept_pins=True, catch_screenshot=True,
+                 auto_switch=False, switch_interval=2.8, switch_keys=None, auto_sprint=False,
                  day=None, strokes=None, catches=None):
         self.enabled = bool(enabled)
         self.visible = bool(visible)
+        self.keep_swept_pins = bool(keep_swept_pins)
+        self.catch_screenshot = bool(catch_screenshot)
         self.auto_switch = bool(auto_switch)
         self.switch_interval = round(min(15.0, max(1.0, float(switch_interval))), 1)
         keys = [k for k in (switch_keys or ("1", "2", "3")) if k in ("1", "2", "3", "4")]
@@ -156,6 +156,8 @@ class SweepTracker:
             return cls(day=today)
         enabled = bool(raw.get("enabled", False))
         visible = bool(raw.get("visible", True))
+        keep_swept_pins = bool(raw.get("keep_swept_pins", True))
+        catch_screenshot = bool(raw.get("catch_screenshot", True))
         auto_switch = bool(raw.get("auto_switch", False))
         switch_interval = raw.get("switch_interval", 2.8)
         switch_keys = raw.get("switch_keys", ["1", "2", "3"])
@@ -163,13 +165,15 @@ class SweepTracker:
         day = raw.get("day") if isinstance(raw.get("day"), str) else ""
         if day != today:
             return cls(
-                enabled=enabled, visible=visible,
+                enabled=enabled, visible=visible, keep_swept_pins=keep_swept_pins,
+                catch_screenshot=catch_screenshot,
                 auto_switch=auto_switch, switch_interval=switch_interval,
                 switch_keys=switch_keys, auto_sprint=auto_sprint,
                 day=today, strokes={}, catches=[],
             )
         return cls(
-            enabled=enabled, visible=visible,
+            enabled=enabled, visible=visible, keep_swept_pins=keep_swept_pins,
+            catch_screenshot=catch_screenshot,
             auto_switch=auto_switch, switch_interval=switch_interval,
             switch_keys=switch_keys, auto_sprint=auto_sprint,
             day=today, strokes=raw.get("strokes"), catches=raw.get("catches"),
@@ -179,6 +183,8 @@ class SweepTracker:
         return {
             "enabled": self.enabled,
             "visible": self.visible,
+            "keep_swept_pins": self.keep_swept_pins,
+            "catch_screenshot": self.catch_screenshot,
             "auto_switch": self.auto_switch,
             "switch_interval": self.switch_interval,
             "switch_keys": list(self.switch_keys),
@@ -222,6 +228,22 @@ class SweepTracker:
         self.version += 1
         return True
 
+    def set_keep_swept_pins(self, value):
+        value = bool(value)
+        if value == self.keep_swept_pins:
+            return False
+        self.keep_swept_pins = value
+        self.version += 1
+        return True
+
+    def set_catch_screenshot(self, value):
+        value = bool(value)
+        if value == self.catch_screenshot:
+            return False
+        self.catch_screenshot = value
+        self.version += 1
+        return True
+
     def set_auto_switch(self, value):
         value = bool(value)
         if value == self.auto_switch:
@@ -245,18 +267,6 @@ class SweepTracker:
         self.switch_interval = clamped
         self.version += 1
         return True
-
-    def set_switch_keys(self, keys):
-        cleaned = list(dict.fromkeys(k for k in keys if k in ("1", "2", "3", "4"))) or ["1", "2", "3"]
-        if cleaned == self.switch_keys:
-            return False
-        self.switch_keys = cleaned
-        self.version += 1
-        return True
-
-    def break_stroke(self):
-        # 保留接口兼容调用方；按 15 秒冷却扫描时短暂丢定位不重置冷却计时
-        pass
 
     def scan_remaining(self, mono=None):
         if self._last_scan_mono is None:
@@ -400,13 +410,6 @@ class SweepTracker:
         removed = self.catches.pop()
         self.version += 1
         return removed
-
-    def clear_catches(self):
-        if not self.catches:
-            return False
-        self.catches.clear()
-        self.version += 1
-        return True
 
     def catch_summary(self):
         return {

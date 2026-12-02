@@ -1,4 +1,4 @@
-﻿import math
+import math
 import unittest
 from unittest.mock import Mock, patch
 
@@ -7,7 +7,7 @@ import numpy as np
 
 from bsm.capture import game_title_fallback, scaled_roi
 from bsm.locator import CENTER, FRAME_SIZE, Fix, Matcher, Tracker, minimap_visible
-from bsm.mapdata import ROOT, SIZE, MapData, build_maps, read_image, tile_pixel
+from bsm.mapdata import LEVELS, ROOT, SIZE, MapData, cache_paths, read_image, tile_pixel
 
 
 class CoordinatesTest(unittest.TestCase):
@@ -97,9 +97,13 @@ class LocalizationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cv2.setNumThreads(2)
-        if "xysg" not in build_maps():
-            raise unittest.SkipTest("缺少新芽山谷瓦片")
-        cls.data = MapData("xysg")
+        cache = ROOT / "maps" / "cache"
+        if not all(path.is_file() for level in LEVELS for path in cache_paths(cache, "xysg", level)):
+            raise unittest.SkipTest("缺少新芽山谷地图缓存")
+        cls.data = MapData.__new__(MapData)
+        cls.data.region, cls.data.cache = "xysg", cache
+        cls.data.tiles = cache.parent / "tiles" / "xysg"
+        cls.data._load_cache()
         cls.matcher = Matcher({"xysg": cls.data})
 
     def test_synthetic_map_crop(self):
@@ -117,6 +121,7 @@ class LocalizationTest(unittest.TestCase):
                     self.assertIsNotNone(fix)
                     self.assertLessEqual(math.hypot(fix.x-x, fix.y-y), 3)
 
+    @unittest.skipUnless((ROOT / "samples").is_dir(), "缺少本地截图样本")
     def test_real_sample_anchors(self):
         anchors = {"mini_0000.png": (3238, 6128), "mini_0040.png": (3332, 5424),
                    "mini_0200.png": (5654, 4856)}
@@ -129,6 +134,7 @@ class LocalizationTest(unittest.TestCase):
                 self.assertLessEqual(math.hypot(fix.x-x, fix.y-y), 5)
                 self.assertGreater(fix.margin, .1)
 
+    @unittest.skipUnless((ROOT / "samples").is_dir(), "缺少本地截图样本")
     def test_loading_screen_resets_track_and_keeps_ring_gate_closed(self):
         tracker = Tracker(self.matcher)
         samples = ROOT / "samples" / "seq5"

@@ -1,28 +1,23 @@
-"""Inventory and opt-in downloads for third-party map assets."""
+"""Developer helpers for fetching raw map tiles and POI data."""
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from io import BytesIO
-import logging
 from pathlib import Path
-import re
 from tempfile import NamedTemporaryFile
-from threading import Event, Lock
+from threading import Lock
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import urlopen
-import zipfile
 from xml.etree import ElementTree
 
 from PIL import Image
 
-from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
-from .poi import FILES, decode_text, point_entries, valid_point
+from bsm.mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
+from bsm.poi import FILES, decode_text, point_entries, valid_point
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
 POI_BASE = "https://promilia.wiki/interactive-map"
-ICONS = ("teleport-portal", "teleport-star", "teleport-simple", "kibo-puzzle", "challenge", "wumi",
-         "astraxiom", "kibo", "viewpoint", "chest", "reading", "repair", "altar-part", "other-play",
-         "egg", "sidequest", "task-point", "pending-task", "check")
+ICONS = ("kibo", "egg", "teleport-star")  # 只保留扫图与传送点用到的图标（首领用 boss.svg）
 CELLS = sorted(((x, y) for y in range(-16, 16) for x in range(-16, 16)),
                key=lambda cell: (cell[0] + .5)**2 + (cell[1] + .5)**2)
 REQUEST_GAP = .25
@@ -82,21 +77,6 @@ def _present(path):
         return False
 
 
-def missing_assets(root=ROOT / "maps"):
-    tiles = {}
-    for region in TILE_REGIONS:
-        paths = [path for path, _ in _tiles(root, region)]
-        present = sum(_present(path) for path in paths)
-        marked = sum(not path.is_file() and _present(_marker(path)) for path in paths)
-        tiles[region] = {"present": present, "expected": len(paths), "marked": marked,
-                         "missing": len(paths) - present - marked}
-    paths = [path for path, _ in _pois(root)]
-    missing = [(path.relative_to(root / "poi") if path.is_relative_to(root / "poi")
-                else path.relative_to(root)).as_posix() for path in paths if not _present(path)]
-    return {"tiles": tiles, "poi": {"present": len(paths) - len(missing),
-                                     "expected": len(paths), "missing": missing}}
-
-
 def _request_slot(stop_event):
     global _last_request
     with _request_lock:
@@ -153,7 +133,7 @@ def _fetch(path, url, tile, stop_event):
 
 def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIONS,
                  include_poi=True, tile_finished=None, tile_error=None):
-    """Report completed missing files (including confirmed absent tiles), then return new files."""
+    """Download missing map tiles and POI assets into root, returning written file count."""
     groups = {
         region: [(path, url) for path, url in _tiles(root, region)
                  if not _present(path) and (path.is_file() or not _present(_marker(path)))]
@@ -210,61 +190,3 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
         new_files += _fetch(path, url, False, stop_event)
         report("点位 · 星原档案室")
     return new_files
-
-
-# —— 从本项目 GitHub 发布页下载素材包（首选；原站逐张抓取只作备用）——
-_BUNDLE_MEMBER = re.compile(
-    r"maps/(?:tiles/(?:xysg|fls)/-?\d{1,2}_-?\d{1,2}\.png(?:\.404)?"
-    r"|poi/tc-\d{6}\.js|poi/icons/[a-z-]{2,32}\.(?:png|svg)|native/tex_minimap_\d{6}\.webp)")
-BUNDLE_LIMIT = 300_000_000  # 素材包大小上限（防止异常响应占满磁盘）
-
-
-def download_bundle(progress, stop_event, *, root=ROOT / "maps", release=None, opener=urlopen):
-    """下载 GitHub 发布页的 APbetterMap-assets-*.zip 并只解出缺失文件。
-
-    返回新写入的文件数。取消时返回 0；找不到素材包或网络失败时抛出异常，由调用方改用原站备用。
-    """
-    from .update import assets_bundle, latest_release
-    release = release or latest_release(opener=opener)
-    bundle = assets_bundle(release)
-    if bundle is None:
-        raise LookupError("最新发布里没有素材包")
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    archive = root / ".assets-bundle.zip.part"
-    total = bundle["size"] or 0
-    received = 0
-    progress(0, max(total, 1), "正在从 GitHub 下载素材包")
-    try:
-        with opener(bundle["url"], timeout=60) as reply, open(archive, "wb") as output:
-            while not stop_event.is_set():
-                chunk = reply.read(1 << 20)
-                if not chunk:
-                    break
-                received += len(chunk)
-                if received > BUNDLE_LIMIT:
-                    raise ValueError("素材包大小异常")
-                output.write(chunk)
-                progress(min(received, total or received), max(total, received, 1),
-                         f"GitHub 素材包 · {received / 1e6:.0f}/{(total or received) / 1e6:.0f} MB")
-        if stop_event.is_set():
-            return 0
-        written = 0
-        with zipfile.ZipFile(archive) as bundle_zip:
-            members = [m for m in bundle_zip.infolist() if not m.is_dir()]
-            for member in members:
-                name = member.filename.replace("\\", "/")
-                if not _BUNDLE_MEMBER.fullmatch(name) or member.file_size > 20_000_000:
-                    continue  # 白名单之外的条目（说明文件、异常路径）一律跳过
-                target = root / name[len("maps/"):]
-                if _present(target):
-                    continue
-                data = bundle_zip.read(member)
-                if not _valid(target, data):
-                    logging.warning("忽略无效的素材包文件：%s", name)
-                    continue
-                _write(target, data)
-                written += 1
-        return written
-    finally:
-        archive.unlink(missing_ok=True)

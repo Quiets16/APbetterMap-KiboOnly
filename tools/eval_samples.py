@@ -1,4 +1,4 @@
-﻿"""用实录截图比较匹配算法并重放跟踪。"""
+"""用实录截图比较匹配算法并重放跟踪。"""
 import argparse
 import math
 from pathlib import Path

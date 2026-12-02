@@ -9,6 +9,15 @@ def search_size(width, height):
     return min(int(.45 * width), height), height // 2
 
 
+def prior_circle(width, height):
+    base = min(height, width * 9/16)
+    return .1338*base, .1144*base, .0855*base
+
+
+def prior_distance(circle, prior):
+    return max(abs(value - expected) for value, expected in zip(circle, prior)) / prior[2]
+
+
 def roi_bounds(cx, cy, radius):
     scale = radius / RADIUS
     x, y = CENTER
@@ -82,12 +91,43 @@ def plausible(cx, cy, radius, height):
 
 
 def detect_minimap(client_bgr, client_size=None):
-    """接受完整客户区或从 (0, 0) 截取的左上角；返回客户区坐标。"""
+    """返回客户区圆形坐标及分数，优先检查默认 HUD 布局。"""
+    detection, _ = calibrate_minimap(client_bgr, client_size)
+    return detection
+
+
+def calibrate_minimap(client_bgr, client_size=None, cached=None):
     width, height = client_size or client_bgr.shape[1::-1]
     sw, sh = search_size(width, height)
     area = client_bgr[:sh, :sw]
     if min(area.shape[:2]) < 20:
-        return None
+        return None, None
+    prior = prior_circle(width, height)
+    gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    offsets = np.array([(x, y, r) for x in (-1, 0, 1) for y in (-1, 0, 1)
+                        for r in (-1, 0, 1)], dtype=np.float32)
+    nearby = np.asarray(prior, dtype=np.float32) + offsets * (.02 * prior[2])
+    scores, _ = _ridge(gray, nearby)
+    index = scores.argmax()
+    refined = tuple(map(float, nearby[index]))
+    detected = None
+    if scores[index] >= 6:
+        registered = _register(gray, *refined)
+        for circle in (registered, refined, prior):
+            if (circle and prior_distance(circle, prior) <= .05
+                    and minimap_visible(crop_roi(area, roi_bounds(*circle)))):
+                detected = (*circle, float(scores[index]))
+                break
+    if cached and minimap_visible(crop_roi(area, roi_bounds(*cached))):
+        return (*cached, 0.), "cache"
+    if detected is not None:
+        return detected, "prior"
+    detected = _detect_hough(area, gray, height, prior)
+    return detected, "hough" if detected else None
+
+
+def _detect_hough(area, full_gray, height, prior):
+    sh, sw = area.shape[:2]
     scale = min(1., 680 / height)
     small = cv2.resize(area, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else area
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
@@ -107,23 +147,23 @@ def detect_minimap(client_bgr, client_size=None):
     candidates = circles[0][:48].copy()
     candidates[:, 2] += 1  # 霍夫投票来自圆环的边缘。
     score, _ = _ridge(gray.astype(np.float32), candidates)
-    gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    selected = np.unique(np.r_[np.arange(min(4, len(candidates))), np.argsort(score)[-3:]])
+    nearest = np.argsort(np.max(np.abs(candidates / scale - prior), axis=1))[:3]
+    selected = np.unique(np.r_[np.arange(min(4, len(candidates))), np.argsort(score)[-3:], nearest])
     seeds = candidates[selected] / scale
     seeds[:, :2] += .5/scale - .5
     for step in (1.5/scale, .5/scale):
         offsets = np.array([(x, y, r) for x in range(-2, 3) for y in range(-2, 3)
                             for r in range(-2, 3)], dtype=np.float32) * step
         nearby = (seeds[:, None] + offsets).reshape(-1, 3)
-        scores, quadrants = _ridge(gray, nearby)
+        scores, quadrants = _ridge(full_gray, nearby)
         indices = scores.reshape(len(seeds), -1).argmax(axis=1) + np.arange(len(seeds))*len(offsets)
         seeds = nearby[indices]
-    for index in indices[np.argsort(scores[indices])[::-1]]:
+    for index in sorted(indices, key=lambda i: (prior_distance(nearby[i], prior), -scores[i])):
         cx, cy, radius = map(float, nearby[index])
         if not (plausible(cx, cy, radius, height) and radius <= cx < sw-radius
                 and radius <= cy < sh-radius and quadrants[index] >= 3 and scores[index] >= 6):
             continue
-        registered = _register(gray, cx, cy, radius)
+        registered = _register(full_gray, cx, cy, radius)
         if (registered and plausible(*registered, height)
                 and minimap_visible(crop_roi(area, roi_bounds(*registered)))):
             return *registered, float(scores[index])

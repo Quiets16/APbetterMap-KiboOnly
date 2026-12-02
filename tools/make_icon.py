@@ -1,150 +1,138 @@
-"""生成软件图标 assets/app.ico / app.png（纯 PIL 绘制，无外部素材）。"""
-import math
+"""从指定图片裁剪主体或基于现有 app.png 生成软件图标 assets/app.ico / app.png。"""
+import argparse
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+import cv2
+import numpy as np
+from PIL import Image, ImageFilter
 
 ROOT = Path(__file__).resolve().parents[1]
-S = 1024  # 画布尺寸，最后缩小得到各尺寸
+ASSETS = ROOT / "assets"
+ICON_SIZES = [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+OUT_SIZE = 512
 
 
-def lerp(a, b, t):
-    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+def extract_subject(src_path: Path) -> Image.Image:
+    """从纯色背景图片中平滑抠出主体并居中铺排到 512×512 透明画布。"""
+    with Image.open(src_path) as raw:
+        rgba = raw.convert("RGBA")
+    arr = np.array(rgba)
+    rgb = arr[:, :, :3]
+    alpha_in = arr[:, :, 3]
+
+    # 若原图已带有效透明通道且无实心背景，直接按 alpha 裁剪放大
+    if int(alpha_in.min()) < 200 and int((alpha_in < 16).sum()) > arr.shape[0] * arr.shape[1] * 0.1:
+        ys, xs = np.where(alpha_in > 12)
+        if xs.size and ys.size:
+            cropped = rgba.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+            return _fit_square(cropped, OUT_SIZE)
+
+    # 1. 使用无振铃的 INTER_LINEAR 放大，避免双三次插值在白边外产生暗环伪影
+    scale = 8 if max(rgb.shape[:2]) < 160 else 2
+    if scale > 1:
+        rgb_up = cv2.resize(rgb, (rgb.shape[1] * scale, rgb.shape[0] * scale), interpolation=cv2.INTER_LINEAR)
+    else:
+        rgb_up = rgb.copy()
+
+    h, w = rgb_up.shape[:2]
+    rgb_f = rgb_up.astype(np.float32)
+
+    # 2. 采样四边中位数作为背景基准色
+    border = np.concatenate([rgb_f[0, :], rgb_f[-1, :], rgb_f[:, 0], rgb_f[:, -1]], axis=0)
+    bg = np.median(border, axis=0)
+
+    # 3. 识别前景最大连通域并填充内部（防止内部细节产生孔洞）
+    dist = np.linalg.norm(rgb_f - bg, axis=2)
+    fg_seed = (dist > 28.0).astype(np.uint8)
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_seed)
+    if n_labels <= 1:
+        raise ValueError(f"未能从图片中识别出前景主体：{src_path}")
+    main_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    fg_mask = (labels == main_label).astype(np.uint8)
+
+    # 仅保留外部背景的补集作为实心前景轮廓（内部白色眼睛完全保留）
+    bg_inv = 1 - fg_mask
+    _, bg_labels = cv2.connectedComponents(bg_inv)
+    ext_labels = {int(bg_labels[0, 0]), int(bg_labels[0, w - 1]), int(bg_labels[h - 1, 0]), int(bg_labels[h - 1, w - 1])}
+    solid_fg = (~np.isin(bg_labels, [lbl for lbl in ext_labels if lbl != 0])).astype(np.float32)
+
+    # 4. 稍微收缩 1px 避开原图外围暗色过渡像素，再平滑轮廓并重映射抗锯齿边缘
+    trim_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    solid_fg = cv2.erode(solid_fg, trim_k, iterations=1)
+    blur_sigma = max(1.0, 0.45 * scale)
+    smooth = cv2.GaussianBlur(solid_fg, (0, 0), blur_sigma)
+    alpha = np.clip((smooth - 0.42) / (0.68 - 0.42), 0.0, 1.0)
+    alpha = cv2.GaussianBlur(alpha, (0, 0), max(0.6, 0.14 * scale))
+    alpha[alpha < 0.02] = 0.0
+
+    # 5. 边缘去背景色偏（外圈白边像素直接提纯为纯白，避免任意深浅背景下出现灰线）
+    sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+    edge = (alpha > 0.02) & (alpha < 0.99)
+    if np.any(edge):
+        denom = np.maximum(alpha[edge], 0.45)[:, None]
+        unmixed = (rgb_f[edge] - (1.0 - alpha[edge])[:, None] * bg) / denom
+        rgb_f[edge] = np.clip(unmixed, 0.0, 255.0)
+    white_rim = (alpha > 0.02) & (alpha < 0.995) & (sat < 45.0)
+    if np.any(white_rim):
+        rgb_f[white_rim] = 255.0
+    rgb_f[alpha <= 0.02] = 255.0
+
+    # 6. 紧致裁剪主体并居中放入 512×512 画布（四周约 6% 留白）
+    ys, xs = np.where(alpha > 0.05)
+    if not xs.size or not ys.size:
+        raise ValueError(f"未能从图片中识别出前景主体：{src_path}")
+    x1, x2 = int(xs.min()), int(xs.max()) + 1
+    y1, y2 = int(ys.min()), int(ys.max()) + 1
+    out_rgba = np.dstack([
+        np.clip(np.round(rgb_f[y1:y2, x1:x2]), 0, 255).astype(np.uint8),
+        np.clip(np.round(alpha[y1:y2, x1:x2] * 255.0), 0, 255).astype(np.uint8),
+    ])
+    subject = Image.fromarray(out_rgba, mode="RGBA")
+    canvas = _fit_square(subject, OUT_SIZE, pad_ratio=0.06)
+
+    # 7. 仅对 RGB 通道做轻微锐化（保持 alpha 边缘顺滑）
+    r, g, b, a = canvas.split()
+    sharp_rgb = Image.merge("RGB", (r, g, b)).filter(ImageFilter.UnsharpMask(radius=1.5, percent=55, threshold=3))
+    sr, sg, sb = sharp_rgb.split()
+    return Image.merge("RGBA", (sr, sg, sb, a))
 
 
-def vertical_gradient(size, top, bottom):
-    image = Image.new("RGBA", (size, size))
-    draw = ImageDraw.Draw(image)
-    for y in range(size):
-        draw.line([(0, y), (size, y)], fill=lerp(top, bottom, y / (size - 1)) + (255,))
-    return image
+def _fit_square(subject: Image.Image, size: int, pad_ratio: float = 0.06) -> Image.Image:
+    max_span = max(1, round(size * (1.0 - 2.0 * pad_ratio)))
+    sw, sh = subject.size
+    ratio = min(max_span / sw, max_span / sh)
+    nw, nh = max(1, round(sw * ratio)), max(1, round(sh * ratio))
+    resized = subject.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2), resized)
+    return canvas
 
 
-def rounded_mask(size, radius, inset=0):
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((inset, inset, size - 1 - inset, size - 1 - inset),
-                                           radius=radius, fill=255)
-    return mask
-
-
-def circle_mask(size, cx, cy, r):
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
-    return mask
-
-
-def blob(draw, cx, cy, r, color, seed, points=14, wobble=.22):
-    pts = []
-    for i in range(points):
-        a = 2 * math.pi * i / points
-        k = 1 + wobble * math.sin(a * 3 + seed) * math.cos(a * 2 - seed * .7)
-        pts.append((cx + r * k * math.cos(a), cy + r * k * math.sin(a)))
-    draw.polygon(pts, fill=color)
-
-
-def terrain(size, cx, cy, r):
-    """圆形小地图里的地形：草地、山地、湖泊、河流、道路、等高线。"""
-    image = Image.new("RGBA", (size, size), (44, 104, 86, 255))
-    draw = ImageDraw.Draw(image)
-    blob(draw, cx - r * .35, cy - r * .30, r * .55, (66, 132, 96, 255), 1.3)
-    blob(draw, cx + r * .40, cy + r * .35, r * .50, (78, 145, 101, 255), 2.1)
-    blob(draw, cx + r * .10, cy - r * .55, r * .35, (104, 160, 104, 255), .4)
-    blob(draw, cx - r * .45, cy + r * .45, r * .38, (58, 120, 92, 255), 3.3)
-    # 湖泊 + 河流
-    blob(draw, cx + r * .52, cy - r * .40, r * .30, (56, 178, 196, 255), 5.0, wobble=.3)
-    river = [(cx + r * .35, cy - r * .25), (cx + r * .15, cy + r * .05), (cx + r * .25, cy + r * .30),
-             (cx + r * .05, cy + r * .62), (cx - r * .10, cy + r * 1.1)]
-    draw.line(river, fill=(56, 178, 196, 255), width=round(r * .09), joint="curve")
-    image = image.filter(ImageFilter.GaussianBlur(r * .012))
-    draw = ImageDraw.Draw(image)
-    # 等高线
-    for i, (ox, oy, rr) in enumerate(((-.35, -.30, .42), (-.35, -.30, .28), (.40, .35, .38),
-                                      (.40, .35, .22), (-.45, .45, .25))):
-        x, y, q = cx + r * ox, cy + r * oy, r * rr
-        draw.ellipse((x - q, y - q * .8, x + q, y + q * .8), outline=(255, 255, 255, 40),
-                     width=max(2, round(r * .012)))
-    # 小路
-    road = [(cx - r * 1.1, cy + r * .10), (cx - r * .55, cy + r * .02), (cx - r * .15, cy + r * .16),
-            (cx + r * .05, cy + r * .02), (cx + r * .45, cy + r * .12), (cx + r * 1.1, cy - r * .05)]
-    draw.line(road, fill=(226, 205, 150, 230), width=round(r * .055), joint="curve")
-    return image
-
-
-def star(draw, cx, cy, r, color):
-    inner = r * .28
-    pts = []
-    for i in range(8):
-        a = -math.pi / 2 + i * math.pi / 4
-        q = r if i % 2 == 0 else inner
-        pts.append((cx + q * math.cos(a), cy + q * math.sin(a)))
-    draw.polygon(pts, fill=color)
-
-
-def build():
-    base = vertical_gradient(S, (30, 62, 104), (12, 22, 42))
-    icon = Image.new("RGBA", (S, S))
-    icon.paste(base, (0, 0), rounded_mask(S, 230, inset=24))
-    # 顶部柔光
-    glow = Image.new("RGBA", (S, S))
-    ImageDraw.Draw(glow).ellipse((S * .05, -S * .35, S * .95, S * .45), fill=(120, 170, 230, 70))
-    glow = glow.filter(ImageFilter.GaussianBlur(60))
-    icon.alpha_composite(Image.composite(glow, Image.new("RGBA", (S, S)), rounded_mask(S, 230, inset=24)))
-
-    cx, cy, r = S * .5, S * .53, S * .33
-    # 圆形小地图阴影
-    shadow = Image.new("RGBA", (S, S))
-    ImageDraw.Draw(shadow).ellipse((cx - r, cy - r + 22, cx + r, cy + r + 22), fill=(0, 0, 0, 140))
-    icon.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(28)))
-    land = terrain(S, cx, cy, r)
-    # 边缘暗角，像游戏小地图
-    vignette = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(vignette).ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
-    vignette = ImageChops.multiply(vignette, Image.radial_gradient("L").resize((S, S)).point(lambda v: 255 - v * .5))
-    dark = Image.new("RGBA", (S, S), (8, 20, 30, 255))
-    land = Image.composite(land, dark, vignette.filter(ImageFilter.GaussianBlur(30)))
-    icon.paste(land, (0, 0), circle_mask(S, cx, cy, r))
-    ring = ImageDraw.Draw(icon)
-    ring.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(236, 244, 255, 235), width=18)
-    ring.ellipse((cx - r - 16, cy - r - 16, cx + r + 16, cy + r + 16), outline=(140, 190, 240, 90), width=6)
-
-    # 视野扇形
-    cone = Image.new("RGBA", (S, S))
-    ImageDraw.Draw(cone).pieslice((cx - r * .8, cy - r * .8, cx + r * .8, cy + r * .8), -130, -50,
-                                  fill=(255, 255, 255, 60))
-    icon.alpha_composite(Image.composite(cone.filter(ImageFilter.GaussianBlur(10)),
-                                         Image.new("RGBA", (S, S)), circle_mask(S, cx, cy, r)))
-
-    # 金色玩家箭头（带阴影、高光面）
-    k = S / 1024
-    arrow = [(cx, cy - 150 * k), (cx + 100 * k, cy + 105 * k), (cx, cy + 55 * k), (cx - 100 * k, cy + 105 * k)]
-    sh = Image.new("RGBA", (S, S))
-    ImageDraw.Draw(sh).polygon([(x + 10 * k, y + 18 * k) for x, y in arrow], fill=(0, 0, 0, 160))
-    icon.alpha_composite(sh.filter(ImageFilter.GaussianBlur(14)))
-    d = ImageDraw.Draw(icon)
-    d.polygon(arrow, fill=(246, 200, 110, 255))
-    d.polygon([arrow[0], arrow[2], arrow[3]], fill=(214, 158, 64, 255))
-    d.line(arrow + [arrow[0]], fill=(255, 247, 226, 255), width=round(14 * k), joint="curve")
-
-    # 右上角四角星 + 小星
-    sparkle = Image.new("RGBA", (S, S))
-    sd = ImageDraw.Draw(sparkle)
-    star(sd, S * .79, S * .21, S * .105, (255, 236, 180, 255))
-    star(sd, S * .885, S * .335, S * .04, (200, 225, 255, 230))
-    halo = Image.new("RGBA", (S, S))
-    ImageDraw.Draw(halo).ellipse((S * .69, S * .11, S * .89, S * .31), fill=(255, 220, 140, 110))
-    icon.alpha_composite(halo.filter(ImageFilter.GaussianBlur(30)))
-    icon.alpha_composite(sparkle)
-    return icon
+def build_from_png(png_path: Path) -> Image.Image:
+    with Image.open(png_path) as raw:
+        rgba = raw.convert("RGBA")
+    return rgba if rgba.size == (OUT_SIZE, OUT_SIZE) else rgba.resize((OUT_SIZE, OUT_SIZE), Image.Resampling.LANCZOS)
 
 
 def main():
-    out = ROOT / "assets"
-    out.mkdir(exist_ok=True)
-    icon = build()
-    icon.resize((512, 512), Image.Resampling.LANCZOS).save(out / "app.png")
-    sizes = [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
-    icon.resize((256, 256), Image.Resampling.LANCZOS).save(out / "app.ico", sizes=sizes)
-    print("已生成", out / "app.ico")
+    parser = argparse.ArgumentParser(description="生成软件图标 assets/app.png 与 assets/app.ico")
+    parser.add_argument("--src", type=Path, default=None, help="源图片路径（不传则直接从现有 assets/app.png 重建 .ico）")
+    args = parser.parse_args()
+
+    ASSETS.mkdir(exist_ok=True)
+    png_out = ASSETS / "app.png"
+    ico_out = ASSETS / "app.ico"
+
+    if args.src is not None:
+        icon = extract_subject(args.src)
+        icon.save(png_out)
+    else:
+        if not png_out.is_file():
+            raise FileNotFoundError(f"未找到 {png_out}，请通过 --src <图片路径> 指定源图")
+        icon = build_from_png(png_out)
+
+    icon.resize((256, 256), Image.Resampling.LANCZOS).save(ico_out, format="ICO", sizes=ICON_SIZES)
+    print("已生成", png_out, "与", ico_out)
 
 
 if __name__ == "__main__":

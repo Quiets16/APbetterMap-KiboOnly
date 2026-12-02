@@ -2,20 +2,47 @@
 import ctypes as c
 from ctypes import wintypes as w
 from queue import SimpleQueue
+import re
 from threading import Event, Thread
 
 from . import capture
 
 WM_QUIT, WM_HOTKEY = 0x12, 0x312
-MODIFIERS = 0x0002 | 0x0001 | 0x4000  # Ctrl, Alt, no repeat
+MODIFIERS = {"Ctrl": 0x0002, "Alt": 0x0001, "Shift": 0x0004}
+DEFAULT_OVERLAY_KEY = "Ctrl+M"
 
 
 def parse_hotkey(value):
-    if isinstance(value, str):
-        letter = value.strip()
-        if len(letter) == 1 and letter.isascii() and letter.isalpha():
-            return letter.upper()
-    return None
+    """Normalize a combo for storage and display, including legacy letters."""
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    *modifiers, key = (part.strip().upper() for part in value.split("+"))
+    if not modifiers and re.fullmatch("[A-Z]", key):
+        modifiers = ["CTRL", "ALT"]
+    if (len(set(modifiers)) != len(modifiers)
+            or set(modifiers) - {"CTRL", "ALT", "SHIFT"}
+            or not {"CTRL", "ALT"}.intersection(modifiers)
+            or not re.fullmatch(r"[A-Z0-9]|F(?:[1-9]|1[0-2])", key)):
+        return None
+    return "+".join([mod for mod in MODIFIERS if mod.upper() in modifiers] + [key])
+
+
+def hotkey_hint(settings):
+    return f"{settings['hotkey']} 展开/小窗"
+
+
+def event_hotkey(keycode, state):
+    """Tk on Windows supplies a virtual-key code, even for shifted digits.
+    Alt is 0x20000; 0x8 is NumLock on Windows and must not count as Alt."""
+    if 0x30 <= keycode <= 0x39 or 0x41 <= keycode <= 0x5A:
+        key = chr(keycode)
+    elif 0x70 <= keycode <= 0x7B:
+        key = f"F{keycode - 0x6F}"
+    else:
+        return None
+    mods = [name for name, mask in (("Ctrl", 0x4), ("Alt", 0x20000), ("Shift", 0x1))
+            if state & mask]
+    return parse_hotkey("+".join([*mods, key])) if mods else None
 
 
 class GlobalHotkey:
@@ -24,10 +51,13 @@ class GlobalHotkey:
         self.events = SimpleQueue()
         self.binding = None
 
-    def start(self, letter):
-        if self.binding and self.binding.letter == letter:
+    def start(self, combo):
+        combo = parse_hotkey(combo)
+        if combo is None:
+            return False
+        if self.binding and self.binding.combo == combo:
             return True
-        replacement = _Binding(letter, self.events, self.binding_id)
+        replacement = _Binding(combo, self.events, self.binding_id)
         replacement.start()
         replacement.ready.wait()
         if not replacement.registered:
@@ -44,10 +74,10 @@ class GlobalHotkey:
 
 
 class _Binding(Thread):
-    def __init__(self, letter, events, binding_id):
+    def __init__(self, combo, events, binding_id):
         super().__init__(daemon=True, name="悬浮窗快捷键")
         self.binding_id = binding_id
-        self.letter = letter
+        self.combo = combo
         self.events = events
         self.ready = Event()
         self.registered = False
@@ -63,7 +93,10 @@ class _Binding(Thread):
             msg = w.MSG()
             peek(c.byref(msg), None, 0, 0, 0)
             self.thread_id = capture.thread_id()
-            self.registered = bool(register(None, self.binding_id, MODIFIERS, ord(self.letter)))
+            *mods, key = self.combo.split("+")
+            flags = 0x4000 | sum(MODIFIERS[mod] for mod in mods)  # MOD_NOREPEAT
+            virtual_key = ord(key) if len(key) == 1 else 0x6F + int(key[1:])
+            self.registered = bool(register(None, self.binding_id, flags, virtual_key))
         finally:
             self.ready.set()
         if self.registered:
