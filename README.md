@@ -18,13 +18,10 @@
 
 ## 🚀 快速开始
 
-1. 前往 [Releases](https://github.com/Quiets16/APbetterMap-KiboOnly/releases) 下载 `APbetterMap-KiboOnly-v1.0-win64.zip`，解压到一个**可写目录**（请勿放在 `C:\Program Files` 等受系统保护目录下）。
-2. 双击运行 `APbetterMap-KiboOnly.exe`（无需安装 Python）。
-3. 将游戏设置为**窗口模式或无边框全屏**并保持左上角小地图可见。发行版内置预构建地图缓存，首次启动即可直接打开使用。
-4. 若你需要在游戏内使用「自动切人 / 自动冲刺」且游戏以管理员权限运行，可在侧栏「扫图」页的自动按键卡片中点击「一键重启」以管理员身份重启，或手动右键以管理员权限启动 `APbetterMap-KiboOnly.exe`。
-5. 进游戏后按 `S` 开启扫图、按 `Ctrl+M` 切换悬浮小窗，可在侧栏「路线」选择内置路线跟着跑。
+- **GitHub Releases**：[APbetterMap-KiboOnly-v1.0-win64.zip](https://github.com/Quiets16/APbetterMap-KiboOnly/releases)
+- **中国移动云盘**：[点击下载](https://yun.139.com/shareweb/#/w/i/2yA8Y9zURZVbc)（`https://yun.139.com/shareweb/#/w/i/2yA8Y9zURZVbc`）
 
-> **更新保留数据**：关闭旧版后将新压缩包解压覆盖原目录（或将旧目录的 `data/` 与 `config.json` 复制到新目录）即可保留配置与记录。
+解压到可写目录后双击 `APbetterMap-KiboOnly.exe`（游戏需窗口或无边框全屏；更新时直接覆盖原目录即可保留 `data/` 与 `config.json`）。
 
 ---
 
