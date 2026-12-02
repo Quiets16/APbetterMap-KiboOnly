@@ -2,7 +2,6 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/平台-Windows-2677B8" alt="Windows">
-  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/版本-v1.0-E5A93C" alt="Version v1.0">
   <a href="https://github.com/Quiets16/APbetterMap-KiboOnly/releases"><img src="https://img.shields.io/github/v/release/Quiets16/APbetterMap-KiboOnly" alt="GitHub Releases"></a>
 </p>
@@ -17,7 +16,30 @@
 
 ---
 
+## 🚀 快速开始
+
+1. 前往 [Releases](https://github.com/Quiets16/APbetterMap-KiboOnly/releases) 下载 `APbetterMap-KiboOnly-v1.0-win64.zip`，解压到一个**可写目录**（请勿放在 `C:\Program Files` 等受系统保护目录下）。
+2. 双击运行 `APbetterMap-KiboOnly.exe`（无需安装 Python）。
+3. 将游戏设置为**窗口模式或无边框全屏**并保持左上角小地图可见。发行版内置预构建地图缓存，首次启动即可直接打开使用。
+4. 若你需要在游戏内使用「自动切人 / 自动冲刺」且游戏以管理员权限运行，可在侧栏「扫图」页的自动按键卡片中点击「一键重启」以管理员身份重启，或手动右键以管理员权限启动 `APbetterMap-KiboOnly.exe`。
+5. 进游戏后按 `S` 开启扫图、按 `Ctrl+M` 切换悬浮小窗，可在侧栏「路线」选择内置路线跟着跑。
+
+> **更新保留数据**：关闭旧版后将新压缩包解压覆盖原目录（或将旧目录的 `data/` 与 `config.json` 复制到新目录）即可保留配置与记录。
+
+---
+
 ## ✨ 核心功能
+
+- 🧭 **实时定位**：支持新芽山谷、弗利斯城邦、夏露露村自动识别与朝向轨迹显示
+- ◎ **扫图覆盖与冷却追踪**：骑乘 100m / 步行 35m 覆盖标记、15 秒自动扫描、切人/上下坐骑重置冷却、每日 04:00 刷新，未覆盖奇波与首领距离列表及传送点常驻
+- 🗺️ **内置扫图路线指引**：内置新芽山谷与弗利斯城邦多套矢量扫图路线，支持分段独立显隐、跳转起点与同步悬浮窗/手机端
+- ⌨️ **自动切人与自动冲刺**：骑乘时定时循环切人及冲刺就绪自动 Shift，内置管理员检测与「一键重启」提权
+- 📸 **特殊奇波自动识别与图库**：自动识别异色 / 星彩 / 闪光并保存截图，支持图库预览与一键定位地图
+- 🗗 **悬浮小窗与手机同步**：`Ctrl+M` 切换置顶穿透小窗（支持对截屏隐身），同 Wi-Fi 手机扫码查看与远程控制扫图
+- ❓ **刷新机制图解与深浅主题**：顶栏「?」内置大世界刷新机制图解，「☀ / ☾」实时同步切换深浅外观
+
+<details>
+<summary>展开查看功能详情</summary>
 
 | 功能 | 说明 |
 | --- | --- |
@@ -31,6 +53,8 @@
 | 📱 手机局域网同步 | 顶栏手机图标开启同 Wi-Fi 扫码同步查看实时位置、扫图统计与当前激活路线，并支持在手机端远程控制扫图开关、覆盖显隐与清空。 |
 | ❓ 内置刷新图解与深浅主题 | 顶栏「?」内置大世界扫描/加载与刷新机制图解（[@坐看云起i](https://space.bilibili.com/108344724) 制图）；「☀ / ☾」实时同步切换主窗、悬浮窗、弹窗与手机端深浅配色。 |
 
+</details>
+
 ---
 
 ## ⌨️ 快捷键与操作速查
@@ -43,35 +67,6 @@
 | `F` | 主窗口内 | 回到当前定位并恢复跟随 |
 | `Esc` | 主窗口 / 设置 | 退出小窗编辑模式或取消快捷键录入 |
 | 小窗工具条 `−` / `+` / `✥·✓` / `⤢` | 悬浮小窗 | 依次为：缩小视图、放大视图、进入/锁定位置大小（编辑态滚轮调透明度）、展开主窗口 |
-
----
-
-## 🚀 快速开始
-
-### 方式一：下载打包版（推荐）
-
-1. 前往 [Releases](https://github.com/Quiets16/APbetterMap-KiboOnly/releases) 下载最新发布压缩包，解压到一个**可写目录**（请勿放在 `C:\Program Files` 等受系统保护目录下）。
-2. 双击运行 `APbetterMap-KiboOnly.exe`（无需安装 Python）。
-3. 将游戏设置为**窗口模式或无边框全屏**并保持左上角小地图可见。发行版若内置预构建地图缓存可实现首次秒开；无缓存时首次启动会自动生成地图缓存（约十余秒），之后即可使用。
-4. 若你需要在游戏内使用「自动切人 / 自动冲刺」且游戏以管理员权限运行，也可直接在侧栏「扫图」页的自动按键卡片中点击「一键重启」以管理员身份重启，或手动右键以管理员权限启动 `APbetterMap-KiboOnly.exe`。
-
-### 方式二：从源码运行
-
-需要 **Python 3.12+**（仅限 Windows 10/11）：
-
-```powershell
-# 1. 创建虚拟环境并安装运行与 OCR 依赖
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install mss numpy opencv-python pillow winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Globalization winrt-Windows.Graphics.Imaging winrt-Windows.Media.Ocr winrt-Windows.Security.Cryptography winrt-Windows.Storage.Streams
-
-# 2. 下载地图底图与扫图点位素材（保存在本地 maps/ 目录，不随 Git 仓库分发）
-python tools/fetch_tiles.py
-python tools/fetch_poi.py
-
-# 3. 启动程序
-python app.py
-```
 
 ---
 
@@ -95,28 +90,7 @@ python app.py
 | 独占全屏下无法定位或截屏黑屏？ | 在游戏图像设置中切换为**窗口模式**或**无边框全屏**。 |
 | 悬浮小窗挡住左上角小地图导致无法定位？ | 将小窗拖离游戏左上角区域，或在「设置 → 悬浮小窗」中开启「对截屏隐身」。 |
 | 手机扫码打不开局域网同步页？ | 确认手机与电脑连接在同一 Wi-Fi（且路由器未开启 AP 隔离）；首次开启时若弹出 Windows 防火墙提示，请勾选「专用网络」。 |
-| 游戏版本更新或地图有改动后如何更新缓存？ | 删除本地 `maps/cache/` 目录后重新运行，或用 `tools/fetch_*.py` 重新拉取素材。 |
-
----
-
-## 🛠️ 开发与打包
-
-```powershell
-# 运行单元测试（部分样本测试依赖本地 samples/，未随仓库发布，会自动跳过）
-python -m unittest discover -s tests
-
-# 离线回放本地小地图截图目录
-python app.py --selftest <截图目录>
-
-# 从指定图片裁剪主体并重新生成应用图标（assets/app.png / assets/app.ico）；不传 --src 则由现有 app.png 重建 .ico
-python tools/make_icon.py --src <图片路径>
-
-# 生成轻量化发行版地图目录（WebP ZIP 瓦片包 + 预构建 JPEG 缓存 + 精简扫图 POI JSON）
-python tools/pack_release_maps.py --dst ..\APbetterMap-KiboOnly\maps
-
-# 使用 PyInstaller 打包（需额外安装 pyinstaller）
-pyinstaller --noconfirm APbetterMap-KiboOnly.spec
-```
+| 游戏版本更新或地图有改动后怎么办？ | 等待本项目发布新版本更新包即可。 |
 
 ---
 
@@ -135,11 +109,11 @@ pyinstaller --noconfirm APbetterMap-KiboOnly.spec
 
 | 素材 | 来源 | 说明 |
 | --- | --- | --- |
-| 新芽山谷、弗利斯城邦底图瓦片 | B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（`wiki.biligame.com/ap`） | Git 仓库不附带；可用 `tools/fetch_tiles.py` 获取，或随发布包附带 |
-| 夏露露村底图、点位数据与图标 | 星原档案室 互动地图（`promilia.wiki`） | Git 仓库不附带；可用 `tools/fetch_poi.py` 获取，或随发布包附带 |
+| 新芽山谷、弗利斯城邦底图瓦片 | B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（`wiki.biligame.com/ap`） | Git 仓库不附带，随发布包附带 |
+| 夏露露村底图、点位数据与图标 | 星原档案室 互动地图（`promilia.wiki`） | Git 仓库不附带，随发布包附带 |
 | 游戏画面、地图美术、图标原画 | 《蓝色星原：旅谣》（积咪网络开发、蛮啾网络发行） | 由上述站点整理，本项目不直接提取游戏客户端文件 |
 
 - 地图点位数据由社区整理，**不保证准确、完整或与当前游戏版本完全一致**，可能包含未开放或已变更的内容。
-- 本工具仅供学习交流与个人游戏辅助，禁止用于任何商业用途；发布包中若附带第三方地图素材，亦仅供个人非商业使用，请勿二次分发。
+- 本工具仅供学习交流与个人游戏辅助，禁止用于任何商业用途；发布包中附带的第三方地图素材亦仅供个人非商业使用，请勿二次分发。
 - 使用本工具（包括但不限于可选的自动切人/自动冲刺按键发送功能）产生的一切后果由使用者自行承担。
 - 如相关权利人认为本项目存在不妥之处，请通过 [GitHub Issues](https://github.com/Quiets16/APbetterMap-KiboOnly/issues) 联系，我们会及时处理或删除相关内容。
