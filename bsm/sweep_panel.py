@@ -395,6 +395,9 @@ class SweepPanelMixin:
     def manual_add_catch(self, *, prefix="", shiny=False):
         reg, cx, cy = self.last_located_fix or (self.region, self.center[0], self.center[1])
         self.sweep.add_catch(reg, cx, cy, name=prefix or "闪光奇波", prefix=prefix, shiny=shiny, source="manual")
+        tracker = getattr(self, "minimap_kibo_tracker", None)
+        if tracker is not None:
+            tracker.mark_caught(reg, cx, cy, self.sweep.special_spots)
         self.on_sweep_changed(force_list=False)
 
     def undo_last_catch(self):

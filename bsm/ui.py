@@ -96,6 +96,9 @@ class MapWindow(
         self.mount_state = MountState()
         self.catch_monitor = CatchMonitor()
         self.minimap_kibo_tracker = MinimapKiboTracker()
+        for c in self.sweep.catches:
+            self.minimap_kibo_tracker.mark_caught(c.get("region"), c.get("x", 0), c.get("y", 0),
+                                                  self.sweep.special_spots)
         self.last_located_fix = None
         self.special_spot_items = {}
         self._special_kibo_photo = None
@@ -789,6 +792,7 @@ class MapWindow(
                             entry = self.sweep.add_catch(
                                 reg, cx, cy, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, source="auto"
                             )
+                            self.minimap_kibo_tracker.mark_caught(reg, cx, cy, self.sweep.special_spots)
                             self.catch_monitor.bind_id(entry["id"])
                             label = cf.name or cf.prefix or "闪光奇波"
                             if catch_bgr is not None:
@@ -856,7 +860,7 @@ class MapWindow(
                                 if added > 1 else f"发现特殊奇波坐标（{reg_name} · {mode_note}）"
                             )
                 elif event == "minimap_kibo_clear":
-                    self.minimap_kibo_tracker.reset()
+                    self.minimap_kibo_tracker.pause()
                 elif event == "mount_state":
                     prev_mounted = self.mount_state.mounted
                     self.mount_state = payload

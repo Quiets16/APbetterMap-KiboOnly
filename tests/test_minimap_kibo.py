@@ -239,6 +239,67 @@ class MinimapKiboTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.update(fix, [h], now=10.5, existing_spots=existing), [])
         self.assertEqual(tracker.update(fix, [h], now=10.75, existing_spots=existing), [])
 
+    def test_roaming_kibo_and_fast_mount_blink_never_duplicate_single_marker(self):
+        tracker = MinimapKiboTracker(confirm_hits=2)
+        spots = []
+
+        # Case 1: Replay of real incident (14:55:58 -> 14:56:17): single kibo first seen at (5755, 5226),
+        # vanishes for > 5s while player moves North, reappears ~28.6m North at (5745, 5115).
+        # Must update the single marker instead of creating a second marker!
+        fix1 = Fix("xysg", 5700.0, 5328.0, 1.74, 0.9)
+        h1 = self._hit((5754.9 - fix1.x) / 1.74, (5226.0 - fix1.y) / 1.74)
+        self.assertEqual(tracker.update(fix1, [h1], now=1.0, existing_spots=spots), [])
+        acts1 = tracker.update(fix1, [h1], now=1.25, existing_spots=spots)
+        self.assertEqual(len(acts1), 1)
+        _, tid1, reg, sx1, sy1, est1 = acts1[0]
+        self.assertFalse(est1)
+        spots.append({"id": "s1", "time": "14:55:58", "region": reg, "x": sx1, "y": sy1, "estimated": est1})
+        tracker.bind_spot(tid1, "s1", est1)
+
+        # Transient weak-track pause (< max_miss_seconds) preserves continuity
+        tracker.pause()
+
+        # Reappears ~18.8s later at (5744.7, 5114.8), ~28.6m North
+        fix2 = Fix("xysg", 5758.0, 5052.0, 1.74, 0.9)
+        h2 = self._hit((5744.7 - fix2.x) / 1.74, (5114.8 - fix2.y) / 1.74)
+        self.assertEqual(tracker.update(fix2, [h2], now=20.0, existing_spots=spots), [])
+        acts2 = tracker.update(fix2, [h2], now=20.25, existing_spots=spots)
+        self.assertEqual(len(acts2), 1)
+        self.assertEqual(acts2[0][0], "refine")
+        self.assertEqual(acts2[0][2], "s1")
+        self.assertAlmostEqual(acts2[0][3], 5744.7, delta=0.2)
+        self.assertAlmostEqual(acts2[0][4], 5114.8, delta=0.2)
+        spots[0]["x"], spots[0]["y"] = acts2[0][3], acts2[0][4]
+        self.assertEqual(len(spots), 1)
+
+        # Case 2: Fast mounted sprint + 1.5s blink jumps > 34 minimap px while previous track still alive,
+        # OR even if unmatched, stale track must never block its own spot via excluded_ids!
+        fix3 = Fix("xysg", 5665.0, 5020.0, 1.74, 0.9)
+        h3 = self._hit((5744.7 - fix3.x) / 1.74, (5114.8 - fix3.y) / 1.74)  # shifted > 45 minimap px!
+        acts3 = tracker.update(fix3, [h3], now=21.75, existing_spots=spots)
+        acts4 = tracker.update(fix3, [h3], now=22.0, existing_spots=spots)
+        self.assertEqual([a for a in (*acts3, *acts4) if a[0] == "add"], [])
+        self.assertEqual(len(spots), 1)
+
+    def test_caught_spot_allows_subsequent_nearby_new_spawn_beyond_exact_radius(self):
+        tracker = MinimapKiboTracker(confirm_hits=2)
+        fix1 = Fix("xysg", 5750.0, 5120.0, 1.74, 0.9)
+        h1 = self._hit(0.0, 0.0)
+        tracker.update(fix1, [h1], now=1.0, existing_spots=[])
+        acts1 = tracker.update(fix1, [h1], now=1.25, existing_spots=[])
+        spots = [{"id": "s1", "time": "14:56:17", "region": "xysg",
+                  "x": acts1[0][3], "y": acts1[0][4], "estimated": False}]
+        tracker.bind_spot(acts1[0][1], "s1", False)
+        tracker.mark_caught("xysg", 5748.0, 5036.0, existing_spots=spots)
+
+        # After catching s1, player walks ~30m away and discovers a DIFFERENT uncaught special kibo -> must add s2
+        fix2 = Fix("xysg", 5750.0, 4980.0, 1.74, 0.9)
+        h2 = self._hit(0.0, 12.0)  # ~30.6m north of s1
+        tracker.update(fix2, [h2], now=15.0, existing_spots=spots)
+        acts2 = tracker.update(fix2, [h2], now=15.25, existing_spots=spots)
+        self.assertEqual(len(acts2), 1)
+        self.assertEqual(acts2[0][0], "add")
+
 
 class PersistenceWorkerLanAndUITests(unittest.TestCase):
     def test_store_and_sweep_persist_and_reset_special_spots(self):
