@@ -26,7 +26,7 @@
 下载：
 
 - GitHub Releases：[APbetterMap-KiboOnly-v1.1-win64.zip](https://github.com/Quiets16/APbetterMap-KiboOnly/releases/download/v1.1/APbetterMap-KiboOnly-v1.1-win64.zip)（[全部版本](https://github.com/Quiets16/APbetterMap-KiboOnly/tags) / [更新日志](CHANGELOG.md)）
-- 中国移动云盘：[点击下载](链接: https://yun.139.com/shareweb/#/w/i/2yA8Si9aAvz0i)
+- 中国移动云盘：[点击下载](https://yun.139.com/shareweb/#/w/i/2yA8Y6zFzddae)
 
 启动：
 
