@@ -208,7 +208,11 @@ class DarkList(ttk.Frame):
         y0, offset0 = self.thumb_drag
         height = self.canvas.winfo_height()
         total = len(self.rows)*ROW_HEIGHT
-        top, bottom = self.thumb()
+        bounds = self.thumb()
+        if bounds is None:  # 拖动途中列表变短，不再需要滚动条
+            self.thumb_drag = None
+            return
+        top, bottom = bounds
         track = max(1, height-(bottom-top))
         self.offset = round(offset0+(event.y-y0)*(total-height)/track)
         self.paint()

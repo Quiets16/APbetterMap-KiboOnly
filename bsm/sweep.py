@@ -121,7 +121,7 @@ class SweepTracker:
 
     def __init__(self, enabled=False, visible=True, keep_swept_pins=True, catch_screenshot=True,
                  auto_switch=False, switch_interval=2.8, switch_keys=None, auto_sprint=False,
-                 day=None, strokes=None, catches=None):
+                 day=None, strokes=None, catches=None, special_spots=None):
         self.enabled = bool(enabled)
         self.visible = bool(visible)
         self.keep_swept_pins = bool(keep_swept_pins)
@@ -144,6 +144,7 @@ class SweepTracker:
                 if cleaned:
                     self.strokes[region] = cleaned
         self.catches = [dict(entry) for entry in catches] if isinstance(catches, list) else []
+        self.special_spots = [dict(entry) for entry in special_spots] if isinstance(special_spots, list) else []
         self.masks = {}
         self.version = 0
         self._last_region = None
@@ -169,7 +170,7 @@ class SweepTracker:
                 catch_screenshot=catch_screenshot,
                 auto_switch=auto_switch, switch_interval=switch_interval,
                 switch_keys=switch_keys, auto_sprint=auto_sprint,
-                day=today, strokes={}, catches=[],
+                day=today, strokes={}, catches=[], special_spots=[],
             )
         return cls(
             enabled=enabled, visible=visible, keep_swept_pins=keep_swept_pins,
@@ -177,6 +178,7 @@ class SweepTracker:
             auto_switch=auto_switch, switch_interval=switch_interval,
             switch_keys=switch_keys, auto_sprint=auto_sprint,
             day=today, strokes=raw.get("strokes"), catches=raw.get("catches"),
+            special_spots=raw.get("special_spots"),
         )
 
     def to_data(self):
@@ -195,6 +197,7 @@ class SweepTracker:
                 for region, reg_strokes in self.strokes.items() if reg_strokes
             },
             "catches": [dict(entry) for entry in self.catches],
+            "special_spots": [dict(entry) for entry in self.special_spots],
         }
 
     def ensure_fresh_day(self, now=None):
@@ -205,6 +208,7 @@ class SweepTracker:
         self.strokes.clear()
         self.masks.clear()
         self.catches.clear()
+        self.special_spots.clear()
         self._last_scan_mono = None
         self.version += 1
         return True
@@ -418,6 +422,65 @@ class SweepTracker:
             "star": sum(1 for c in self.catches if c.get("prefix") == "星彩"),
             "variant": sum(1 for c in self.catches if c.get("prefix") == "异色"),
         }
+
+    def add_special_spot(self, region, x, y, *, estimated=True, now=None):
+        self.ensure_fresh_day(now)
+        entry = {
+            "id": uuid.uuid4().hex[:12],
+            "time": _time_text(now),
+            "region": str(region),
+            "x": round(min(float(SIZE), max(0.0, float(x))), 1),
+            "y": round(min(float(SIZE), max(0.0, float(y))), 1),
+            "estimated": bool(estimated),
+        }
+        self.special_spots.append(entry)
+        if len(self.special_spots) > 200:
+            del self.special_spots[:-200]
+        self.version += 1
+        return entry
+
+    def update_special_spot(self, spot_id, *, x=None, y=None, estimated=None):
+        for entry in self.special_spots:
+            if entry.get("id") != spot_id:
+                continue
+            changed = False
+            if x is not None:
+                nx = round(min(float(SIZE), max(0.0, float(x))), 1)
+                if nx != entry["x"]:
+                    entry["x"] = nx
+                    changed = True
+            if y is not None:
+                ny = round(min(float(SIZE), max(0.0, float(y))), 1)
+                if ny != entry["y"]:
+                    entry["y"] = ny
+                    changed = True
+            if estimated is not None and bool(estimated) != bool(entry.get("estimated", False)):
+                entry["estimated"] = bool(estimated)
+                changed = True
+            if changed:
+                self.version += 1
+            return changed
+        return False
+
+    def remove_special_spot(self, spot_id):
+        for idx, entry in enumerate(self.special_spots):
+            if entry.get("id") == spot_id:
+                removed = self.special_spots.pop(idx)
+                self.version += 1
+                return removed
+        return None
+
+    def clear_special_spots(self, region=None):
+        if region is None:
+            had = bool(self.special_spots)
+            self.special_spots.clear()
+        else:
+            before = len(self.special_spots)
+            self.special_spots = [s for s in self.special_spots if s.get("region") != region]
+            had = len(self.special_spots) != before
+        if had:
+            self.version += 1
+        return had
 
     def mask(self, region):
         mask = self.masks.get(region)

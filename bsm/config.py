@@ -7,7 +7,9 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 from threading import Lock
+import time
 
+from . import fsutil
 from .mapdata import REGIONS, ROOT
 
 DEFAULTS = {"geometry": "980x760+80+60", "zoom": 1.0, "hz": 5, "region": "auto", "last_region": "xysg"}
@@ -15,11 +17,19 @@ PATH = ROOT / "config.json"
 _SAVE_LOCK = Lock()
 
 
-def read_settings(path=None):
+def read_settings(path=None, *, strict=False):
+    """读不到/坏文件返回 {}；strict=True 时文件存在却暂时读不了（被杀毒软件/OneDrive 锁住）会抛 OSError，
+    让调用方别拿空设置覆盖掉原文件。"""
     try:
         raw = json.loads((PATH if path is None else path).read_text(encoding="utf-8-sig"))
         return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError, RecursionError):
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        if strict:
+            raise
+        return {}
+    except (ValueError, RecursionError):
         return {}
 
 
@@ -51,15 +61,28 @@ def load():
     return sanitize_settings(read_settings())
 
 
+def _read_existing(retries=4, sleep=time.sleep):
+    """读现有设置；文件在却被短暂锁住时退避重试，仍失败就抛 OSError——调用方放弃这次写入，
+    绝不能拿空设置覆盖（会丢掉小地图校准等）。"""
+    for attempt in range(retries):
+        try:
+            return read_settings(strict=True)
+        except OSError:
+            if attempt == retries - 1:
+                raise
+            sleep(.05 * 2**attempt)
+
+
 def save(settings):
     with _SAVE_LOCK:
-        calibration = {**settings.get("calibration", {}), **load()["calibration"]}
+        stored = sanitize_settings(_read_existing())["calibration"]
+        calibration = {**settings.get("calibration", {}), **stored}
         _write({**settings, "calibration": calibration})
 
 
 def save_calibration(size, circle):
     with _SAVE_LOCK:
-        settings = read_settings()
+        settings = _read_existing()  # 读失败就放弃这次保存，不能用空设置覆盖
         if not isinstance(settings.get("calibration"), dict):
             settings["calibration"] = {}
         settings["calibration"][size] = list(circle)
@@ -68,8 +91,11 @@ def save_calibration(size, circle):
 
 def _write(settings):
     temporary = PATH.with_name(f"config.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(PATH)
+    try:
+        temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        fsutil.replace(temporary, PATH)
+    finally:
+        fsutil.discard(temporary)
 
 
 class BeijingFormatter(logging.Formatter):

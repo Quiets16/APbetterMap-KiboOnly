@@ -17,15 +17,23 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((overlay_defaults()["x"], overlay_defaults()["y"],
                           overlay_defaults()["w"], overlay_defaults()["h"]), (1.0, 0.0, 600, 600))
         self.assertTrue(sanitize({})["overlay"]["expanded_topmost"])
+        self.assertTrue(sanitize({})["overlay"]["exclude_capture"])
+        self.assertTrue(sanitize({})["overlay"]["hotkey_footer"])
+        self.assertTrue(sanitize({})["routes"]["visible"])
+        self.assertTrue(sanitize({})["routes"]["show_optional"])
+        self.assertTrue(sanitize({})["sweep"]["visible"])
+        self.assertTrue(sanitize({})["sweep"]["catch_screenshot"])
+        self.assertFalse(sanitize({})["sweep"]["auto_switch"])
+        self.assertFalse(sanitize({})["sweep"]["auto_sprint"])
         result = sanitize({"overlay": {
             "expanded_topmost": False, "exclude_capture": "yes", "x": -1, "y": float("nan"),
             "w": 90, "h": 800, "desktop_x": 120, "desktop_y": 240,
             "opacity": 2, "zoom": False, "hotkey": " q ",
             "auto_switch_hotkey": "ctrl+1", "auto_sprint_hotkey": "ctrl+alt+q"}})
         self.assertEqual(result["overlay"], {
-            "exclude_capture": False, "x": 0.0, "y": 0.0,
+            "exclude_capture": True, "x": 0.0, "y": 0.0,
             "w": 160, "h": 600, "desktop_x": 120, "desktop_y": 240,
-            "opacity": 1.0, "zoom": .5, "hotkey_footer": False,
+            "opacity": 1.0, "zoom": .5, "hotkey_footer": True,
             "expanded_topmost": False, "hotkey": "Ctrl+Alt+Q",
             "auto_switch_hotkey": "Ctrl+1", "auto_sprint_hotkey": ""})
         self.assertEqual(sanitize({"overlay": {"hotkey": "ß", "opacity": .1, "w": False}})["overlay"],

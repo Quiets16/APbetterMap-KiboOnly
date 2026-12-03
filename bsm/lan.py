@@ -12,14 +12,16 @@ import re
 import secrets
 import socket
 from threading import BoundedSemaphore, Event, Lock, Thread
+import time
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
 
+from . import fsutil
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
 from .poi import CATEGORIES, FALLBACK, LANDMARKS
-from .render import pin
+from .render import pin, special_kibo_pin
 
 LOCAL_NETWORKS = tuple(map(IPv4Network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
@@ -30,6 +32,8 @@ ICON = re.compile(r"/icons/([0-9]{1,3})\.png")
 ICON_NAMES = (*CATEGORIES, None)
 ICON_KEYS = {name: str(i) for i, name in enumerate(ICON_NAMES)}
 MAX_BODY = 4096
+SSE_CLIENT_LIMIT = 12
+SSE_PING_SECONDS = 10
 
 
 def is_local_ipv4(value):
@@ -62,16 +66,22 @@ def load_token(path):
         token = saved.get("token") if isinstance(saved, dict) else None
         if isinstance(token, str) and TOKEN.fullmatch(token):
             return token
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, RecursionError):
         pass
+    except OSError:
+        # 文件在但读不了（被占用/没权限）：本次用临时令牌，不覆盖原文件，免得手机上的旧链接永久失效。
+        logging.warning("读取手机同步令牌失败，本次使用临时令牌", exc_info=True)
+        return secrets.token_urlsafe(9)
     token = secrets.token_urlsafe(9)
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".lan-{secrets.token_hex(6)}.tmp")
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps({"token": token}), encoding="utf-8")
-        temporary.replace(path)
+        fsutil.replace(temporary, path)
+    except OSError:
+        logging.warning("保存手机同步令牌失败，本次使用临时令牌", exc_info=True)
     finally:
-        temporary.unlink(missing_ok=True)
+        fsutil.discard(temporary)
     return token
 
 
@@ -85,6 +95,14 @@ def pin_png(key):
         image = pin(ICON_NAMES[int(key)])
     else:
         return None
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+@lru_cache(maxsize=1)
+def special_kibo_png():
+    image = special_kibo_pin(52)
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
@@ -195,8 +213,19 @@ class LanServer:
     def serve(self):
         http = self.http
         try:
+            failures = 0
             while not http.stopped.is_set():
-                http.handle_request()
+                try:
+                    http.handle_request()
+                    failures = 0
+                except OSError:
+                    # 睡眠唤醒、换网卡时 select/accept 可能报错一次；连续出错才放弃。
+                    failures += 1
+                    if failures == 1:
+                        logging.warning("手机同步收请求出错，继续运行", exc_info=True)
+                    if failures >= 50:
+                        raise
+                    time.sleep(min(1, .05 * failures))
         finally:
             http.server_close()
             self.http = None
@@ -226,6 +255,7 @@ class LanServer:
 
     def refresh_icons(self):
         pin_png.cache_clear()
+        special_kibo_png.cache_clear()
         self.icon_revision = secrets.token_hex(6)
 
     def publish_pois(self, region, points):
@@ -265,6 +295,7 @@ class LanServer:
             "stats": dict(payload.get("stats", {})),
             "catches": [dict(c) for c in payload.get("catches", ())],
             "catch_summary": dict(payload.get("catch_summary", {})),
+            "special_spots": [dict(s) for s in payload.get("special_spots", ())],
             "routes": routes,
         }
         with self.lock:
@@ -321,12 +352,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         logging.debug("手机同步 %s %s", self.command, code)
 
-    def reply(self, code, body=b"", mime="text/plain; charset=utf-8", cache="no-store", cookie=None):
+    def reply(self, code, body=b"", mime="text/plain; charset=utf-8", cache="no-store", cookie=None,
+              events_full=False):
         self.send_response(code)
         self.send_header("Content-Type", mime)
         if code != 204:
             self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        if events_full:
+            self.send_header("X-Events-Full", "1")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         if mime.startswith("text/html"):
@@ -382,7 +416,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             with self.lan.lock:
                 state = self.lan.state
-            self.reply(200, json_bytes(state), "application/json")
+                events_full = self.lan.clients >= SSE_CLIENT_LIMIT
+            self.reply(200, json_bytes(state), "application/json", events_full=events_full)
         elif path == "/api/pois":
             region = query.get("region", [""])[0]
             if region not in REGIONS:
@@ -404,6 +439,7 @@ class Handler(BaseHTTPRequestHandler):
                     "auto_switch": False, "switch_interval": 2.8, "auto_sprint": False, "radius_m": 100.0,
                     "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
                     "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
+                    "special_spots": [],
                     "routes": {"visible": True, "preset_id": "", "preset_name": "", "segments": []},
                 }))
                 version = self.lan.sweep_version
@@ -414,6 +450,8 @@ class Handler(BaseHTTPRequestHandler):
         elif match := TILE.fullmatch(path):
             region, level, tx, ty = match.groups()
             self.send_tile(region, int(level), int(tx), int(ty))
+        elif path == "/icons/special-kibo.png":
+            self.reply(200, special_kibo_png(), "image/png", "private, max-age=86400")
         elif match := ICON.fullmatch(path):
             png = pin_png(match[1])
             if png:
@@ -465,7 +503,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def events(self):
         with self.lan.lock:
-            accepted = self.lan.clients < 8
+            accepted = self.lan.clients < SSE_CLIENT_LIMIT
             if accepted:
                 self.lan.clients += 1
         if not accepted:
@@ -479,7 +517,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             state, version, sweep_ver = None, -1, 0
-            heartbeat = monotonic() + 15
+            heartbeat = monotonic() + SSE_PING_SECONDS
             while not self.server.stopped.is_set():
                 with self.lan.lock:
                     latest, revision = self.lan.state, self.lan.version
@@ -494,8 +532,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(f"event: sweep\ndata: {sweep_revision}\n\n".encode("ascii"))
                     sweep_ver = sweep_revision
                 if monotonic() >= heartbeat:
-                    self.wfile.write(b": heartbeat\n\n")
-                    heartbeat = monotonic() + 15
+                    self.wfile.write(b"event: ping\ndata: 1\n\n")
+                    heartbeat = monotonic() + SSE_PING_SECONDS
                 self.server.stopped.wait(.2)
         except OSError:
             pass

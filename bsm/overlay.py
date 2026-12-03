@@ -510,7 +510,7 @@ class FloatingController:
             self.opacity = target
 
     def apply_affinity(self):
-        want = bool(self.settings.get("exclude_capture", False))
+        want = bool(self.settings.get("exclude_capture", True))
         if self.hwnd and self.set_affinity and self.affinity != want:
             self.affinity = want
             self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if want else 0)
@@ -525,7 +525,7 @@ class FloatingController:
         self.apply_window_mode("compact", editing=editing)
         if self.rect:
             self.handle.show_at(self.rect, self.editing, self.settings["opacity"],
-                                self.settings.get("exclude_capture", False), force_top=True)
+                                self.settings.get("exclude_capture", True), force_top=True)
         self.changed()
 
     def screen_bounds(self, point=None, rect=None):
@@ -623,7 +623,7 @@ class FloatingController:
             elif self.master is not None:
                 self.master.geometry(f"{rect[2]}x{rect[3]}+{rect[0]}+{rect[1]}")
         self.handle.show_at(rect, self.editing, self.settings["opacity"],
-                            self.settings.get("exclude_capture", False),
+                            self.settings.get("exclude_capture", True),
                             force_top=(moved or timed_out or fg_changed))
         if not moved:
             self.ensure_topmost(hwnd, force=fg_changed)
@@ -662,7 +662,7 @@ class FloatingController:
             self.changed()
 
     def shortcut_reminder(self, now):
-        if self.mode == "compact" and (now < self.hotkey_hint_until or self.settings.get("hotkey_footer")):
+        if self.mode == "compact" and (now < self.hotkey_hint_until or self.settings.get("hotkey_footer", True)):
             return hotkey_hint(self.settings), now < self.hotkey_hint_until
         return "", False
 

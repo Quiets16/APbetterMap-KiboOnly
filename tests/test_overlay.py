@@ -92,9 +92,9 @@ class OverlayMathTests(unittest.TestCase):
             ctrl.sync_compact_geometry(1, (1, client, None))
             self.assertEqual(ctrl.rect, (1960, 0, 600, 600))
             self.assertEqual(ctrl.shortcut_reminder(1), (hint, True))
-            self.assertEqual(ctrl.shortcut_reminder(6), ("", False))
-            ctrl.settings["hotkey_footer"] = True
-            self.assertEqual(ctrl.shortcut_reminder(7), (hint, False))
+            self.assertEqual(ctrl.shortcut_reminder(6), (hint, False))
+            ctrl.settings["hotkey_footer"] = False
+            self.assertEqual(ctrl.shortcut_reminder(7), ("", False))
             ctrl.sync_compact_geometry(8, (3, client, None))
             self.assertEqual(ctrl.shortcut_reminder(8), (hint, True))
 

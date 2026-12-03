@@ -18,10 +18,12 @@ from .config import DEFAULTS as CONFIG_DEFAULTS, save, valid_geometry
 from .help_dialog import HelpDialogMixin
 from .kibo_catch import CatchMonitor
 from .lan_panel import LanPanelMixin
+from .locator import FOG_STATE
 from .mapdata import clear_tiles, REGIONS, ROOT, SIZE
+from .minimap_kibo import MinimapKiboTracker
 from .mount import MountState
 from .overlay import FloatingController
-from .render import location_pin_icon, phone_icon, pin
+from .render import SPECIAL_KIBO_BASE_SIZE, location_pin_icon, phone_icon, pin, special_kibo_pin
 from .route_panel import RoutePanelMixin
 from .settings_panel import SettingsPanelMixin
 from .store import UserStore
@@ -93,8 +95,10 @@ class MapWindow(
         self.autosprint = AutoSprint()
         self.mount_state = MountState()
         self.catch_monitor = CatchMonitor()
+        self.minimap_kibo_tracker = MinimapKiboTracker()
         self.last_located_fix = None
-        self.catch_items = []
+        self.special_spot_items = {}
+        self._special_kibo_photo = None
         self.catch_gallery = None
         self._gallery_source = None
         self._gallery_photo = None
@@ -173,7 +177,7 @@ class MapWindow(
         self.help_button.pack(side="left", padx=(4, 0))
         self.chip = StatusChip(top)
         self.win_controls = ttk.Frame(top)
-        self.compact_button = Pill(self.win_controls, self.enter_compact, "↙", compact=True)
+        self.compact_button = Pill(self.win_controls, self.enter_compact, "↗", compact=True)
         self.compact_button.tip = "收起为穿透小窗"
         self.compact_button.pack(side="left", padx=(0, 4))
         self.min_button = Pill(self.win_controls, self.minimize_window, "—", compact=True)
@@ -292,6 +296,7 @@ class MapWindow(
         c.bind("<MouseWheel>", self.wheel)
         c.bind("<ButtonPress-1>", self.press)
         c.bind("<ButtonRelease-1>", self.release)
+        c.bind("<Button-3>", self.right_click)
         c.bind("<B1-Motion>", self.drag)
         c.bind("<Motion>", self.hover)
         c.bind("<Leave>", lambda _: self.hide_tooltip())
@@ -355,6 +360,12 @@ class MapWindow(
                 image = image.resize((size, size), resample=3)  # 3 = LANCZOS
             self.pin_images[category] = ImageTk.PhotoImage(image, master=self.root)
         return self.pin_images[category]
+
+    def special_kibo_image(self):
+        if self._special_kibo_photo is None:
+            size = round(SPECIAL_KIBO_BASE_SIZE * max(1.0, widgets.SCALE))
+            self._special_kibo_photo = ImageTk.PhotoImage(special_kibo_pin(size), master=self.root)
+        return self._special_kibo_photo
 
     def make_list(self, parent):
         listing = DarkList(parent, lambda i: self.jump(listing.points[i]), self.pin_image)
@@ -697,9 +708,11 @@ class MapWindow(
         self.update_theme_button()
         self._refresh_topbar_icons()
         self._recolor_help_dialog(mapping)
+        self._recolor_target_picker(mapping)
         self.store.data["theme"] = C.name
         self.schedule_save()
         self.scale_key = None
+        self.map_cache = None
         self.marker_view = None
         self.hud_chrome_key = None
         self.request_draw()
@@ -812,6 +825,38 @@ class MapWindow(
                                     self.refresh_catch_gallery()
                 elif event == "catch_clear":
                     self.catch_monitor.reset()
+                elif event == "minimap_kibo":
+                    fix_ev, hits_ev, ts_ev = payload
+                    actions = self.minimap_kibo_tracker.update(
+                        fix_ev, hits_ev, ts_ev, existing_spots=self.sweep.special_spots
+                    )
+                    if actions:
+                        added = refined = 0
+                        last_est = True
+                        for act in actions:
+                            if act[0] == "add":
+                                _, track_id, reg, sx, sy, est = act
+                                entry = self.sweep.add_special_spot(reg, sx, sy, estimated=est)
+                                self.minimap_kibo_tracker.bind_spot(track_id, entry["id"], est)
+                                added += 1
+                                last_est = est
+                                logging.info("小地图发现特殊奇波：%s (%.0f,%.0f, estimated=%s)", reg, sx, sy, est)
+                            elif act[0] == "refine":
+                                _, _track_id, spot_id, sx, sy, est = act
+                                if self.sweep.update_special_spot(spot_id, x=sx, y=sy, estimated=est):
+                                    refined += 1
+                                    logging.info("小地图特殊奇波坐标校准：%s -> (%.0f,%.0f)", spot_id, sx, sy)
+                        if added or refined:
+                            self.on_sweep_changed(force_list=False)
+                        if added:
+                            reg_name = REGIONS.get(fix_ev.region, fix_ev.region)
+                            mode_note = "方向推算 ~100m" if last_est else "小地图定位"
+                            self.status.set(
+                                f"发现 {added} 只特殊奇波（{reg_name} · {mode_note}）"
+                                if added > 1 else f"发现特殊奇波坐标（{reg_name} · {mode_note}）"
+                            )
+                elif event == "minimap_kibo_clear":
+                    self.minimap_kibo_tracker.reset()
                 elif event == "mount_state":
                     prev_mounted = self.mount_state.mounted
                     self.mount_state = payload
@@ -854,10 +899,10 @@ class MapWindow(
                     if fix and self.follow:
                         self.preview_zoom = None
                     level = "ok" if state == "已定位" else (
-                        "wait" if state.startswith(("跟踪中", "搜索中")) else "off")
+                        "wait" if state == FOG_STATE or state.startswith(("跟踪中", "搜索中")) else "off")
                     self.chip.update_state(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
-                    self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
+                    self.status.set(f"{REGIONS.get(self.region, '')}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
             self.poll_sweep(now)
             self.poll_overlay(now)
@@ -890,13 +935,14 @@ class MapWindow(
                 setattr(self, name, None)
 
     def close(self):
+        self._close_target_picker()
         self.overlay.handle.destroy()
         if self.lan:
             self.lan.stop(wait=False)
             self.drain_lan_actions(128)
         if self.lan_start is not None:
             def stop_after_start(future):
-                if future.exception() is None:
+                if not future.cancelled() and future.exception() is None:
                     future.result()[0].stop(wait=False)
             self.lan_start.add_done_callback(stop_after_start)
         if self.mode == "expanded":
@@ -907,7 +953,10 @@ class MapWindow(
         self.store.data["zooms"]["overlay"][self.region] = self.overlay.settings["zoom"]
         if self.save_pending is not None:
             self.root.after_cancel(self.save_pending)
-        self.flush_store()
+        try:
+            self.flush_store()
+        except OSError:
+            logging.exception("保存用户数据失败")
         try:
             save({**self.settings, "geometry": self.expanded_geometry,
                   "zoom": round(self.zoom, 4), "region": "auto", "last_region": self.region})

@@ -4,10 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from itertools import batched
 import json
+import logging
 import os
 from pathlib import Path
 import sys
 from threading import Lock
+import time
 from zipfile import BadZipFile, ZipFile
 import zlib
 
@@ -268,6 +270,22 @@ def _drop_obsolete_caches(cache, region):
     (cache / f"{region}_z7_mask.png").unlink(missing_ok=True)
 
 
+LOCKED = object()
+
+
+def _read_stamp(path, retries=4, sleep=time.sleep):
+    """不存在返回 None；被杀毒软件等短暂占用时重试，仍读不了返回 LOCKED。"""
+    for attempt in range(retries):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            if attempt == retries - 1:
+                return LOCKED
+            sleep(.05 * 2**attempt)
+
+
 def build_maps(root=ROOT / "maps", status=None, regions=None):
     regions = tuple(regions or REGIONS)
     ensure_native_tiles(root, regions)
@@ -283,8 +301,12 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
         else:
             signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in source]).encode("utf-8")
         stamp = cache / f"{region}.json"
-        if (stamp.is_file() and stamp.read_bytes() == signature
+        current = _read_stamp(stamp)
+        # 读不了标记文件但缓存图都在：先用现有缓存（下次启动再核对），别重建时又撞上同一个锁。
+        if ((current == signature or current is LOCKED)
                 and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
+            if current is LOCKED:
+                logging.warning("地图缓存标记暂时读不了，先用现有缓存：%s", region)
             _drop_obsolete_caches(cache, region)
             available.append(region)
             continue

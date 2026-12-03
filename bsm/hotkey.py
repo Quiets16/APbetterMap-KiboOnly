@@ -109,7 +109,10 @@ class _Binding(Thread):
 
     def close(self):
         if self.is_alive():
+            self.ready.wait(2)  # 线程刚起还没拿到 thread_id 时，等它注册完再发退出消息
+        if self.is_alive() and self.thread_id:
             post = capture.bind(capture.user, "PostThreadMessageW", w.BOOL,
                                 w.DWORD, w.UINT, w.WPARAM, w.LPARAM)
             post(self.thread_id, WM_QUIT, 0, 0)
-        self.join()
+        if self.ident is not None:
+            self.join(2)  # 守护线程：万一消息丢了也不让关闭/改快捷键卡死

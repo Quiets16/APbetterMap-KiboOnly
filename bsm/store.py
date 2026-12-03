@@ -9,6 +9,7 @@ import re
 import shutil
 import tempfile
 
+from . import fsutil
 from .hotkey import DEFAULT_OVERLAY_KEY, parse_hotkey
 from .mapdata import ROOT, SIZE
 from .routes import clean_route_state, route_defaults
@@ -27,7 +28,7 @@ def overlay_defaults():
         "x": 1.0, "y": 0.0, "w": 600, "h": 600,
         "desktop_x": None, "desktop_y": None,
         "opacity": .85, "zoom": .5,
-        "exclude_capture": False, "hotkey_footer": False,
+        "exclude_capture": True, "hotkey_footer": True,
         "expanded_topmost": True,
         "hotkey": DEFAULT_OVERLAY_KEY,
         "auto_switch_hotkey": "",
@@ -48,6 +49,7 @@ def sweep_defaults():
         "day": "",
         "strokes": {},
         "catches": [],
+        "special_spots": [],
     }
 
 
@@ -155,6 +157,29 @@ def _clean_sweep(raw):
                     "image": image,
                 })
         result["catches"] = kept_catches
+    special_spots = raw.get("special_spots")
+    if isinstance(special_spots, list):
+        kept_spots = []
+        for entry in special_spots[:200]:
+            if not isinstance(entry, dict):
+                continue
+            sid = entry.get("id")
+            stime = entry.get("time")
+            region = entry.get("region")
+            x, y = entry.get("x"), entry.get("y")
+            estimated = entry.get("estimated", False)
+            if (isinstance(sid, str) and sid and isinstance(stime, str)
+                    and isinstance(region, str) and _number(x) and _number(y)
+                    and isinstance(estimated, bool)):
+                kept_spots.append({
+                    "id": sid[:32],
+                    "time": stime[:16],
+                    "region": region,
+                    "x": round(min(float(SIZE), max(0.0, float(x))), 1),
+                    "y": round(min(float(SIZE), max(0.0, float(y))), 1),
+                    "estimated": estimated,
+                })
+        result["special_spots"] = kept_spots
     return result
 
 
@@ -237,7 +262,7 @@ class UserStore:
         except FileNotFoundError:
             if not self.backup.is_file():
                 return
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             logging.warning("用户数据读取失败：%s", error)
             broken = self.path.with_name(f"{self.path.name}.broken-{_stamp()}")
             try:
@@ -247,7 +272,7 @@ class UserStore:
         detail = f"（坏文件：{broken.name}）" if broken else ""
         try:
             self.data = sanitize(_read_profile(self.backup))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             self.notice = f"没有可用备份，已重新开始{detail}"
         else:
             self.notice = f"存档已从备份恢复{detail}"
@@ -262,11 +287,16 @@ class UserStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # 先把上一份完好的存档留作备份，再原子替换。
         if self.path.exists():
+            # 备份也先写到临时文件再替换：中途断电/被杀不会把上一份好的备份写坏。
+            staging = self.backup.with_name(f"{self.backup.name}.{os.getpid()}.tmp")
             try:
                 _read_profile(self.path)
-                shutil.copy2(self.path, self.backup)
-            except (OSError, ValueError):
+                shutil.copyfile(self.path, staging)  # 不复制只读等属性
+                fsutil.replace(staging, self.backup)
+            except (OSError, ValueError, RecursionError):
                 pass
+            finally:
+                fsutil.discard(staging)
         self._write_primary()
 
     def _write_primary(self):
@@ -278,7 +308,7 @@ class UserStore:
                 json.dump(self.data, output, ensure_ascii=False, indent=2)
                 output.flush()
                 os.fsync(output.fileno())
-            os.replace(temporary, self.path)
+            fsutil.replace(temporary, self.path)
         finally:
             if temporary is not None:
-                temporary.unlink(missing_ok=True)
+                fsutil.discard(temporary)

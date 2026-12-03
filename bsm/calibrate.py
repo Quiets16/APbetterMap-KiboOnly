@@ -29,10 +29,15 @@ def roi_bounds(cx, cy, radius):
 def clipped_roi(bounds, width, height):
     x1, y1, x2, y2 = bounds
     left, top, right, bottom = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+    if left >= right or top >= bottom:
+        return (0, 0, 0, 0), (0, y2-y1, 0, x2-x1)
     return (left, top, right, bottom), (top-y1, y2-bottom, left-x1, x2-right)
 
 
 def pad_roi(frame, padding):
+    if not frame.size and any(padding):
+        top, bottom, left, right = padding
+        return np.zeros((top+bottom, left+right, *frame.shape[2:]), dtype=frame.dtype)
     return cv2.copyMakeBorder(frame, *padding, cv2.BORDER_CONSTANT) if any(padding) else frame
 
 
@@ -96,7 +101,7 @@ def detect_minimap(client_bgr, client_size=None):
     return detection
 
 
-def calibrate_minimap(client_bgr, client_size=None, cached=None):
+def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough=False):
     width, height = client_size or client_bgr.shape[1::-1]
     sw, sh = search_size(width, height)
     area = client_bgr[:sh, :sw]
@@ -120,10 +125,10 @@ def calibrate_minimap(client_bgr, client_size=None, cached=None):
                 break
     if cached and minimap_visible(crop_roi(area, roi_bounds(*cached))):
         return (*cached, 0.), "cache"
-    if detected is not None:
+    if detected is not None and not prefer_hough:
         return detected, "prior"
-    detected = _detect_hough(area, gray, height, prior)
-    return detected, "hough" if detected else None
+    hough = _detect_hough(area, gray, height, prior)
+    return (hough, "hough") if hough else (detected, "prior" if detected else None)
 
 
 def _detect_hough(area, full_gray, height, prior):

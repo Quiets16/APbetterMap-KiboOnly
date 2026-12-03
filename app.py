@@ -1,12 +1,13 @@
 """蓝原更好的地图 · 一网打尽（APbetterMap-KiboOnly）入口。"""
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
 from tempfile import TemporaryFile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import perf_counter, sleep
 
 import cv2
@@ -16,9 +17,10 @@ from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import analyze_catch_frame, is_bottom_white_panel
+from bsm.minimap_kibo import detect_minimap_special_kibo
 from bsm.mount import MountMonitor, MountState, detect_mount_state
 from bsm.poi import FILES, POIIndex, has_poi_file
-from bsm.locator import Matcher, SCALES, Tracker
+from bsm.locator import FOG_STATE, Matcher, SCALES, Tracker, WIDE_SCALES
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
@@ -34,9 +36,49 @@ class LiveWorker:
         self.catch_active = Event()
         self.catch_active.set()
         self.map_retry = Event()
+        self._target_lock = Lock()
+        self._target_dirty = Event()
+        self.manual_hwnd = None
+        self.sampling_paused = set()
+        self.sampling_errors = {"抓捕识别": deque(), "骑乘识别": deque(), "小地图特殊奇波": deque()}
         self.region = region
         self.map_error = None
         self.period = 1 / min(15, max(1, hz))
+
+    def set_target_window(self, hwnd):
+        """设置手动目标窗口句柄（None 表示恢复自动识别游戏窗口）。"""
+        with self._target_lock:
+            self.manual_hwnd = int(hwnd) if hwnd else None
+        self._target_dirty.set()
+
+    def _current_target_window(self):
+        with self._target_lock:
+            return self.manual_hwnd
+
+    @staticmethod
+    def count_recent_failure(failures, now=None, window=60):
+        now = perf_counter() if now is None else now
+        failures.append(now)
+        while failures and now - failures[0] > window:
+            failures.popleft()
+        return len(failures)
+
+    def sample_optional(self, feature, action, *args):
+        """隔离抓捕/骑乘等可选采样的异常，避免单次截屏或 OpenCV 报错打死核心定位线程。"""
+        if feature in self.sampling_paused:
+            return None
+        try:
+            return action(*args)
+        except Exception:
+            count = self.count_recent_failure(self.sampling_errors[feature])
+            if count == 1 or count >= 5:
+                logging.exception("%s出错（近 60 秒第 %d 次）", feature, count)
+            else:
+                logging.warning("%s出错（近 60 秒第 %d 次）", feature, count)
+            if count >= 5:
+                self.sampling_paused.add(feature)
+                logging.warning("%s连续出错已自动暂停，核心定位继续运行", feature)
+            return None
 
     def drain(self):
         while True:
@@ -105,13 +147,26 @@ class LiveWorker:
                 maps = self.reload_requested() or {}
             if self.stop.is_set() or not maps:
                 return
-            matcher = Matcher(maps)
-            capture = Capture()
-            try:
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    self.track(capture, matcher, executor)
-            finally:
-                capture.close()
+            failures = deque()
+            while not self.stop.is_set():
+                matcher = Matcher(maps)
+                capture = Capture()
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        self.track(capture, matcher, executor)
+                    return
+                except Exception:
+                    logging.exception("定位线程出错")
+                    if self.stop.is_set():
+                        return
+                    if self.count_recent_failure(failures) > 5:
+                        self.status("运行错误，请查看日志")
+                        return
+                    self.status("定位出错，正在重启定位…")
+                    if self.stop.wait(1):
+                        return
+                finally:
+                    capture.close()
         except Exception:
             logging.exception("地图工作线程错误")
             self.status("运行错误，请查看日志")
@@ -119,6 +174,7 @@ class LiveWorker:
     def track(self, capture, matcher, executor):
         tracker = Tracker(matcher, self.region)
         epoch = 0
+        next_wide = 0.0
         pending = None
         last_time = None
         previous_state = None
@@ -128,12 +184,25 @@ class LiveWorker:
         mount_monitor = MountMonitor()
         next_mount_check = 0.0
         last_mount_state = MountState()
+        next_kibo_check = 0.0
+        kibo_tracking_active = False
+        kibo_last_hit = -1e9
+        if hasattr(capture, "set_manual_hwnd"):
+            capture.set_manual_hwnd(self._current_target_window())
+            self._target_dirty.clear()
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
                 matcher = Matcher(refreshed)
                 tracker = Tracker(matcher, tracker.region)
                 epoch += 1
+            if self._target_dirty.is_set():
+                self._target_dirty.clear()
+                if hasattr(capture, "set_manual_hwnd"):
+                    capture.set_manual_hwnd(self._current_target_window())
+                tracker = Tracker(matcher, tracker.region)
+                epoch += 1
+                next_wide = 0.0
             start = perf_counter()
             calibrating = False
 
@@ -142,41 +211,76 @@ class LiveWorker:
                 calibrating = True
                 self.status("正在校准小地图")
 
+            previous_key = getattr(capture, "client_key", None)
             try:
                 previous_circle = capture.circle
-                frame, capture_state = capture.grab(start, show_calibration)
+                defer = tracker.matchable and bool(pending or tracker.candidate)
+                try:
+                    frame, capture_state = capture.grab(start, show_calibration, defer_recovery=defer)
+                except TypeError:
+                    frame, capture_state = capture.grab(start, show_calibration)
             except Exception:
                 if previous_state != "抓屏失败":
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
             snapshot = capture.window_snapshot
-            if capture.circle != previous_circle or snapshot[0] != previous_window[0]:
+            if (capture.circle != previous_circle
+                    or getattr(capture, "client_key", None) != previous_key
+                    or snapshot[0] != previous_window[0]):
                 tracker = Tracker(matcher, tracker.region)
                 epoch += 1
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
             was_visible = tracker.visible
+            was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
-            if tracker.visible != was_visible or (pending and fix):
+            if (tracker.visible != was_visible or tracker.matchable != was_matchable
+                    or (pending and fix and not tracker.provisional)):
                 epoch += 1
             if pending and pending[0].done():
                 future, request_epoch, sample_time, scope = pending
                 try:
                     vote, elapsed = future.result()
                     logging.debug("全图搜索 %.1f 毫秒", elapsed)
-                    if request_epoch == epoch and tracker.visible and start-sample_time <= 5:
-                        fix = tracker.verify_search(vote, frame, start, sample_time, scope)
-                        if fix:
-                            state = "已定位"
+                    if request_epoch == epoch and tracker.matchable:
+                        tracker.last_search_s = elapsed / 1000
+                        if start - sample_time > tracker.freshness:
+                            tracker.finish_search(None, sample_time, scope, completed=start)
+                        else:
+                            verified = tracker.verify_search(vote, frame, start, sample_time, scope)
+                            if verified:
+                                fix = verified
+                                state = "已定位"
                 except Exception:
                     logging.exception("全图搜索失败")
+                    if request_epoch == epoch and tracker.matchable:
+                        tracker.finish_search(None, sample_time, scope, completed=start)
                 pending = None
             state = capture_state or state
+            if state == FOG_STATE:
+                # 已看到带迷雾的小地图说明裁剪框仍有效，不要误触发重校准。
+                capture.last_good = start
             capture.report(state, start)
-            if tracker.visible and not fix and pending is None and tracker.search_due(start):
+            if (tracker.matchable and (not fix or tracker.provisional is True)
+                    and pending is None and tracker.search_due(start)):
                 scope = tracker.search_region
-                pending = executor.submit(timed_search, matcher, frame, scope), epoch, start, scope
+                last_good = getattr(capture, "last_good", start)
+                if not isinstance(last_good, (int, float)):
+                    last_good = start
+                candidate = tracker.candidate if isinstance(tracker.candidate, tuple) else None
+                temporal = tracker.temporal if isinstance(tracker.temporal, tuple) else None
+                wide = ((tracker.provisional is True or start - last_good >= 10)
+                        and start >= next_wide and not (candidate or temporal))
+                scales = SCALES
+                if wide:
+                    next_wide = start + 9
+                    scales = WIDE_SCALES
+                elif candidate and candidate[0].scale not in SCALES:
+                    scales = (*SCALES, candidate[0].scale)
+                future = executor.submit(timed_search, matcher, frame, scope, scales,
+                                         tracker.prepared_clean)
+                pending = future, epoch, start, scope
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
             elapsed = (perf_counter()-start)*1000
@@ -187,26 +291,46 @@ class LiveWorker:
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (0, fix, display_state, elapsed, fps, heading)))
+            if located:
+                if start >= next_kibo_check:
+                    next_kibo_check = start + 0.25
+                    kibo_hits = self.sample_optional("小地图特殊奇波", detect_minimap_special_kibo, frame)
+                    if kibo_hits:
+                        kibo_tracking_active = True
+                        kibo_last_hit = start
+                        self.events.put(("minimap_kibo", (fix, tuple(kibo_hits), start)))
+                    elif kibo_tracking_active:
+                        self.events.put(("minimap_kibo", (fix, (), start)))
+                        if start - kibo_last_hit > 2.5:
+                            kibo_tracking_active = False
+            elif kibo_tracking_active:
+                kibo_tracking_active = False
+                self.events.put(("minimap_kibo_clear", None))
             if self.sweep_active.is_set() and self.catch_active.is_set():
-                if not located and capture_state not in ("未找到游戏", "抓屏失败") and start >= next_catch_check:
+                if (not located
+                        and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
+                        and start >= next_catch_check):
                     next_catch_check = start + 0.6
-                    should_grab_full = True
-                    if hasattr(capture, "grab_catch_panel"):
-                        panel = capture.grab_catch_panel()
-                        if isinstance(panel, np.ndarray):
-                            should_grab_full = is_bottom_white_panel(panel)
-                        elif isinstance(capture, Capture):
-                            should_grab_full = False
-                    full_frame = capture.grab_client() if should_grab_full else None
-                    if full_frame is not None:
-                        catch_result = analyze_catch_frame(full_frame)
-                        if catch_result.is_catch_screen:
-                            catch_screen_active = True
-                            shot = full_frame.copy() if catch_result.is_special else None
-                            self.events.put(("catch_frame", (catch_result, shot)))
-                        elif catch_screen_active:
-                            catch_screen_active = False
-                            self.events.put(("catch_clear", None))
+
+                    def _check_catch():
+                        should_grab_full = True
+                        if hasattr(capture, "grab_catch_panel"):
+                            panel = capture.grab_catch_panel()
+                            if isinstance(panel, np.ndarray):
+                                should_grab_full = is_bottom_white_panel(panel)
+                            elif isinstance(capture, Capture):
+                                should_grab_full = False
+                        full_frame = capture.grab_client() if should_grab_full else None
+                        if full_frame is None:
+                            return None, None
+                        return analyze_catch_frame(full_frame), full_frame
+
+                    checked = self.sample_optional("抓捕识别", _check_catch)
+                    catch_result, full_frame = checked if checked is not None else (None, None)
+                    if catch_result is not None and catch_result.is_catch_screen:
+                        catch_screen_active = True
+                        shot = full_frame.copy() if catch_result.is_special else None
+                        self.events.put(("catch_frame", (catch_result, shot)))
                     elif catch_screen_active:
                         catch_screen_active = False
                         self.events.put(("catch_clear", None))
@@ -219,24 +343,36 @@ class LiveWorker:
             if self.sweep_active.is_set() and located:
                 if start >= next_mount_check:
                     next_mount_check = start + 0.25
-                    roi_frame, client_size = capture.grab_mount_roi()
-                    if roi_frame is not None:
-                        mstate = mount_monitor.update(detect_mount_state(roi_frame, client_size))
-                        if mstate != last_mount_state:
-                            last_mount_state = mstate
-                            self.events.put(("mount_state", mstate))
+
+                    def _check_mount():
+                        roi_frame, client_size = capture.grab_mount_roi()
+                        if roi_frame is None:
+                            return None
+                        return mount_monitor.update(detect_mount_state(roi_frame, client_size))
+
+                    mstate = self.sample_optional("骑乘识别", _check_mount)
+                    if mstate is not None and mstate != last_mount_state:
+                        last_mount_state = mstate
+                        self.events.put(("mount_state", mstate))
             elif last_mount_state != MountState():
                 mount_monitor.reset()
                 last_mount_state = MountState()
                 self.events.put(("mount_state", last_mount_state))
-            period = 1 if capture_state == "未找到游戏" else self.period
+            period = 1 if capture_state in ("未找到游戏", "已选窗口已关闭") else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
 
-def timed_search(matcher, frame, region):
+def timed_search(matcher, frame, region, scales=SCALES, clean=None):
     start = perf_counter()
-    fix = matcher.global_search(frame, SCALES, region)
-    return fix, (perf_counter()-start)*1000
+    if clean is None:
+        fix = matcher.global_search(frame, scales, region)
+    else:
+        fix = matcher.global_search(frame, scales, region, clean=clean)
+    elapsed = (perf_counter()-start)*1000
+    if scales is WIDE_SCALES:
+        logging.info("宽范围搜索 %.1f 毫秒，最佳比例 %s，分数 %s", elapsed,
+                     f"{fix.scale:.2f}" if fix else "—", f"{fix.score:.3f}" if fix else "—")
+    return fix, elapsed
 
 
 def replay(folder, matcher, region=None):
@@ -251,11 +387,12 @@ def replay(folder, matcher, region=None):
         fix, state, mode = tracker.step(frame, now)
         tracking_ms = (perf_counter()-start)*1000 if mode else None
         global_ms = None
-        if not fix and state != "小地图不可见" and tracker.search_due(now):
+        if (not fix or tracker.provisional) and tracker.matchable and tracker.search_due(now):
             scope = tracker.search_region
-            vote, global_ms = timed_search(matcher, frame, scope)
-            fix = tracker.finish_search(vote, now, scope)
-            if fix:
+            vote, global_ms = timed_search(matcher, frame, scope, clean=tracker.prepared_clean)
+            verified = tracker.verify_search(vote, frame, now, now, scope)
+            if verified:
+                fix = verified
                 state = "已定位"
         yield path, now, fix, state, tracking_ms, global_ms
 
@@ -337,6 +474,7 @@ def main():
     import tkinter as tk
     from bsm.ui import MapWindow
     settings = load()
+    settings.pop("calibration", None)
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey(binding_id=1)
     switch_hotkey = GlobalHotkey(binding_id=2)
@@ -354,7 +492,10 @@ def main():
         from bsm.mapdata import RESOURCES
         icon = RESOURCES / "assets" / "app.ico"
         if icon.exists():
-            root.iconbitmap(default=str(icon))
+            try:
+                root.iconbitmap(default=str(icon))
+            except tk.TclError:
+                logging.warning("无法设置窗口图标", exc_info=True)
         worker = LiveWorker(float(settings["hz"]), None)
         worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
         if startup_error:

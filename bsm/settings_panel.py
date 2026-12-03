@@ -4,13 +4,14 @@ from time import perf_counter
 import tkinter as tk
 from tkinter import ttk
 
-from .capture import iconic
+from .capture import ancestor, iconic, list_candidate_windows
 from .hotkey import event_hotkey, hotkey_hint
+from .locator import FOG_STATE
 from .overlay import HANDLE_WIDTH, WARNING
 from .store import overlay_defaults
-from .theme import C
+from .theme import C, dark_title, recolor
 from . import widgets
-from .widgets import Pill
+from .widgets import DarkList, Pill, Row
 
 HOTKEY_SPECS = (
     ("hotkey", "展开 / 小窗", True),
@@ -64,7 +65,7 @@ class SettingsPanelMixin:
         self.overlay_edit = Pill(r1, self.start_hud_edit, "调整小窗位置", kind="primary",
                                  compact=True, background=C.FIELD)
         self.overlay_edit.pack(side="left")
-        Pill(r1, self.reset_overlay, "恢复默认位置", compact=True, background=C.FIELD).pack(
+        Pill(r1, self.reset_overlay, "恢复默认设置", compact=True, background=C.FIELD).pack(
             side="left", padx=(6, 0))
 
         r2 = tk.Frame(hud_box, bg=C.FIELD)
@@ -78,10 +79,10 @@ class SettingsPanelMixin:
             Pill(r2, lambda d=delta: self.change_overlay_opacity(d), text, compact=True,
                  background=C.FIELD).pack(side="left", padx=(4, 0))
 
-        self.overlay_exclude_button = Pill(hud_box, self.toggle_overlay_exclusion, "○ 对截屏隐身",
+        self.overlay_exclude_button = Pill(hud_box, self.toggle_overlay_exclusion, "● 对截屏隐身",
                                            compact=True, background=C.FIELD)
         self.overlay_exclude_button.pack(anchor="w", pady=(3, 2))
-        self.hotkey_footer_button = Pill(hud_box, self.toggle_hotkey_footer, "○ 小窗显示快捷键提示",
+        self.hotkey_footer_button = Pill(hud_box, self.toggle_hotkey_footer, "● 小窗显示快捷键提示",
                                          compact=True, background=C.FIELD)
         self.hotkey_footer_button.pack(anchor="w", pady=2)
         self.topmost_button = Pill(hud_box, self.toggle_topmost, "● 展开时窗口置顶",
@@ -92,6 +93,25 @@ class SettingsPanelMixin:
         self.keep_swept_pins_btn = Pill(sweep_box, self.toggle_keep_swept_pins,
                                         "● 保留已扫过区域奇波标记", compact=True, background=C.FIELD)
         self.keep_swept_pins_btn.pack(anchor="w")
+
+        target_box = section("目标窗口（云玩/串流适配）")
+        self.target_window_hwnd = None
+        self.target_window_text = tk.StringVar(value="当前：自动识别游戏窗口")
+        self.target_picker = None
+        self._target_picker_items = []
+        self._target_picker_list = None
+        self._target_picker_hint = None
+        text_lbl(target_box, variable=self.target_window_text).pack(anchor="w", pady=(0, 4))
+        t_row = tk.Frame(target_box, bg=C.FIELD)
+        t_row.pack(fill="x", pady=(0, 4))
+        self.target_pick_button = Pill(t_row, self.open_target_window_picker, "选择窗口…",
+                                       kind="primary", compact=True, background=C.FIELD)
+        self.target_pick_button.pack(side="left")
+        self.target_auto_button = Pill(t_row, self.reset_target_window, "恢复自动",
+                                       compact=True, background=C.FIELD)
+        self.target_auto_button.pack(side="left", padx=(6, 0))
+        text_lbl(target_box, "默认自动识别国服/海外服客户端；网页云玩或串流可手动选定窗口（网页建议 F11 全屏）",
+                 muted=True).pack(anchor="w")
 
         key_box = section("快捷键")
         text_lbl(key_box, "点按钮后按下新组合（须含 Ctrl 或 Alt），Esc 取消，Delete 清空", muted=True).pack(
@@ -151,11 +171,23 @@ class SettingsPanelMixin:
 
     def reset_overlay(self):
         defaults = overlay_defaults()
-        self.overlay.settings.update({key: defaults[key] for key in ("x", "y", "w", "h", "desktop_x", "desktop_y")})
+        reset_keys = (
+            "x", "y", "w", "h", "desktop_x", "desktop_y",
+            "opacity", "zoom", "exclude_capture", "hotkey_footer", "expanded_topmost",
+        )
+        self.overlay.settings.update({key: defaults[key] for key in reset_keys})
+        self.store.data["zooms"]["overlay"].clear()
         self.overlay.drag = None
+        self.overlay.apply_opacity()
+        self.overlay.apply_affinity()
         if self.mode == "compact":
             self.overlay.rect = None
             self.overlay.sync_compact_geometry(perf_counter(), self.overlay_snapshot)
+            self.hud_chrome_key = None
+            self.request_draw()
+        else:
+            self.root.wm_attributes("-topmost", self.overlay.settings["expanded_topmost"])
+            self.overlay.apply_window_mode("expanded", editing=False)
         self.overlay_changed()
 
     def toggle_hotkey_footer(self):
@@ -174,6 +206,131 @@ class SettingsPanelMixin:
             self.root.wm_attributes("-topmost", enabled_top)
             self.overlay.apply_window_mode("expanded", editing=False)
         self.overlay_changed()
+
+    @staticmethod
+    def _format_target_window(title, exe_name, width, height):
+        prefix = f"[{exe_name}] " if exe_name else ""
+        return f"{prefix}{title} ({width}×{height})"
+
+    def _close_target_picker(self):
+        win = getattr(self, "target_picker", None)
+        if win is not None and win.winfo_exists():
+            win.destroy()
+        self.target_picker = None
+        self._target_picker_items = []
+        self._target_picker_list = None
+        self._target_picker_hint = None
+
+    def _recolor_target_picker(self, mapping):
+        win = getattr(self, "target_picker", None)
+        if win is not None and win.winfo_exists():
+            recolor(win, mapping)
+            try:
+                dark_title(ancestor(win.winfo_id(), 2) or win.winfo_id(), C.name == "dark")
+            except Exception:  # noqa: BLE001 — 标题栏改色失败不影响窗口使用
+                pass
+
+    def select_target_window(self, hwnd, label):
+        self.target_window_hwnd = int(hwnd)
+        self.target_window_text.set(f"当前：[手动] {label}")
+        if hasattr(self.worker, "set_target_window"):
+            self.worker.set_target_window(self.target_window_hwnd)
+        self.fix = None
+        self.heading = None
+        self.trail.clear()
+        self.hud_chrome_key = None
+        self.request_draw()
+        self.status.set(f"已绑定目标窗口：{label}")
+
+    def reset_target_window(self):
+        self.target_window_hwnd = None
+        self.target_window_text.set("当前：自动识别游戏窗口")
+        if hasattr(self.worker, "set_target_window"):
+            self.worker.set_target_window(None)
+        self.fix = None
+        self.heading = None
+        self.trail.clear()
+        self.hud_chrome_key = None
+        self.request_draw()
+        self.status.set("已恢复自动识别游戏窗口")
+
+    def _refresh_target_picker(self):
+        if self._target_picker_list is None:
+            return
+        items = list_candidate_windows()
+        self._target_picker_items = items
+        rows = []
+        selected = None
+        for idx, (hwnd, title, exe_name, width, height) in enumerate(items):
+            prefix = f"[{exe_name}] " if exe_name else ""
+            rows.append(Row(label=f"{prefix}{title}", suffix=f"{width}×{height}"))
+            if self.target_window_hwnd == hwnd:
+                selected = idx
+        self._target_picker_list.set_rows(rows, selected=selected)
+        if self._target_picker_hint is not None:
+            self._target_picker_hint.set(
+                f"共发现 {len(items)} 个可选窗口，点击列表项后点「绑定」或按回车确认"
+                if items else "未发现可选窗口（请确保游戏或云玩窗口未最小化且尺寸 ≥ 640×360）"
+            )
+
+    def _confirm_target_picker(self, index=None):
+        if not self._target_picker_items:
+            return
+        if index is None and self._target_picker_list is not None:
+            index = self._target_picker_list.selected
+        if index is None or not (0 <= index < len(self._target_picker_items)):
+            return
+        hwnd, title, exe_name, width, height = self._target_picker_items[index]
+        label = self._format_target_window(title, exe_name, width, height)
+        self.select_target_window(hwnd, label)
+        self._close_target_picker()
+
+    def open_target_window_picker(self):
+        existing = getattr(self, "target_picker", None)
+        if existing is not None and existing.winfo_exists():
+            self._refresh_target_picker()
+            existing.lift()
+            existing.focus_force()
+            return
+        win = self.target_picker = tk.Toplevel(self.root)
+        win.title("选择目标窗口（云玩/串流适配）")
+        win.configure(bg=C.PANEL)
+        win.transient(self.root)
+        win.geometry(f"{round(520 * widgets.SCALE)}x{round(360 * widgets.SCALE)}")
+        win.minsize(round(400 * widgets.SCALE), round(280 * widgets.SCALE))
+        if self.overlay.settings.get("expanded_topmost", True):
+            win.wm_attributes("-topmost", True)
+        win.protocol("WM_DELETE_WINDOW", self._close_target_picker)
+        win.bind("<Escape>", lambda _: self._close_target_picker())
+        try:
+            win.update_idletasks()
+            dark_title(ancestor(win.winfo_id(), 2) or win.winfo_id(), C.name == "dark")
+        except Exception:  # noqa: BLE001
+            pass
+
+        body = tk.Frame(win, bg=C.PANEL, padx=12, pady=10)
+        body.pack(fill="both", expand=True)
+        self._target_picker_hint = tk.StringVar()
+        tk.Label(body, textvariable=self._target_picker_hint, bg=C.PANEL, fg=C.MUTED,
+                 anchor="w", justify="left", font=("Microsoft YaHei UI", 9),
+                 wraplength=round(490 * widgets.SCALE)).pack(fill="x", pady=(0, 8))
+
+        list_wrap = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
+        list_wrap.pack(fill="both", expand=True)
+        self._target_picker_list = DarkList(list_wrap, lambda _idx: None, lambda _cat: None)
+        self._target_picker_list.canvas.bind("<Double-Button-1>", lambda _: self._confirm_target_picker())
+        self._target_picker_list.canvas.bind("<Return>", lambda _: self._confirm_target_picker())
+
+        footer = tk.Frame(body, bg=C.PANEL)
+        footer.pack(fill="x", pady=(10, 0))
+        Pill(footer, self._refresh_target_picker, "刷新列表", compact=True).pack(side="left")
+        Pill(footer, lambda: (self.reset_target_window(), self._close_target_picker()),
+             "恢复自动", compact=True).pack(side="left", padx=(6, 0))
+        Pill(footer, self._close_target_picker, "取消", compact=True).pack(side="right")
+        Pill(footer, self._confirm_target_picker, "绑定所选窗口", kind="primary",
+             compact=True).pack(side="right", padx=(0, 6))
+
+        self._refresh_target_picker()
 
     def hotkey_control(self, key="hotkey"):
         controls = self.__dict__.setdefault("hotkey_controls", {})
@@ -302,7 +459,10 @@ class SettingsPanelMixin:
             self.overlay.sync_compact_geometry(now, self.overlay_snapshot)
             handle_w = (self.overlay.handle.rect[2] if self.overlay.handle.rect
                         else round(HANDLE_WIDTH * widgets.SCALE))
-            chrome_key = (self.region, self.fix is None, self.overlay.editing, self.overlay.overlap,
+            loc_text = "已定位" if self.fix is not None else (
+                FOG_STATE if getattr(self, "chip", None) is not None and self.chip.text == FOG_STATE else "定位丢失"
+            )
+            chrome_key = (self.region, loc_text, self.overlay.editing, self.overlay.overlap,
                           self.sweep.enabled, C.name, self.overlay.settings["hotkey"],
                           self.overlay.shortcut_reminder(now), handle_w,
                           self.has_admin_auto_warning())

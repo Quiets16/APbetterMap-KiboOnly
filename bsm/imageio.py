@@ -5,6 +5,8 @@ from tempfile import NamedTemporaryFile
 import cv2
 import numpy as np
 
+from . import fsutil
+
 
 def imread_any(path, mode=cv2.IMREAD_COLOR):
     try:
@@ -20,10 +22,10 @@ def atomic_write(path, content):
         with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
             stream.write(content)
-        temporary.replace(path)
+        fsutil.replace(temporary, path)
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            fsutil.discard(temporary)
 
 
 def imwrite_any(path, image, params=()):

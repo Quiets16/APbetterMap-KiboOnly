@@ -6,11 +6,12 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-from .mapdata import SIZE
+from .mapdata import RESOURCES, ROOT, SIZE
 from .poi import CATEGORIES, FALLBACK, ICONS
 from .theme import C
 
 BACKGROUND = "#161D28"
+SPECIAL_KIBO_BASE_SIZE = 26
 # Fit world X/Z against map lng/(8192-lat), excluding spawners.
 # RMS residuals: 1.06e-5 m for xysg and 1.23e-5 m for fls.
 METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
@@ -241,10 +242,61 @@ def pin(category):
     return disk.resize((21, 21), Image.Resampling.LANCZOS)
 
 
+def special_kibo_icon_path():
+    """定位特殊奇波透明主体图标 assets/special_kibo.png。"""
+    for base in (RESOURCES, ROOT):
+        cand = base / "assets" / "special_kibo.png"
+        if cand.is_file():
+            return cand
+    return None
+
+
+@lru_cache(maxsize=16)
+def special_kibo_pin(size=SPECIAL_KIBO_BASE_SIZE):
+    """渲染与传送点同等突出大小的特殊奇波抠图大标点（含柔和投影增强浅色底图对比度）。"""
+    out_px = max(16, int(round(size)))
+    work = max(64, out_px * 2)
+    pad = max(2, round(work * 0.06))
+    inner = work - 2 * pad
+    path = special_kibo_icon_path()
+    source = None
+    if path is not None:
+        try:
+            with Image.open(path) as raw:
+                source = raw.convert("RGBA")
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            source = None
+    if source is not None:
+        fg = source.resize((inner, inner), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (work, work), (0, 0, 0, 0))
+        shadow_alpha = fg.getchannel("A").point(lambda a: int(a * 0.45))
+        shadow = Image.new("RGBA", (work, work), (0, 0, 0, 0))
+        shadow.paste((15, 20, 30, 255), (pad, pad + max(1, work // 32)), shadow_alpha)
+        shadow = shadow.filter(ImageFilter.GaussianBlur(max(1.2, work * 0.028)))
+        canvas.alpha_composite(shadow)
+        canvas.alpha_composite(fg, (pad, pad))
+        return canvas.resize((out_px, out_px), Image.Resampling.LANCZOS)
+    # 资源缺失时的醒目兜底标点
+    fallback = Image.new("RGBA", (work, work), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(fallback)
+    c = work / 2.0
+    r_out = work * 0.42
+    r_in = work * 0.18
+    pts = []
+    for i in range(8):
+        ang = -math.pi / 2 + i * math.pi / 4
+        rad = r_out if i % 2 == 0 else r_in
+        pts.append((c + rad * math.cos(ang), c + rad * math.sin(ang)))
+    draw.polygon(pts, fill="#A58BFF", outline="#FFFFFF", width=max(2, round(work * 0.04)))
+    return fallback.resize((out_px, out_px), Image.Resampling.LANCZOS)
+
+
 def scale_length(zoom):
     target = 100/zoom
     power = 10**math.floor(math.log10(target))
-    return int(max(value for value in (1, 2, 5) if value*power <= target)*power)
+    if power > target:  # 浮点误差：如 1000.0000000000001 的 log10 恰好进位
+        power /= 10
+    return int(max((value for value in (1, 2, 5) if value*power <= target), default=1)*power)
 
 
 def scale_metrics(region, zoom):

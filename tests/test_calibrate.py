@@ -88,7 +88,7 @@ class CalibrationTests(unittest.TestCase):
                 hough.assert_not_called()
 
     @unittest.skipUnless((SAMPLES / "calib_fail_2560_2.png").is_file(), "缺少本地截图样本")
-    def test_divergent_invisible_cache_is_replaced_on_first_frame(self):
+    def test_divergent_invisible_cache_is_replaced_after_verified_fix(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(config, "PATH", Path(directory) / "config.json"),
               patch("mss.mss"), patch("bsm.capture.find_game", return_value=17),
@@ -101,6 +101,8 @@ class CalibrationTests(unittest.TestCase):
             source._grab = lambda roi: read_image(SAMPLES / "calib_fail_2560_2.png")
             source.grab(0)
             np.testing.assert_allclose(source.circle, REFERENCE, atol=3)
+            self.assertEqual(config.load()["calibration"]["2560x1440"], [108.7, 332.4, 53.3])
+            source.report("已定位", 1)
             self.assertEqual(config.load()["calibration"]["2560x1440"], list(source.circle))
 
     def test_hough_circle_requires_confirmed_fix_before_saving(self):
@@ -203,18 +205,16 @@ class CalibrationTests(unittest.TestCase):
             source.grab(6)
             calibrate.assert_not_called()
             focus.return_value = 18
-            source.grab(7)
+            source.grab(10)
             calibrate.assert_not_called()
-            source.report("小地图不可见", 7)
+            source.report("小地图不可见", 10)
             focus.return_value = 17
-            source.report("搜索中", 8)
-            source.grab(8)
-            calibrate.assert_called_once_with(400, 200, 2560, 1440, "2560x1440")
-            client.return_value = (400, 200, 1920, 1080)
-            source.grab(9)
-            self.assertEqual(calibrate.call_count, 1)
+            source.report("搜索中", 11)
             source.grab(11)
-            calibrate.assert_called_with(400, 200, 1920, 1080, "1920x1080")
+            calibrate.assert_called_once_with(400, 200, 2560, 1440, "2560x1440", recover=True)
+            client.return_value = (400, 200, 1920, 1080)
+            source.grab(12)
+            calibrate.assert_called_with(400, 200, 1920, 1080, "1920x1080", recover=False)
 
 
 if __name__ == "__main__":

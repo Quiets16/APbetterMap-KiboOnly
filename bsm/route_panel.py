@@ -134,7 +134,7 @@ class RoutePanelMixin:
                 font=("Microsoft YaHei UI", 8), anchor="w",
             ).pack(anchor="w", padx=2, pady=2)
             return
-        options = [(p.id, p.name) for p in presets] + [("", "关闭")]
+        options = [(p.id, p.name) for p in presets]
         for i in range(0, len(options), 2):
             row = tk.Frame(self.route_preset_frame, bg=C.FIELD)
             row.pack(fill="x", pady=2)

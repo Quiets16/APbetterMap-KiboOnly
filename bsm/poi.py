@@ -53,7 +53,7 @@ def decode_text(text):
         raise ValueError("无法解析点位文件")
     try:
         return json.loads(gzip.decompress(base64.b64decode(match[1])))
-    except (EOFError, zlib.error) as error:
+    except (EOFError, zlib.error, RecursionError) as error:
         raise ValueError("点位文件解压失败") from error
 
 

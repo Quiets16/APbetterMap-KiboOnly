@@ -16,7 +16,7 @@ from bsm.kibo_catch import CatchFrame
 from bsm.locator import Fix
 from bsm.mount import MountState
 from bsm.poi import POIIndex, Point
-from bsm.store import UserStore
+from bsm.store import UserStore, overlay_defaults
 from bsm.theme import C, set_palette
 
 
@@ -186,7 +186,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(hasattr(w, "center_button"))
         top = w.topbar
         self.assertTrue(self.pills(top, "◎ 扫图"))
-        self.assertTrue(self.pills(top, "↙"))
+        self.assertTrue(self.pills(top, "↗"))
         self.assertIs(w.lan_button.master, w.tools)
         self.assertIsNotNone(w.lan_button.icon_image)
         self.assertIsNotNone(w.recenter_button.icon_image)
@@ -318,6 +318,23 @@ class UISmokeTests(unittest.TestCase):
             self.press(button)
             self.assertNotEqual(cfg[setting], before)
 
+        # 「恢复默认设置」重置全部悬浮小窗设置但保留快捷键
+        cfg["x"], cfg["y"], cfg["w"], cfg["h"] = 0.2, 0.3, 320, 320
+        cfg["desktop_x"], cfg["desktop_y"] = 120, 140
+        cfg["zoom"], cfg["opacity"] = 1.25, 0.55
+        w.store.data["zooms"]["overlay"]["xysg"] = 1.25
+        self.click(w.settings_tab, "恢复默认设置")
+        defaults = overlay_defaults()
+        for key in ("x", "y", "w", "h", "desktop_x", "desktop_y",
+                    "opacity", "zoom", "exclude_capture", "hotkey_footer", "expanded_topmost"):
+            self.assertEqual(cfg[key], defaults[key], key)
+        self.assertEqual(w.store.data["zooms"]["overlay"], {})
+
+        # 路线页不再显示多余的「关闭」按钮
+        self.select(w.tab_bar, "routes")
+        self.assertFalse(self.pills(w.routes_tab, "关闭"))
+        self.select(w.tab_bar, "settings")
+
         self.press(w.keep_swept_pins_btn)
         self.assertFalse(w.sweep.keep_swept_pins)
         self.press(w.keep_swept_pins_btn)
@@ -398,6 +415,13 @@ class UISmokeTests(unittest.TestCase):
             self.assertIn("传送设施", loaded.categories)
 
         self.select(w.tab_bar, "sweep")
+        w.root.update_idletasks()
+        self.assertEqual(w.catch_screenshot_btn.pack_info()["side"], "left")
+        self.assertEqual(w.catch_screenshot_btn.pack_info()["padx"], 0)
+        self.assertEqual(w.auto_switch_btn.pack_info()["side"], "left")
+        self.assertEqual(w.auto_switch_btn.pack_info()["padx"], 0)
+        siblings = w.catch_screenshot_btn.master.pack_slaves()
+        self.assertLess(siblings.index(w.catch_screenshot_btn), siblings.index(w.catch_gallery_btn))
         self.press(w.sweep_toggle_btn)
         self.assertTrue(w.sweep.enabled)
         self.assertTrue(self.worker.sweep_active.is_set())
@@ -521,7 +545,7 @@ class UISmokeTests(unittest.TestCase):
 
         # 顶栏「?」使用说明与刷新机制弹窗 + 作者主页与仓库链接跳转
         self.assertEqual(w.root.title(), "蓝原更好的地图 · 一网打尽")
-        self.assertEqual(help_dialog.VERSION, "1.0")
+        self.assertEqual(help_dialog.VERSION, "1.1")
         self.press(w.help_button)
         self.assertIsNotNone(w.help_dialog)
         self.assertTrue(w.help_dialog.winfo_exists())

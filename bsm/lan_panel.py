@@ -226,6 +226,7 @@ class LanPanelMixin:
                     "stats": {"kibo": list(st["kibo"]), "boss": list(st["boss"]), "egg": list(st["egg"])},
                     "catches": [c for c in self.sweep.catches if c.get("region") == region],
                     "catch_summary": self.sweep.catch_summary(),
+                    "special_spots": [s for s in self.sweep.special_spots if s.get("region") == region],
                     "routes": serialize_active_routes(region, self.route_state()),
                 })
             self.lan_sweep_dirty = False

@@ -5,6 +5,7 @@ datas = [
     ('bsm/web', 'bsm/web'),
     ('assets/app.ico', 'assets'),
     ('assets/refresh_guide.jpg', 'assets'),
+    ('assets/special_kibo.png', 'assets'),
 ]
 binaries = []
 hiddenimports = [

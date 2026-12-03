@@ -4,6 +4,7 @@ from time import perf_counter
 
 from PIL import ImageTk
 
+from .locator import FOG_STATE
 from .mapdata import REGIONS, SIZE
 from .overlay import HANDLE_WIDTH, WARNING
 from .render import player_marker, scale_metrics, screen_point, viewport_image
@@ -101,16 +102,38 @@ class CanvasViewMixin:
         items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
         return next((self.pin_items[item] for item in reversed(items) if item in self.pin_items), None)
 
+    def hit_special_spot(self, event):
+        if self.mode != "expanded":
+            return None
+        items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+        return next((self.special_spot_items[item] for item in reversed(items)
+                     if item in self.special_spot_items), None)
+
+    def right_click(self, event):
+        if self.mode != "expanded":
+            return
+        spot = self.hit_special_spot(event)
+        if spot is not None:
+            self.hide_tooltip()
+            self.remove_special_spot(spot["id"])
+
     def hover(self, event):
         if self.mode != "expanded":
             self.hide_tooltip()
             return
-        point = self.hit(event)
-        if not point:
-            self.hide_tooltip()
-            return
+        spot = self.hit_special_spot(event)
+        if spot is not None:
+            mode_text = "方向推算 ~100m" if spot.get("estimated") else "小地图定位"
+            stamp = spot.get("time", "")
+            tip = f"特殊奇波{(' · ' + stamp) if stamp else ''}（{mode_text}）· 右键移除"
+        else:
+            point = self.hit(event)
+            if not point:
+                self.hide_tooltip()
+                return
+            tip = point.name
         c = self.canvas
-        c.itemconfigure(self.tooltip, text=point.name, state="normal")
+        c.itemconfigure(self.tooltip, text=tip, state="normal")
         c.coords(self.tooltip, event.x + 14, event.y - 26)
         bounds = c.bbox(self.tooltip)
         c.move(self.tooltip, min(0, c.winfo_width() - bounds[2] - 6), max(0, 6 - bounds[1]))
@@ -206,7 +229,10 @@ class CanvasViewMixin:
         admin_warn = self.has_admin_auto_warning()
         handle_w = (self.overlay.handle.rect[2] if self.overlay.handle.rect
                     else round(HANDLE_WIDTH * widgets.SCALE))
-        key = (width, height, self.region, self.fix is None, self.overlay.editing,
+        loc_text = "已定位" if self.fix is not None else (
+            FOG_STATE if getattr(self, "chip", None) is not None and self.chip.text == FOG_STATE else "定位丢失"
+        )
+        key = (width, height, self.region, loc_text, self.overlay.editing,
                self.overlay.overlap, self.sweep.enabled, C.name,
                self.overlay.settings["hotkey"], reminder, handle_w, admin_warn)
         if key == self.hud_chrome_key:
@@ -219,7 +245,7 @@ class CanvasViewMixin:
         c.coords(self.hud_border, 1, 1, width - 1, height - 1)
         c.itemconfigure(self.hud_border, outline=C.ACCENT if self.overlay.editing else C.BORDER,
                         dash=(5, 4) if self.overlay.editing else (), state="normal")
-        status_parts = [REGIONS.get(self.region, ""), "定位丢失" if self.fix is None else "已定位"]
+        status_parts = [REGIONS.get(self.region, ""), loc_text]
         if self.sweep.enabled:
             status_parts.append("● 扫图中")
         status_text = " · ".join(filter(None, status_parts))
@@ -302,7 +328,7 @@ class CanvasViewMixin:
                 self.hide_tooltip()
 
         self.draw_trail(screen)
-        self.draw_catches(screen)
+        self.draw_special_spots(screen)
         if self.fix and self.fix.region == self.region:
             x, y = screen(self.fix.x, self.fix.y)
             step = None if self.heading is None else round(self.heading / 5) % 72
@@ -311,12 +337,12 @@ class CanvasViewMixin:
             c.itemconfigure(self.player, image=self.player_photos[step], state="normal")
             c.coords(self.player, x, y)
             c.tag_raise(self.player)
-            if self.mode == "expanded":
-                c.tag_raise("scale")
-                c.tag_raise(self.tooltip_box)
-                c.tag_raise(self.tooltip)
         else:
             c.itemconfigure(self.player, state="hidden")
+        if self.mode == "expanded":
+            c.tag_raise("scale")
+            c.tag_raise(self.tooltip_box)
+            c.tag_raise(self.tooltip)
         self._draw_hud_chrome(width, height, perf_counter())
 
     def draw_trail(self, screen):
@@ -336,26 +362,28 @@ class CanvasViewMixin:
             else:
                 c.itemconfigure(item, state="hidden")
 
-    def draw_catches(self, screen):
-        """在地图上以菱形标记今日已抓捕的特殊奇波位置。"""
+    def draw_special_spots(self, screen):
+        """在地图上以传送点同等大图标常驻突出显示小地图发现的特殊奇波坐标。"""
         c = self.canvas
-        entries = [entry for entry in self.sweep.catches
-                   if self.sweep.visible and entry.get("region") == self.region]
-        while len(self.catch_items) < len(entries):
-            item = c.create_polygon(0, 0, 0, 0, 0, 0, 0, 0, width=2, state="hidden")
-            c.tag_lower(item, self.ring)
-            self.catch_items.append(item)
-        for i, item in enumerate(self.catch_items):
-            if i < len(entries):
-                entry = entries[i]
-                x, y = screen(entry["x"], entry["y"])
-                r = 6
-                c.coords(item, x, y - r, x + r, y, x, y + r, x - r, y)
-                fill = "#FFD56B" if entry.get("shiny") else "#5BE3C2"
-                outline = "#FFF7D6" if C.name == "dark" else "#1D2533"
-                c.itemconfigure(item, fill=fill, outline=outline, state="normal")
+        entries = [entry for entry in self.sweep.special_spots
+                   if entry.get("region") == self.region]
+        existing = {spot["id"]: item for item, spot in self.special_spot_items.items()}
+        self.special_spot_items = {}
+        photo = self.special_kibo_image() if entries else None
+        for entry in entries:
+            sid = entry["id"]
+            item = existing.pop(sid, None)
+            x, y = screen(entry["x"], entry["y"])
+            if item is None:
+                item = c.create_image(x, y, image=photo, tags=("special_spot",))
             else:
-                c.itemconfigure(item, state="hidden")
+                c.coords(item, x, y)
+                if c.itemcget(item, "image") != str(photo):
+                    c.itemconfigure(item, image=photo)
+            c.tag_raise(item)
+            self.special_spot_items[item] = entry
+        for item in existing.values():
+            c.delete(item)
 
     def visible_pins(self, region, center, zoom, width, height, selected=None):
         index = self.pois.get(region)

@@ -106,13 +106,19 @@ class SweepPanelMixin:
         Pill(catch_btns, self.undo_last_catch, "撤销", compact=True, background=C.FIELD).pack(side="right")
         catch_view_row = tk.Frame(catch_card, bg=C.FIELD)
         catch_view_row.pack(fill="x", padx=6, pady=(0, 6))
-        self.catch_gallery_btn = Pill(catch_view_row, self.open_catch_gallery, "📷 查看截图",
-                                      compact=True, background=C.FIELD)
-        self.catch_gallery_btn.pack(side="left")
         self.catch_screenshot_btn = Pill(catch_view_row, self.toggle_catch_screenshot, "● 自动截图",
                                          compact=True, background=C.FIELD)
-        self.catch_screenshot_btn.pack(side="left", padx=(4, 0))
+        self.catch_screenshot_btn.pack(side="left")
+        self.catch_gallery_btn = Pill(catch_view_row, self.open_catch_gallery, "📷 查看截图",
+                                      compact=True, background=C.FIELD)
+        self.catch_gallery_btn.pack(side="left", padx=(4, 0))
         Pill(catch_view_row, self.open_catch_folder, "截图目录",
+             compact=True, background=C.FIELD).pack(side="right")
+        self.special_spots_row = tk.Frame(catch_card, bg=C.FIELD)
+        self.special_spots_var = tk.StringVar(value="")
+        tk.Label(self.special_spots_row, textvariable=self.special_spots_var, bg=C.FIELD, fg=C.MUTED,
+                 anchor="w", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 0))
+        Pill(self.special_spots_row, self.clear_region_special_spots, "清空标点",
              compact=True, background=C.FIELD).pack(side="right")
 
         sweep_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
@@ -240,6 +246,14 @@ class SweepPanelMixin:
             self.catch_gallery_btn.update_label(
                 f"📷 查看截图({img_count})" if img_count else "📷 查看截图"
             )
+        if hasattr(self, "special_spots_row"):
+            reg_spots = sum(1 for s in self.sweep.special_spots if s.get("region") == self.region)
+            if reg_spots > 0:
+                self.special_spots_var.set(f"本图奇波标点：{reg_spots} 处（右键标点可单删）")
+                if not self.special_spots_row.winfo_manager():
+                    self.special_spots_row.pack(fill="x", padx=6, pady=(0, 6))
+            elif self.special_spots_row.winfo_manager():
+                self.special_spots_row.pack_forget()
 
         st = self.get_sweep_stats()
         kc, kt = st["kibo"]
@@ -392,6 +406,23 @@ class SweepPanelMixin:
             if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
                 self.refresh_catch_gallery()
             self.status.set("已撤销最近一条特殊奇波记录")
+
+    def remove_special_spot(self, spot_id):
+        removed = self.sweep.remove_special_spot(spot_id)
+        if removed is not None:
+            tracker = getattr(self, "minimap_kibo_tracker", None)
+            if tracker is not None:
+                tracker.mark_spot_removed(spot_id)
+            self.on_sweep_changed(force_list=False)
+            self.status.set("已移除特殊奇波坐标标点")
+
+    def clear_region_special_spots(self):
+        if self.sweep.clear_special_spots(self.region):
+            tracker = getattr(self, "minimap_kibo_tracker", None)
+            if tracker is not None:
+                tracker.reset()
+            self.on_sweep_changed(force_list=False)
+            self.status.set(f"已清空「{REGIONS.get(self.region, self.region)}」特殊奇波标点")
 
     def confirm_clear_sweep_region(self):
         from . import ui

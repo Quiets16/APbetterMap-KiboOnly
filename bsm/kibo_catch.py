@@ -31,6 +31,7 @@ class WinOcr:
         self._lock = Lock()
         self._engine = None
         self._loop = None
+        self._max_dim = 0
         self._failed = False
 
     def _ensure_engine(self):
@@ -53,6 +54,7 @@ class WinOcr:
                 logging.warning("Windows 中文 OCR 不可用，自动抓捕统计将仅依赖人工或图像特征")
                 return None
             self._engine = engine
+            self._max_dim = int(getattr(OcrEngine, "max_image_dimension", 0) or 0)
             self._loop = asyncio.new_event_loop()
             return engine
         except Exception:  # noqa: BLE001
@@ -76,12 +78,17 @@ class WinOcr:
                     scale = 2 if h >= 60 else 3
                     bgr = cv2.resize(bgr, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
                     h, w = bgr.shape[:2]
+                if self._max_dim > 0 and max(h, w) > self._max_dim:
+                    shrink = self._max_dim / max(h, w)
+                    nw, nh = max(1, int(w * shrink)), max(1, int(h * shrink))
+                    bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+                    h, w = bgr.shape[:2]
                 bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
                 buf = CryptographicBuffer.create_from_byte_array(bgra.tobytes())
-                bmp = SoftwareBitmap.create_copy_from_buffer(
+                with SoftwareBitmap.create_copy_from_buffer(
                     buf, BitmapPixelFormat.BGRA8, w, h, BitmapAlphaMode.PREMULTIPLIED
-                )
-                result = self._loop.run_until_complete(engine.recognize_async(bmp))
+                ) as bmp:
+                    result = self._loop.run_until_complete(engine.recognize_async(bmp))
                 return " ".join(line.text.replace(" ", "") for line in result.lines)
             except Exception:  # noqa: BLE001
                 logging.debug("OCR 识别失败", exc_info=True)
