@@ -1,11 +1,12 @@
 """扫图侧栏页面、自动切人/冲刺与特殊奇波统计控制。"""
+import logging
 import math
 from time import perf_counter
 import tkinter as tk
 from tkinter import ttk
 
 from .autoswitch import is_elevated_mismatch, restart_as_admin as launch_as_admin
-from .capture import foreground
+from .capture import is_window_foreground
 from .mapdata import REGIONS
 from .mount import MountState
 from .poi import direction
@@ -198,7 +199,7 @@ class SweepPanelMixin:
             self.status.set("未能以管理员身份重启（可能已取消 UAC 授权）")
 
     def _sweep_hint_text(self):
-        parts = ["仅骑乘且游戏前台已定位触发"]
+        parts = ["仅骑乘且游戏前台触发"]
         cfg = self.overlay.settings
         if cfg.get("auto_switch_hotkey"):
             parts.append(f"切人 {cfg['auto_switch_hotkey']}")
@@ -466,22 +467,35 @@ class SweepPanelMixin:
             if self.sweep.ensure_fresh_day():
                 self.on_sweep_changed(force_list=True)
         game_hwnd = self.overlay_snapshot[0]
-        game_fg = bool(game_hwnd and foreground() == game_hwnd)
-        located_now = bool(self.fix is not None and self.chip.text == "已定位")
+        game_fg = bool(game_hwnd and is_window_foreground(game_hwnd))
+        located_now = bool(self.fix is not None and self.chip.text in ("已定位", "跟踪中(弱)"))
+        switch_active = bool(self.sweep.enabled and self.sweep.auto_switch)
+        sprint_active = bool(self.sweep.enabled and self.sweep.auto_sprint)
         auto_pressed, manual_pressed = self.autoswitch.step(
-            now, active=(self.sweep.enabled and self.sweep.auto_switch),
-            game_foreground=game_fg, located=located_now,
+            now, active=switch_active,
+            game_foreground=game_fg, located=True,
             mounted=self.mount_state.mounted,
         )
         if auto_pressed:
             self.autosprint.pause_for(0.25, now)
         sprint_pressed = self.autosprint.step(
-            now, active=(self.sweep.enabled and self.sweep.auto_sprint),
-            game_foreground=game_fg, located=located_now,
+            now, active=sprint_active,
+            game_foreground=game_fg, located=True,
             mounted=self.mount_state.mounted, dash_ready=self.mount_state.dash_ready,
         )
         if sprint_pressed:
             self.autoswitch.pause_for(0.25, now)
+        if switch_active:
+            block_reason = self.autoswitch.last_block_reason
+            prev_reason = getattr(self, "_last_switch_block", None)
+            if block_reason != prev_reason:
+                if block_reason in ("not_foreground", "modifier", "paused", "send_failed") and self.mount_state.mounted:
+                    logging.info("自动切人暂停: reason=%s (mounted=True, game_fg=%s)", block_reason, game_fg)
+                elif block_reason is None and prev_reason in ("not_foreground", "modifier", "paused", "send_failed", "not_mounted"):
+                    logging.info("自动切人恢复就绪 (interval=%.1fs)", self.autoswitch.interval)
+                self._last_switch_block = block_reason
+        else:
+            self._last_switch_block = None
         if located_now and (auto_pressed or manual_pressed):
             if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now,
                                  scan_triggered=True, radius_m=self.current_sweep_radius()):
@@ -495,6 +509,8 @@ class SweepPanelMixin:
         if not self.is_admin and game_hwnd and now - self.elevated_warn_checked >= 3.0:
             self.elevated_warn_checked = now
             if self.check_admin_mismatch():
+                if self.elevated_mismatch and (switch_active or sprint_active):
+                    logging.warning("检测到游戏以管理员权限运行而本程序为普通权限，自动按键可能被系统拦截")
                 self.refresh_sweep_ui()
                 self.hud_chrome_key = None
                 self.request_draw()

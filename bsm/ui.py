@@ -746,6 +746,9 @@ class MapWindow(
         if self.overlay_snapshot[0] is None and (self.overlay.minimized or not self.maps):
             return 200
         if self.overlay.minimized:
+            if (self.overlay_snapshot[0] is not None and self.sweep.enabled
+                    and (self.sweep.auto_switch or self.sweep.auto_sprint)):
+                return 40
             return 200
         if self.overlay_snapshot[0] is None and not self.sweep.enabled:
             return 120
@@ -784,6 +787,7 @@ class MapWindow(
                     cf_payload, catch_bgr = payload if isinstance(payload, tuple) else (payload, None)
                     now_event = perf_counter()
                     self.autoswitch.pause_for(2.5, now_event)
+                    self.autosprint.pause_for(2.5, now_event)
                     action = self.catch_monitor.evaluate(cf_payload, now_event)
                     if action:
                         if action[0] == "new":
@@ -866,7 +870,7 @@ class MapWindow(
                     self.mount_state = payload
                     self.update_mount_label()
                     if (payload.mounted and not prev_mounted and self.sweep.enabled
-                            and self.fix is not None and self.chip.text == "已定位"):
+                            and self.fix is not None and self.chip.text in ("已定位", "跟踪中(弱)")):
                         if self.sweep.record(self.fix.region, self.fix.x, self.fix.y,
                                              scan_triggered=True, radius_m=SWEEP_RADIUS_METERS):
                             self.on_sweep_changed()

@@ -180,6 +180,7 @@ class MapImageIOTests(unittest.TestCase):
         roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
         capture.grab.return_value = (roi_frame, None)
         capture.grab_catch_panel.return_value = np.full((60, 120, 3), 25, dtype=np.uint8)
+        capture.grab_mount_roi.return_value = (None, None)
         capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
 
         tracker = Mock()

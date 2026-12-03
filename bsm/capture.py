@@ -269,6 +269,26 @@ def window_client(hwnd):
         return origin.x, origin.y, rect.right, rect.bottom
 
 
+def is_window_foreground(target_hwnd):
+    """判断目标游戏窗口（或其所属附属窗口）当前是否位于前台。"""
+    if not target_hwnd:
+        return False
+    fg_fn = globals().get("foreground")
+    if fg_fn is None:
+        return False
+    fg = fg_fn()
+    if not fg:
+        return False
+    if fg == target_hwnd:
+        return True
+    gw_fn = globals().get("get_window")
+    if gw_fn is not None:
+        owner = gw_fn(fg, 4)  # GW_OWNER
+        if owner == target_hwnd:
+            return True
+    return False
+
+
 def capture_roi(left, top, width, height, circle):
     if circle is None:
         return scaled_roi(left, top, width, height), (0, 0, 0, 0)
@@ -376,9 +396,22 @@ class Capture:
             return None
 
     def _foreground_client(self):
-        if not self.hwnd or foreground() != self.hwnd:
+        if not self.hwnd or not is_window_foreground(self.hwnd):
             return None
         return window_client(self.hwnd)
+
+    def _roi_unobstructed(self, left, top, width, height):
+        """在游戏非前台时检查右下角技能栏采样点是否未被其他窗口遮挡。"""
+        wfp = globals().get("window_from_point")
+        anc = globals().get("ancestor")
+        if not self.hwnd or wfp is None or anc is None or width <= 0 or height <= 0:
+            return False
+        for fx, fy in ((0.30, 0.45), (0.60, 0.45), (0.85, 0.55)):
+            pt = w.POINT(left + int(width * fx), top + int(height * fy))
+            hit = wfp(pt)
+            if not hit or anc(hit, 2) != self.hwnd:
+                return False
+        return True
 
     def grab_client(self):
         """在游戏窗口处于前台时截取完整客户区画面（供抓捕结算识别）。"""
@@ -403,8 +436,10 @@ class Capture:
         return self._grab_safe(dict(left=left + x1, top=top + y1, width=x2 - x1, height=y2 - y1))
 
     def grab_mount_roi(self):
-        """仅截取右下角技能栏区域（供骑乘与冲刺冷却识别，避免整屏拷贝）。"""
-        client = self._foreground_client()
+        """仅截取右下角技能栏区域（前台或右下角未被遮挡时均可用，避免整屏拷贝）。"""
+        if not self.hwnd:
+            return None, None
+        client = window_client(self.hwnd)
         if client is None:
             return None, None
         left, top, width, height = client
@@ -412,6 +447,8 @@ class Capture:
         if roi is None:
             return None, None
         rx, ry, rw, rh = roi
+        if not is_window_foreground(self.hwnd) and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
+            return None, None
         return self._grab_safe(dict(left=left + rx, top=top + ry, width=rw, height=rh)), (width, height)
 
     def _calibrate(self, left, top, width, height, size, *, recover=False):
@@ -469,7 +506,7 @@ class Capture:
         elif now >= self.next_find:
             self.hwnd = find_game()
             self.next_find = now + 1
-        self.is_foreground = bool(self.hwnd and foreground() == self.hwnd)
+        self.is_foreground = is_window_foreground(self.hwnd)
         client = window_client(self.hwnd)
         if client is None:
             self.client_key = None

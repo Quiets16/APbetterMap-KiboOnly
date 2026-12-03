@@ -669,3 +669,28 @@ class UISmokeTests(unittest.TestCase):
         self.assertTrue(w2.is_admin)
         self.assertIsNone(w2.admin_restart_btn)
         self.assertIn("已以管理员运行", w2.admin_status_var.get())
+
+    def test_autoswitch_decoupled_from_fix_and_fast_poll_when_minimized(self):
+        w = self.win
+        sent = []
+        w.autoswitch.sender = lambda k: sent.append(k) or True
+        w.autoswitch.key_reader = lambda vk: False
+        w.autosprint.sender = lambda: sent.append("shift") or True
+        w.autosprint.key_reader = lambda vk: False
+        w.sweep.set_enabled(True)
+        w.sweep.set_auto_switch(True)
+        w.sweep.set_auto_sprint(True)
+        w.overlay_snapshot = (4242, (0, 0, 1920, 1080), None)
+        w.fix = None  # 未定位 / 失跟场景下只要骑乘且游戏前台仍应触发自动切人与冲刺
+        w.mount_state = MountState(True, True)
+        with patch("bsm.sweep_panel.is_window_foreground", return_value=True):
+            w.poll_sweep(10.0)
+            w.poll_sweep(12.9)
+        self.assertIn("shift", sent)
+        self.assertIn("1", sent)
+        # 最小化期间开启自动切人/冲刺仍维持 40ms 轮询
+        w.overlay.minimized = True
+        self.assertEqual(w._next_poll_ms(False), 40)
+        w.sweep.set_auto_switch(False)
+        w.sweep.set_auto_sprint(False)
+        self.assertEqual(w._next_poll_ms(False), 200)

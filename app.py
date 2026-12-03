@@ -18,7 +18,7 @@ from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import analyze_catch_frame, is_bottom_white_panel
 from bsm.minimap_kibo import detect_minimap_special_kibo
-from bsm.mount import MountMonitor, MountState, detect_mount_state
+from bsm.mount import MountMonitor, MountState, detect_mount_state, inspect_mount_state
 from bsm.poi import FILES, POIIndex, has_poi_file
 from bsm.locator import FOG_STATE, Matcher, SCALES, Tracker, WIDE_SCALES
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -63,14 +63,14 @@ class LiveWorker:
             failures.popleft()
         return len(failures)
 
-    def sample_optional(self, feature, action, *args):
+    def sample_optional(self, feature, action, *args, now=None):
         """隔离抓捕/骑乘等可选采样的异常，避免单次截屏或 OpenCV 报错打死核心定位线程。"""
         if feature in self.sampling_paused:
             return None
         try:
             return action(*args)
         except Exception:
-            count = self.count_recent_failure(self.sampling_errors[feature])
+            count = self.count_recent_failure(self.sampling_errors[feature], now=now)
             if count == 1 or count >= 5:
                 logging.exception("%s出错（近 60 秒第 %d 次）", feature, count)
             else:
@@ -340,7 +340,12 @@ class LiveWorker:
             elif catch_screen_active:
                 catch_screen_active = False
                 self.events.put(("catch_clear", None))
-            if self.sweep_active.is_set() and located:
+            mount_eligible = (
+                self.sweep_active.is_set()
+                and not catch_screen_active
+                and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
+            )
+            if mount_eligible:
                 if start >= next_mount_check:
                     next_mount_check = start + 0.25
 
@@ -348,13 +353,33 @@ class LiveWorker:
                         roi_frame, client_size = capture.grab_mount_roi()
                         if roi_frame is None:
                             return None
-                        return mount_monitor.update(detect_mount_state(roi_frame, client_size))
+                        obs = inspect_mount_state(
+                            roi_frame, client_size, preferred_layout=mount_monitor.preferred_layout
+                        )
+                        return mount_monitor.update_observation(obs)
 
-                    mstate = self.sample_optional("骑乘识别", _check_mount)
+                    mstate = self.sample_optional("骑乘识别", _check_mount, now=start)
                     if mstate is not None and mstate != last_mount_state:
+                        if mstate.mounted != last_mount_state.mounted:
+                            obs = mount_monitor.last_observation
+                            m = obs.metrics
+                            logging.info(
+                                "骑乘状态变化: %s -> %s (kind=%s, reason=%s, layout=%s, "
+                                "s2_v=%s, bg_v=%s, dc=%s, rx=%s, k2=%s, k3=%s, k4=%s)",
+                                last_mount_state.mounted, mstate.mounted, obs.kind, obs.reason, obs.layout,
+                                m.get("s2_v", "-"), m.get("bg_v", "-"), m.get("s2_dc", "-"),
+                                m.get("s2_rx", "-"), m.get("k2", "-"), m.get("k3", "-"), m.get("k4", "-"),
+                            )
                         last_mount_state = mstate
                         self.events.put(("mount_state", mstate))
             elif last_mount_state != MountState():
+                if last_mount_state.mounted:
+                    reason = (
+                        "sweep_off" if not self.sweep_active.is_set()
+                        else "catch_screen" if catch_screen_active
+                        else str(capture_state)
+                    )
+                    logging.info("骑乘状态重置: True -> False (reason=%s)", reason)
                 mount_monitor.reset()
                 last_mount_state = MountState()
                 self.events.put(("mount_state", last_mount_state))

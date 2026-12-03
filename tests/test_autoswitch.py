@@ -26,9 +26,13 @@ class AutoSwitchTests(unittest.TestCase):
 
         # Inactive, out-of-game, unlocated, or unmounted does nothing.
         self.assertEqual(switcher.step(1.0, active=False, game_foreground=True, located=True, mounted=True), (False, False))
+        self.assertEqual(switcher.last_block_reason, "inactive")
         self.assertEqual(switcher.step(2.0, active=True, game_foreground=False, located=True, mounted=True), (False, False))
+        self.assertEqual(switcher.last_block_reason, "not_foreground")
         self.assertEqual(switcher.step(3.0, active=True, game_foreground=True, located=False, mounted=True), (False, False))
+        self.assertEqual(switcher.last_block_reason, "not_located")
         self.assertEqual(switcher.step(4.0, active=True, game_foreground=True, located=True, mounted=False), (False, False))
+        self.assertEqual(switcher.last_block_reason, "not_mounted")
         self.assertEqual(sent, [])
 
         # Arms while mounted, then dismounting resets timer.
@@ -40,24 +44,31 @@ class AutoSwitchTests(unittest.TestCase):
         self.assertEqual(switcher.step(10.0, active=True, game_foreground=True, located=True), (False, False))
         self.assertEqual(switcher.step(12.7, active=True, game_foreground=True, located=True), (False, False))
 
-        # Fires '1', then '2', then '3', then '1'.
+        # Fires '1', then '2' (even while holding Shift), then '3' (even while holding Ctrl), then '1'.
         self.assertEqual(switcher.step(12.8, active=True, game_foreground=True, located=True), (True, False))
+        keys_down.add(0x10)  # Shift does NOT block auto-switch
         self.assertEqual(switcher.step(15.6, active=True, game_foreground=True, located=True), (True, False))
+        keys_down.clear()
+        keys_down.add(0x11)  # Ctrl (flying descend) does NOT block auto-switch
         self.assertEqual(switcher.step(18.4, active=True, game_foreground=True, located=True), (True, False))
+        keys_down.clear()
         self.assertEqual(switcher.step(21.2, active=True, game_foreground=True, located=True), (True, False))
         self.assertEqual(sent, ["1", "2", "3", "1"])
 
-        # Modifier key held blocks sending.
-        keys_down.add(0x11)  # Ctrl
-        self.assertEqual(switcher.step(24.0, active=True, game_foreground=True, located=True), (False, False))
-        keys_down.clear()
+        # Alt / Win held blocks sending.
+        for vk in (0x12, 0x5B, 0x5C):
+            keys_down.add(vk)
+            self.assertEqual(switcher.step(24.0, active=True, game_foreground=True, located=True), (False, False))
+            self.assertEqual(switcher.last_block_reason, "modifier")
+            keys_down.clear()
 
         # Pause suppresses sending until expiry.
         switcher.pause_for(3.0, now=24.0)
         self.assertEqual(switcher.step(26.9, active=True, game_foreground=True, located=True), (False, False))
+        self.assertEqual(switcher.last_block_reason, "paused")
         self.assertEqual(switcher.step(27.0, active=True, game_foreground=True, located=True), (True, False))
 
-    def test_manual_key_edge_triggers_scan_and_resets_auto_timer(self):
+    def test_manual_key_edge_syncs_index_and_resets_auto_timer(self):
         sent = []
         keys_down = set()
         switcher = AutoSwitcher(
@@ -68,17 +79,49 @@ class AutoSwitchTests(unittest.TestCase):
         )
         switcher.step(10.0, active=True, game_foreground=True, located=True)  # next_press = 12.8
 
-        # Player presses '2' manually at t=11.5s.
+        # Player presses '2' manually at t=11.5s -> next auto key advances to '3' (not repeating '2').
         keys_down.add(KEY_VK["2"])
         self.assertEqual(switcher.step(11.5, active=True, game_foreground=True, located=True), (False, True))
         # Holding '2' on next tick does not re-trigger.
         self.assertEqual(switcher.step(11.6, active=True, game_foreground=True, located=True), (False, False))
         keys_down.clear()
 
-        # Auto timer was pushed out to 11.5 + 2.8 = 14.3s.
+        # Auto timer was pushed out to 11.5 + 2.8 = 14.3s, and fires '3'.
         self.assertEqual(switcher.step(12.9, active=True, game_foreground=True, located=True), (False, False))
         self.assertEqual(switcher.step(14.3, active=True, game_foreground=True, located=True), (True, False))
+        self.assertEqual(sent, ["3"])
+
+        # Within 0.25s self-press guard, our own '3' is ignored, but manual '1' is still detected and advances to '2'.
+        keys_down.add(KEY_VK["3"])
+        self.assertEqual(switcher.step(14.35, active=True, game_foreground=True, located=True), (False, False))
+        keys_down.clear()
+        keys_down.add(KEY_VK["1"])
+        self.assertEqual(switcher.step(14.40, active=True, game_foreground=True, located=True), (False, True))
+        keys_down.clear()
+        self.assertEqual(switcher.step(17.20, active=True, game_foreground=True, located=True), (True, False))
+        self.assertEqual(sent, ["3", "2"])
+
+    def test_transient_foreground_loss_preserves_timer_until_grace_expires(self):
+        sent = []
+        switcher = AutoSwitcher(
+            keys=["1", "2", "3"],
+            interval=2.8,
+            sender=lambda k: sent.append(k) or True,
+            key_reader=lambda vk: False,
+            fg_reset_grace=1.5,
+        )
+        switcher.step(10.0, active=True, game_foreground=True, mounted=True)  # next_press = 12.8
+        # Short 0.5s foreground blip preserves next_press and fires promptly once foreground returns.
+        switcher.step(12.6, active=True, game_foreground=False, mounted=True)
+        switcher.step(13.0, active=True, game_foreground=False, mounted=True)
+        self.assertGreater(switcher.next_press, 0.0)
+        self.assertEqual(switcher.step(13.1, active=True, game_foreground=True, mounted=True), (True, False))
         self.assertEqual(sent, ["1"])
+
+        # Prolonged foreground loss (>= 1.5s) resets next_press to 0.0.
+        switcher.step(14.0, active=True, game_foreground=False, mounted=True)
+        switcher.step(15.6, active=True, game_foreground=False, mounted=True)
+        self.assertEqual(switcher.next_press, 0.0)
 
     def test_auto_sprint_fires_only_when_mounted_and_dash_ready(self):
         self.assertEqual(KEY_SCANCODES["shift"], 0x2A)
@@ -98,13 +141,18 @@ class AutoSwitchTests(unittest.TestCase):
         self.assertFalse(sprint.step(1.4, active=True, game_foreground=True, located=True, mounted=True, dash_ready=False))
         self.assertEqual(sprints, [])
 
-        # Modifier key held blocks sending.
-        keys_down.add(0x10)
-        self.assertFalse(sprint.step(2.0, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        # Shift / Alt / Win block sprint; Ctrl does NOT block sprint.
+        for vk in (0x10, 0x12, 0x5B):
+            keys_down.add(vk)
+            self.assertFalse(sprint.step(2.0, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+            self.assertEqual(sprint.last_block_reason, "modifier")
+            keys_down.clear()
+
+        keys_down.add(0x11)  # Ctrl held while flying descend still allows auto sprint
+        self.assertTrue(sprint.step(2.2, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
         keys_down.clear()
 
-        # Fires immediately once ready and respects min_interval.
-        self.assertTrue(sprint.step(2.2, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        # Respects min_interval.
         self.assertFalse(sprint.step(2.8, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
         self.assertTrue(sprint.step(3.5, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
         self.assertEqual(sprints, ["shift", "shift"])

@@ -1,6 +1,7 @@
-"""扫图自动按 1/2/3 切换角色、骑乘自动冲刺与手动切人边沿检测（仅游戏前台且已定位时触发）。"""
+"""扫图自动按 1/2/3 切换角色、骑乘自动冲刺与手动切人边沿检测（仅游戏前台且骑乘时触发）。"""
 import ctypes as c
 from ctypes import wintypes as w
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,14 @@ from . import capture
 
 KEY_SCANCODES = {"1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05, "shift": 0x2A}
 KEY_VK = {"1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34}
+
+# 自动切人仅在按住 Alt / Win 时暂停（防呼出鼠标/切窗或 Win+1/2/3 切任务栏），放开 Shift 与 Ctrl。
+SWITCH_BLOCK_MODIFIERS = (0x12, 0x5B, 0x5C)  # Alt, LWin, RWin
+# 自动冲刺在已按住 Shift 或 Alt / Win 时暂停（按住 Ctrl 飞行下降时不阻断）。
+SPRINT_BLOCK_MODIFIERS = (0x10, 0x12, 0x5B, 0x5C)  # Shift, Alt, LWin, RWin
+
+KEY_HOLD_SECONDS = 0.055
+SELF_PRESS_GUARD_SECONDS = 0.25
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
@@ -83,24 +92,33 @@ def _send_scancode_event(scan_code, flags):
     return _send_input(1, c.byref(event), c.sizeof(INPUT)) == 1
 
 
-def send_key_scancode(key, async_up=True, on_error=None):
+def send_key_scancode(key, async_up=True, on_error=None, hold_seconds=KEY_HOLD_SECONDS):
     """通过 Win32 SendInput 发送硬件扫描码按键。"""
     scan = KEY_SCANCODES.get(str(key))
     if scan is None or _send_input is None:
         return False
-    if not async_up:
+    hold = max(0.02, float(hold_seconds))
+
+    def _emit():
         with _SEND_LOCK:
             ok1 = _send_scancode_event(scan, KEYEVENTF_SCANCODE)
-            sleep(0.035)
+            err1 = c.get_last_error() if not ok1 else 0
+            sleep(hold)
             ok2 = _send_scancode_event(scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
-            return ok1 and ok2
+            err2 = c.get_last_error() if not ok2 else 0
+        if not (ok1 and ok2):
+            logging.warning(
+                "自动按键发送失败: key=%s ok_down=%s(err=%s) ok_up=%s(err=%s)",
+                key, ok1, err1, ok2, err2,
+            )
+            return False
+        return True
+
+    if not async_up:
+        return _emit()
 
     def worker():
-        with _SEND_LOCK:
-            ok1 = _send_scancode_event(scan, KEYEVENTF_SCANCODE)
-            sleep(0.035)
-            ok2 = _send_scancode_event(scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
-        if not (ok1 and ok2) and on_error is not None:
+        if not _emit() and on_error is not None:
             on_error()
 
     Thread(target=worker, daemon=True, name="自动切人按键").start()
@@ -188,20 +206,24 @@ def _key_down(vk):
 
 
 class AutoSwitcher:
-    """定时按 1/2/3 循环切换角色，同时监听玩家手动按 1/2/3 以同步扫描触发。"""
+    """定时按 1/2/3 循环切换角色，同时监听玩家手动按 1/2/3 同步下标与扫描触发。"""
 
-    def __init__(self, keys=None, interval=2.8, sender=None, key_reader=None):
+    def __init__(self, keys=None, interval=2.8, sender=None, key_reader=None, fg_reset_grace=1.5):
         cleaned = [k for k in (keys or ("1", "2", "3")) if k in KEY_VK]
         self.keys = cleaned or ["1", "2", "3"]
         self.interval = round(min(15.0, max(1.0, float(interval))), 1)
         self.sender = sender or (lambda k: send_key_scancode(k, async_up=True, on_error=self._mark_error))
         self.key_reader = key_reader or _key_down
+        self.fg_reset_grace = max(0.0, float(fg_reset_grace))
         self.index = 0
         self.next_press = 0.0
         self.paused_until = 0.0
+        self._self_press_key = None
         self._self_press_until = 0.0
+        self._fg_lost_since = None
         self._prev_manual = {k: False for k in KEY_VK}
         self.send_failed = False
+        self.last_block_reason = None
 
     def _mark_error(self):
         self.send_failed = True
@@ -219,38 +241,70 @@ class AutoSwitcher:
         self.paused_until = max(self.paused_until, t + seconds)
 
     def modifiers_down(self):
-        return any(self.key_reader(vk) for vk in (0x10, 0x11, 0x12))  # Shift, Ctrl, Alt
+        return any(self.key_reader(vk) for vk in SWITCH_BLOCK_MODIFIERS)
 
     def poll_manual_keys(self, game_foreground, now=None):
         t = perf_counter() if now is None else now
-        pressed = False
+        pressed_key = None
         for key, vk in KEY_VK.items():
             down = bool(self.key_reader(vk))
-            if down and not self._prev_manual[key] and game_foreground and t >= self._self_press_until:
-                pressed = True
+            is_self = key == self._self_press_key and t < self._self_press_until
+            if down and not self._prev_manual[key] and game_foreground and not is_self:
+                pressed_key = key
             self._prev_manual[key] = down
-        if pressed:
+        if pressed_key is not None:
             self.next_press = t + self.interval
-        return pressed
+            if pressed_key in self.keys:
+                self.index = (self.keys.index(pressed_key) + 1) % len(self.keys)
+            return True
+        return False
 
-    def step(self, now, *, active, game_foreground, located, mounted=True):
+    def step(self, now, *, active, game_foreground, located=True, mounted=True):
         """返回 (auto_pressed, manual_pressed)。"""
         manual_pressed = self.poll_manual_keys(game_foreground, now)
-        if not active or not game_foreground or not located or not mounted or now < self.paused_until or self.modifiers_down():
-            if not active or not game_foreground or not located or not mounted:
-                self.next_press = 0.0
+        if not active:
+            self.next_press = 0.0
+            self._fg_lost_since = None
+            self.last_block_reason = "inactive"
             return False, manual_pressed
+        if not located:
+            self.next_press = 0.0
+            self._fg_lost_since = None
+            self.last_block_reason = "not_located"
+            return False, manual_pressed
+        if not mounted:
+            self.next_press = 0.0
+            self._fg_lost_since = None
+            self.last_block_reason = "not_mounted"
+            return False, manual_pressed
+        if not game_foreground:
+            if self._fg_lost_since is None:
+                self._fg_lost_since = now
+            if now - self._fg_lost_since >= self.fg_reset_grace:
+                self.next_press = 0.0
+            self.last_block_reason = "not_foreground"
+            return False, manual_pressed
+        self._fg_lost_since = None
+        if now < self.paused_until:
+            self.last_block_reason = "paused"
+            return False, manual_pressed
+        if self.modifiers_down():
+            self.last_block_reason = "modifier"
+            return False, manual_pressed
+        self.last_block_reason = None
         if self.next_press == 0.0:
             self.next_press = now + self.interval
             return False, manual_pressed
         if now + 1e-6 >= self.next_press:
             key = self.keys[self.index % len(self.keys)]
             self.index += 1
-            self._self_press_until = now + 0.15
+            self._self_press_key = key
+            self._self_press_until = now + SELF_PRESS_GUARD_SECONDS
             self.next_press = now + self.interval
             ok = self.sender(key)
             if not ok:
                 self.send_failed = True
+                self.last_block_reason = "send_failed"
             return bool(ok), manual_pressed
         return False, manual_pressed
 
@@ -265,6 +319,7 @@ class AutoSprint:
         self.next_allowed = 0.0
         self.paused_until = 0.0
         self.send_failed = False
+        self.last_block_reason = None
 
     def _mark_error(self):
         self.send_failed = True
@@ -274,22 +329,37 @@ class AutoSprint:
         self.paused_until = max(self.paused_until, t + seconds)
 
     def modifiers_down(self):
-        return any(self.key_reader(vk) for vk in (0x10, 0x11, 0x12))
+        return any(self.key_reader(vk) for vk in SPRINT_BLOCK_MODIFIERS)
 
-    def step(self, now, *, active, game_foreground, located, mounted, dash_ready):
-        if (
-            not active
-            or not game_foreground
-            or not located
-            or not mounted
-            or not dash_ready
-            or now < self.paused_until
-            or now < self.next_allowed
-            or self.modifiers_down()
-        ):
+    def step(self, now, *, active, game_foreground, located=True, mounted=True, dash_ready=False):
+        if not active:
+            self.last_block_reason = "inactive"
             return False
+        if not located:
+            self.last_block_reason = "not_located"
+            return False
+        if not mounted:
+            self.last_block_reason = "not_mounted"
+            return False
+        if not game_foreground:
+            self.last_block_reason = "not_foreground"
+            return False
+        if not dash_ready:
+            self.last_block_reason = "dash_cooldown"
+            return False
+        if now < self.paused_until:
+            self.last_block_reason = "paused"
+            return False
+        if now < self.next_allowed:
+            self.last_block_reason = "cooldown"
+            return False
+        if self.modifiers_down():
+            self.last_block_reason = "modifier"
+            return False
+        self.last_block_reason = None
         self.next_allowed = now + self.min_interval
         ok = self.sender()
         if not ok:
             self.send_failed = True
+            self.last_block_reason = "send_failed"
         return bool(ok)

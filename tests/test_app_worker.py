@@ -4,9 +4,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import app
+from bsm import capture as cap_mod
 from bsm.kibo_catch import CatchFrame
-from bsm.locator import Fix
-from bsm.mount import MountState
+from bsm.locator import FOG_STATE, Fix
+from bsm.mount import MountObservation, MountState
 
 
 class WorkerTests(unittest.TestCase):
@@ -80,7 +81,56 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(catch_payload[0], detected)
         self.assertEqual(catch_payload[1].shape, full_frame.shape)
 
-    def test_mount_state_emits_when_located_and_resets_when_lost(self):
+    def test_mount_state_decoupled_from_map_tracking_and_resets_when_game_lost(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.catch_active.clear()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, False, False, False, False, True]
+
+        capture = Mock()
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        mount_roi = np.full((90, 260, 3), 80, dtype=np.uint8)
+        capture.grab.side_effect = [
+            (roi_frame, None),
+            (roi_frame, None),
+            (roi_frame, None),
+            (roi_frame, None),
+            (None, "未找到游戏"),
+        ]
+        capture.grab_mount_roi.return_value = (mount_roi, (1280, 720))
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        tracker = Mock()
+        tracker.visible = True
+        tracker.matchable = False
+        tracker.region = "xysg"
+        tracker.step.side_effect = [
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "跟踪中(弱)", "track"),
+            (None, "搜索中", None),
+            (None, FOG_STATE, None),
+            (None, "小地图不可见", None),
+        ]
+
+        obs_mounted = MountObservation(MountState(True, True), kind="mounted", reason="standard", layout="height")
+        times = []
+        for idx in range(5):
+            base = 1.0 + idx * 0.4
+            times.extend([base, base + 0.01, base + 0.02])
+
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "inspect_mount_state", return_value=obs_mounted) as inspect_mock,
+              patch.object(app, "estimate_heading", return_value=0.0),
+              patch.object(app, "perf_counter", side_effect=times)):
+            worker.track(capture, Mock(), Mock())
+
+        # Mount detection continued during weak tracking, searching, and fog without resetting.
+        self.assertEqual(inspect_mock.call_count, 4)
+        mount_events = [payload for evt, payload in worker.drain() if evt == "mount_state"]
+        self.assertEqual(mount_events, [MountState(True, True), MountState(False, False)])
+
+    def test_mount_state_resets_immediately_on_catch_screen(self):
         worker = app.LiveWorker(15, "xysg")
         worker.sweep_active.set()
         worker.stop = Mock()
@@ -89,28 +139,56 @@ class WorkerTests(unittest.TestCase):
         capture = Mock()
         roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
         mount_roi = np.full((90, 260, 3), 80, dtype=np.uint8)
+        full_frame = np.full((120, 200, 3), 180, dtype=np.uint8)
         capture.grab.side_effect = [(roi_frame, None), (roi_frame, None)]
         capture.grab_mount_roi.return_value = (mount_roi, (1280, 720))
+        capture.grab_client.return_value = full_frame
         capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
 
         tracker = Mock()
         tracker.visible = True
+        tracker.matchable = False
         tracker.region = "xysg"
         tracker.step.side_effect = [
             (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
-            (None, "搜索中", None),
+            (None, "小地图不可见", None),
         ]
 
+        obs_mounted = MountObservation(MountState(True, True), kind="mounted", reason="standard")
         with (patch.object(app, "Tracker", return_value=tracker),
-              patch.object(app, "detect_mount_state", return_value=MountState(True, True)) as detect_mock,
-              patch.object(app, "analyze_catch_frame", return_value=CatchFrame(False)),
+              patch.object(app, "inspect_mount_state", return_value=obs_mounted),
+              patch.object(app, "analyze_catch_frame", return_value=CatchFrame(True, False)),
               patch.object(app, "estimate_heading", return_value=0.0),
-              patch.object(app, "perf_counter", side_effect=[1.0, 1.01, 1.02, 1.4, 1.41, 1.42])):
+              patch.object(app, "perf_counter", side_effect=[1.0, 1.01, 1.02, 2.0, 2.01, 2.02])):
             worker.track(capture, Mock(), Mock())
 
-        detect_mock.assert_called_once_with(mount_roi, (1280, 720))
         mount_events = [payload for evt, payload in worker.drain() if evt == "mount_state"]
         self.assertEqual(mount_events, [MountState(True, True), MountState(False, False)])
+
+    def test_capture_is_window_foreground_and_unobstructed_mount_roi(self):
+        with (patch.object(cap_mod, "foreground", return_value=500, create=True),
+              patch.object(cap_mod, "get_window", side_effect=lambda h, _: 100 if h == 500 else 0, create=True)):
+            self.assertTrue(cap_mod.is_window_foreground(100))
+            self.assertFalse(cap_mod.is_window_foreground(200))
+
+        fake_screen = Mock()
+        fake_screen.grab.return_value = np.zeros((100, 300, 4), dtype=np.uint8)
+        cap = cap_mod.Capture()
+        cap.hwnd = 100
+        cap.screen = fake_screen
+        with (patch.object(cap_mod, "window_client", return_value=(0, 0, 1920, 1080)),
+              patch.object(cap_mod, "is_window_foreground", return_value=False),
+              patch.object(cap, "_roi_unobstructed", return_value=True)):
+            img, size = cap.grab_mount_roi()
+            self.assertIsNotNone(img)
+            self.assertEqual(size, (1920, 1080))
+
+        with (patch.object(cap_mod, "window_client", return_value=(0, 0, 1920, 1080)),
+              patch.object(cap_mod, "is_window_foreground", return_value=False),
+              patch.object(cap, "_roi_unobstructed", return_value=False)):
+            img, size = cap.grab_mount_roi()
+            self.assertIsNone(img)
+            self.assertIsNone(size)
 
 
 if __name__ == "__main__":

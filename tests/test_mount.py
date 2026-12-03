@@ -3,46 +3,77 @@ import unittest
 import cv2
 import numpy as np
 
-from bsm.mount import MountMonitor, MountState, detect_mount_state, mount_roi
+from bsm.mount import (MountMonitor, MountObservation, MountState,
+                       detect_mount_state, inspect_mount_state, mount_roi)
 
 
-def _draw_circle_slot(img, dx_h, cy_h, *, dark_bg=40, ring_v=None, icon=None):
+def _draw_circle_slot(img, dx_h, cy_h, *, dark_bg=40, ring_v=None, icon=None,
+                      scale=None, alpha=1.0):
     h, w = img.shape[:2]
-    cx, cy = int(round(w - dx_h * h)), int(round(cy_h * h))
-    r_disc = max(7, int(round(0.029 * h)))
-    r_in = max(6, int(round(0.023 * h)))
-    cv2.circle(img, (cx, cy), r_disc, (dark_bg, dark_bg, dark_bg), -1)
+    u = float(h) if scale is None else float(scale)
+    cx = int(round(w - dx_h * u))
+    cy = int(round(h - (1.0 - cy_h) * u))
+    r_disc = max(7, int(round(0.029 * u)))
+    r_in = max(6, int(round(0.023 * u)))
+    if alpha >= 0.999:
+        cv2.circle(img, (cx, cy), r_disc, (dark_bg, dark_bg, dark_bg), -1)
+    else:
+        overlay = img.copy()
+        cv2.circle(overlay, (cx, cy), r_disc, (dark_bg, dark_bg, dark_bg), -1)
+        cv2.addWeighted(overlay, alpha, img, 1.0 - alpha, 0, dst=img)
     if ring_v is not None:
-        cv2.circle(img, (cx, cy), int(round(0.031 * h)), (ring_v, ring_v, ring_v), max(2, int(round(0.004 * h))))
+        cv2.circle(img, (cx, cy), int(round(0.031 * u)), (ring_v, ring_v, ring_v), max(2, int(round(0.004 * u))))
     if icon == "wing":
-        cv2.ellipse(img, (cx, cy), (int(r_in * 0.78), int(r_in * 0.35)), -20, 0, 360, (240, 240, 240), -1)
+        cv2.ellipse(img, (cx, cy), (int(r_in * 0.78), int(r_in * 0.35)), -20, 0, 360, (245, 245, 245), -1)
     elif icon == "digit":
         dw = max(2, int(round(r_in * 0.28)))
-        cv2.rectangle(img, (cx - dw, cy - int(r_in * 0.48)), (cx + dw, cy + int(r_in * 0.48)), (220, 220, 220), -1)
+        cv2.rectangle(img, (cx - dw, cy - int(r_in * 0.48)), (cx + dw, cy + int(r_in * 0.48)), (225, 225, 225), -1)
     elif icon == "bright":
         cv2.circle(img, (cx, cy), int(r_in * 0.65), (235, 235, 235), -1)
 
 
-def _draw_keycap(img, dx_h, label="Shift"):
+def _draw_keycap(img, dx_h, label="Shift", *, scale=None, shadow=False):
     h, w = img.shape[:2]
-    cx = int(round(w - dx_h * h))
-    y = int(round(0.975 * h))
-    scale = max(0.35, h / 1440.0 * 0.85)
-    cv2.putText(img, label, (cx - int(0.022 * h), y), cv2.FONT_HERSHEY_SIMPLEX, scale, (245, 245, 245), 2)
+    u = float(h) if scale is None else float(scale)
+    cx = int(round(w - dx_h * u))
+    y = int(round(h - 0.025 * u))
+    font_scale = max(0.35, u / 1440.0 * 0.85)
+    origin = (cx - int(0.022 * u), y)
+    if shadow:
+        cv2.putText(img, label, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, (150, 150, 150), 4)
+    cv2.putText(img, label, origin, cv2.FONT_HERSHEY_SIMPLEX, font_scale, (250, 250, 250), 2)
 
 
-def _make_mounted_canvas(w=1280, h=720, dash_ready=True):
-    img = np.full((h, w, 3), (85, 115, 70), dtype=np.uint8)
-    _draw_circle_slot(img, 0.068, 0.922, dark_bg=45, ring_v=None, icon="bright")
-    _draw_circle_slot(img, 0.152, 0.925, dark_bg=38, ring_v=None, icon="wing" if dash_ready else "digit")
-    _draw_circle_slot(img, 0.225, 0.925, dark_bg=45, ring_v=None, icon=None)
-    _draw_keycap(img, 0.152, "Shift")
-    _draw_keycap(img, 0.225, "Space")
+def _make_mounted_canvas(w=1280, h=720, dash_ready=True, bg=(85, 115, 70),
+                         alpha=1.0, shadow=False, scale=None):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
+    _draw_circle_slot(img, 0.068, 0.922, dark_bg=45, ring_v=None, icon="bright", scale=scale, alpha=alpha)
+    _draw_circle_slot(img, 0.152, 0.925, dark_bg=38, ring_v=None,
+                      icon="wing" if dash_ready else "digit", scale=scale, alpha=alpha)
+    _draw_circle_slot(img, 0.225, 0.925, dark_bg=45, ring_v=None, icon=None, scale=scale, alpha=alpha)
+    _draw_keycap(img, 0.152, "Shift", scale=scale, shadow=shadow)
+    _draw_keycap(img, 0.225, "Space", scale=scale, shadow=shadow)
     return img
 
 
-def _make_unmounted_canvas(w=1280, h=720):
-    img = np.full((h, w, 3), (95, 130, 80), dtype=np.uint8)
+def _make_flying_mount_canvas(w=2560, h=1440, dash_ready=True, bg=(235, 225, 215),
+                              shift_at=0.152, space_at=0.225, ctrl_at=0.308, hide_shift_keycap=False):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
+    _draw_circle_slot(img, 0.068, 0.922, dark_bg=35, ring_v=None, icon="bright", alpha=0.6)
+    _draw_circle_slot(img, 0.152, 0.925, dark_bg=32, ring_v=None,
+                      icon="wing" if (dash_ready and shift_at == 0.152) else "digit", alpha=0.6)
+    _draw_circle_slot(img, 0.225, 0.925, dark_bg=35, ring_v=None,
+                      icon="wing" if (dash_ready and shift_at == 0.225) else "bright", alpha=0.6)
+    _draw_circle_slot(img, 0.308, 0.926, dark_bg=35, ring_v=None, icon="digit", alpha=0.6)
+    if not hide_shift_keycap:
+        _draw_keycap(img, shift_at, "Shift", shadow=True)
+    _draw_keycap(img, space_at, "Space", shadow=True)
+    _draw_keycap(img, ctrl_at, "Ctrl", shadow=True)
+    return img
+
+
+def _make_unmounted_canvas(w=1280, h=720, bg=(95, 130, 80)):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
     _draw_circle_slot(img, 0.068, 0.922, dark_bg=110, ring_v=230, icon="bright")
     _draw_circle_slot(img, 0.152, 0.925, dark_bg=115, ring_v=210, icon="bright")
     _draw_circle_slot(img, 0.225, 0.925, dark_bg=120, ring_v=210, icon="bright")
@@ -70,6 +101,59 @@ class MountTests(unittest.TestCase):
         self.assertEqual(detect_mount_state(np.zeros((720, 1280, 3), dtype=np.uint8)), MountState(False, False))
         self.assertEqual(detect_mount_state(np.full((720, 1280, 3), 240, dtype=np.uint8)), MountState(False, False))
 
+    def test_detects_mounted_over_bright_sky_and_sunlit_backgrounds(self):
+        for bg in ((235, 225, 215), (210, 235, 240), (70, 215, 195)):
+            for dash_ready in (True, False):
+                full = _make_mounted_canvas(
+                    1920, 1080, dash_ready=dash_ready, bg=bg, alpha=0.58, shadow=True
+                )
+                expected = MountState(True, dash_ready)
+                self.assertEqual(detect_mount_state(full), expected, f"bg={bg} dash={dash_ready}")
+                rx, ry, rw, rh = mount_roi(1920, 1080)
+                crop = full[ry:ry + rh, rx:rx + rw]
+                self.assertEqual(detect_mount_state(crop, (1920, 1080)), expected)
+
+    def test_detects_flying_mount_four_slot_layout_and_rejects_noisy_on_foot(self):
+        # 4-slot flying mount over bright sky (Shift + Space + Ctrl)
+        flying = _make_flying_mount_canvas(2560, 1440, dash_ready=True)
+        obs = inspect_mount_state(flying)
+        self.assertEqual(obs.kind, "mounted")
+        self.assertEqual(obs.state, MountState(True, True))
+
+        # Flying mount where Shift keycap is washed out by glare, but Space + Ctrl + dark discs remain
+        glare = _make_flying_mount_canvas(2560, 1440, dash_ready=False, hide_shift_keycap=True)
+        obs_glare = inspect_mount_state(glare)
+        self.assertEqual(obs_glare.kind, "mounted")
+        self.assertTrue(obs_glare.state.mounted)
+
+        # Flying mount with swapped Space(s2) / Shift(s3) / Ctrl(s4)
+        swapped = _make_flying_mount_canvas(2560, 1440, dash_ready=True, shift_at=0.225, space_at=0.152)
+        self.assertTrue(detect_mount_state(swapped).mounted)
+
+        # On-foot HUD with stray bright pebble near s2("E") must still classify as on_foot
+        foot = _make_unmounted_canvas(1920, 1080)
+        cx_s2 = int(round(1920 - 0.152 * 1080))
+        cv2.circle(foot, (cx_s2 + int(0.025 * 1080), int(0.972 * 1080)), 3, (250, 250, 250), -1)
+        obs_foot = inspect_mount_state(foot)
+        self.assertEqual(obs_foot.kind, "on_foot")
+        self.assertEqual(obs_foot.state, MountState(False, False))
+
+    def test_adapts_base16x9_layout_on_16x10_resolution(self):
+        w, h = 2560, 1600
+        base = min(h, w * 9.0 / 16.0)  # 1440
+        full = _make_mounted_canvas(w, h, dash_ready=True, bg=(200, 220, 180),
+                                    alpha=0.65, shadow=True, scale=base)
+        obs = inspect_mount_state(full)
+        self.assertEqual(obs.kind, "mounted")
+        self.assertEqual(obs.layout, "base16x9")
+        self.assertEqual(obs.state, MountState(True, True))
+
+        rx, ry, rw, rh = mount_roi(w, h)
+        crop = full[ry:ry + rh, rx:rx + rw]
+        obs_crop = inspect_mount_state(crop, (w, h))
+        self.assertEqual(obs_crop.state, MountState(True, True))
+        self.assertEqual(obs_crop.layout, "base16x9")
+
     def test_mount_monitor_debounce_and_reset(self):
         mon = MountMonitor(drop_frames=2)
         self.assertEqual(mon.update(MountState(True, True)), MountState(True, True))
@@ -81,6 +165,35 @@ class MountTests(unittest.TestCase):
         mon.update(MountState(True, False))
         mon.reset()
         self.assertEqual(mon.state, MountState(False, False))
+
+    def test_mount_monitor_three_tier_hysteresis(self):
+        mon = MountMonitor(on_foot_drop_frames=2, no_hud_drop_frames=3, uncertain_drop_frames=6)
+        mounted_obs = MountObservation(MountState(True, True), kind="mounted", layout="base16x9")
+        on_foot_obs = MountObservation(MountState(False, False), kind="on_foot", layout="base16x9")
+        no_hud_obs = MountObservation(MountState(False, False), kind="no_hud")
+        uncertain_obs = MountObservation(MountState(False, False), kind="uncertain", reason="s2_disc")
+
+        # 1) on_foot drops fast in 2 frames
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(True, True))
+        self.assertEqual(mon.preferred_layout, "base16x9")
+        self.assertEqual(mon.update_observation(on_foot_obs), MountState(True, False))
+        self.assertEqual(mon.update_observation(on_foot_obs), MountState(False, False))
+
+        # 2) no_hud (menu/catch screen) drops in 3 frames
+        mon.update_observation(mounted_obs)
+        self.assertEqual(mon.update_observation(no_hud_obs), MountState(True, False))
+        self.assertEqual(mon.update_observation(no_hud_obs), MountState(True, False))
+        self.assertEqual(mon.update_observation(no_hud_obs), MountState(False, False))
+
+        # 3) uncertain (glare/VFX) holds for 5 frames and drops on 6th
+        mon.update_observation(mounted_obs)
+        for _ in range(5):
+            self.assertEqual(mon.update_observation(uncertain_obs), MountState(True, False))
+        # Recovery before 6th frame resets absence counter
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(True, True))
+        for _ in range(5):
+            self.assertEqual(mon.update_observation(uncertain_obs), MountState(True, False))
+        self.assertEqual(mon.update_observation(uncertain_obs), MountState(False, False))
 
 
 if __name__ == "__main__":
