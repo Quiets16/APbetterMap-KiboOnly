@@ -19,6 +19,7 @@ KIBO_CATEGORIES = frozenset({"可捕捉奇波", "奇波候选出生位置"})
 BOSS_CATEGORIES = frozenset({"地区首领"})
 EGG_CATEGORIES = frozenset({"奇波蛋", "奇波蛋刷新候选"})
 TELEPORT_CATEGORIES = frozenset({"传送设施", "传送点", "星脉节点"})
+IGNORED_TELEPORT_NAMES = frozenset({"传送点"})
 SWEEP_CATEGORIES = KIBO_CATEGORIES | BOSS_CATEGORIES | EGG_CATEGORIES | TELEPORT_CATEGORIES
 
 # 图标、颜色、分类标签
@@ -95,6 +96,15 @@ def dump_slim_points(points):
     )
 
 
+def keep_point(name, category):
+    """判断是否保留该点位：仅保留扫图分类，并剔除名为「传送点」的无效占位点。"""
+    if category not in SWEEP_CATEGORIES:
+        return False
+    if category in TELEPORT_CATEGORIES and str(name or "").strip() in IGNORED_TELEPORT_NAMES:
+        return False
+    return True
+
+
 def _load_slim(path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     entries = payload.get("points") if isinstance(payload, dict) else None
@@ -105,9 +115,11 @@ def _load_slim(path):
         if not isinstance(item, list) or len(item) != 5:
             raise ValueError("精简点位条目格式无效")
         pid, name, category, x, y = item
-        if category not in SWEEP_CATEGORIES:
+        cat = str(category)
+        label = str(name or cat)
+        if not keep_point(label, cat):
             continue
-        points.append(Point(str(pid), str(name or category), str(category), float(x), float(y)))
+        points.append(Point(str(pid), label, cat, float(x), float(y)))
     return points
 
 
@@ -136,10 +148,12 @@ class POIIndex:
             if not valid_point(p):
                 logging.warning("忽略区域 %s 的无效点位", region)
                 continue
-            if p["categoryLabel"] not in SWEEP_CATEGORIES:
+            category = p["categoryLabel"]
+            label = p.get("displayName") or category
+            if not keep_point(label, category):
                 continue
-            points.append(Point(str(p["id"]), p.get("displayName") or p["categoryLabel"],
-                                p["categoryLabel"], p["map"]["lng"] + offset,
+            points.append(Point(str(p["id"]), label,
+                                category, p["map"]["lng"] + offset,
                                 height - p["map"]["lat"] + offset))
         return cls(points)
 

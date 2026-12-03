@@ -161,6 +161,8 @@ class MapImageIOTests(unittest.TestCase):
         pts = [
             poi.Point("101", "绒绒", "可捕捉奇波", 1234.5, 2345.5),
             poi.Point("102", "首领怪", "地区首领", 3000.0, 4000.0),
+            poi.Point("103", "传送点", "传送设施", 3100.0, 4100.0),
+            poi.Point("104", "狼嚎平原·星脉节点", "传送设施", 3200.0, 4200.0),
         ]
         (poi_dir / "xysg.json").write_text(poi.dump_slim_points(pts), encoding="utf-8")
         with patch.object(poi, "ROOT", self.root.parent):
@@ -168,7 +170,8 @@ class MapImageIOTests(unittest.TestCase):
             idx = poi.POIIndex.load("xysg")
         self.assertEqual([(p.id, p.name, p.category, p.x, p.y) for p in idx.points],
                          [("101", "绒绒", "可捕捉奇波", 1234.5, 2345.5),
-                          ("102", "首领怪", "地区首领", 3000.0, 4000.0)])
+                          ("102", "首领怪", "地区首领", 3000.0, 4000.0),
+                          ("104", "狼嚎平原·星脉节点", "传送设施", 3200.0, 4200.0)])
 
     def test_catch_precheck_skips_full_grab_on_dark_panel(self):
         worker = app.LiveWorker(15, "xysg")

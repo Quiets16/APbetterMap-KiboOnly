@@ -545,7 +545,7 @@ class UISmokeTests(unittest.TestCase):
 
         # 顶栏「?」使用说明与刷新机制弹窗 + 作者主页与仓库链接跳转
         self.assertEqual(w.root.title(), "蓝原更好的地图 · 一网打尽")
-        self.assertEqual(help_dialog.VERSION, "1.1")
+        self.assertEqual(help_dialog.VERSION, "1.2")
         self.press(w.help_button)
         self.assertIsNotNone(w.help_dialog)
         self.assertTrue(w.help_dialog.winfo_exists())
