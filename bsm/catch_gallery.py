@@ -2,13 +2,13 @@
 import os
 import tkinter as tk
 
-import cv2
 from PIL import Image, ImageTk
 
-from .imageio import imread_any
+from .capture import ancestor
 from .mapdata import REGIONS, ROOT
-from .theme import C
-from .widgets import Pill
+from .theme import C, apply_window_chrome, dark_title, recolor
+from . import widgets
+from .widgets import DarkList, Pill, Row
 
 
 class CatchGalleryMixin:
@@ -74,6 +74,17 @@ class CatchGalleryMixin:
         self._gallery_photo = None
         if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
             self.catch_gallery.destroy()
+        self.catch_gallery = None
+
+    def _recolor_catch_gallery(self, _mapping=None):
+        win = getattr(self, "catch_gallery", None)
+        if win is not None and win.winfo_exists():
+            try:
+                hwnd = ancestor(win.winfo_id(), 2) or win.winfo_id()
+                dark_title(hwnd, C.name == "dark")
+                apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL)
+            except Exception:  # noqa: BLE001 — 标题栏改色失败不影响窗口使用
+                pass
 
     def open_catch_gallery(self):
         if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
@@ -83,25 +94,33 @@ class CatchGalleryMixin:
             return
         win = tk.Toplevel(self.root)
         win.title("特殊奇波截图记录")
-        win.geometry("920x580")
-        win.minsize(640, 420)
+        win.geometry(f"{round(920 * widgets.SCALE)}x{round(580 * widgets.SCALE)}")
+        win.minsize(round(640 * widgets.SCALE), round(420 * widgets.SCALE))
         win.configure(bg=C.PANEL)
+        try:
+            win.update_idletasks()
+            hwnd = ancestor(win.winfo_id(), 2) or win.winfo_id()
+            dark_title(hwnd, C.name == "dark")
+            apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL)
+        except Exception:  # noqa: BLE001
+            pass
         self.catch_gallery = win
 
         body = tk.Frame(win, bg=C.PANEL)
         body.pack(fill="both", expand=True, padx=10, pady=10)
 
-        left = tk.Frame(body, bg=C.FIELD, width=250, highlightthickness=1, highlightbackground=C.BORDER)
+        left = tk.Frame(body, bg=C.FIELD, width=round(270 * widgets.SCALE),
+                        highlightthickness=1, highlightbackground=C.BORDER)
         left.pack(side="left", fill="y", padx=(0, 8))
         left.pack_propagate(False)
         tk.Label(left, text="捕捉记录（含历史截图）", bg=C.FIELD, fg=C.TEXT, anchor="w",
-                 font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8, pady=(8, 4))
-        self.gallery_list = tk.Listbox(
-            left, bg=C.FIELD, fg=C.TEXT, selectbackground=C.SELECTED, selectforeground=C.TEXT,
-            borderwidth=0, highlightthickness=0, activestyle="none", font=("Microsoft YaHei UI", 9),
-        )
-        self.gallery_list.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-        self.gallery_list.bind("<<ListboxSelect>>", lambda _: self._show_gallery_selection())
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=10, pady=(8, 4))
+        list_wrap = tk.Frame(left, bg=C.FIELD)
+        list_wrap.pack(fill="both", expand=True, padx=4, pady=(0, 6))
+        self.gallery_list = DarkList(list_wrap, self._on_gallery_select, lambda _cat: None)
+        self.gallery_list.canvas.bind("<Double-Button-1>", lambda _: self._open_selected_catch_file())
+        self.gallery_list.canvas.bind("<Up>", lambda _: self._step_gallery(-1))
+        self.gallery_list.canvas.bind("<Down>", lambda _: self._step_gallery(1))
 
         right = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         right.pack(side="right", fill="both", expand=True)
@@ -124,26 +143,29 @@ class CatchGalleryMixin:
         win.protocol("WM_DELETE_WINDOW", self._close_catch_gallery)
         self.refresh_catch_gallery()
 
+    def _on_gallery_select(self, _index):
+        self._show_gallery_selection()
+
+    def _step_gallery(self, delta):
+        res = self.gallery_list.step(delta)
+        self._show_gallery_selection()
+        return res
+
     def refresh_catch_gallery(self):
         if self.catch_gallery is None or not self.catch_gallery.winfo_exists():
             return
         self._gallery_items = self._collect_catch_gallery_items()
-        self.gallery_list.delete(0, tk.END)
-        for item in self._gallery_items:
-            self.gallery_list.insert(tk.END, item["title"])
-        if self._gallery_items:
-            self.gallery_list.selection_clear(0, tk.END)
-            self.gallery_list.selection_set(0)
-            self.gallery_list.activate(0)
+        rows = [Row(label=item["title"]) for item in self._gallery_items]
+        selected = 0 if rows else None
+        self.gallery_list.set_rows(rows, selected=selected)
         self._show_gallery_selection()
 
     def _selected_gallery_item(self):
         if self.catch_gallery is None or not self.catch_gallery.winfo_exists():
             return None
-        sel = self.gallery_list.curselection()
-        if not sel:
+        idx = self.gallery_list.selected
+        if idx is None:
             return None
-        idx = sel[0]
         return self._gallery_items[idx] if 0 <= idx < len(self._gallery_items) else None
 
     def _load_gallery_image(self, path):
@@ -154,6 +176,8 @@ class CatchGalleryMixin:
         cached = getattr(self, "_gallery_source", None)
         if cached is not None and cached[0] == path and cached[1] == mtime:
             return cached[2]
+        import cv2
+        from .imageio import imread_any
         bgr = imread_any(path)
         if bgr is None or bgr.size == 0:
             self._gallery_source = None

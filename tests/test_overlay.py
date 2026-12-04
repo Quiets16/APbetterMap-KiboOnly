@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 from bsm import capture
 from bsm.hotkey import event_hotkey, parse_hotkey
 from bsm.overlay import (APPWINDOW, GW_HWNDPREV, LAYERED, NOACTIVATE, TOOLWINDOW, TOPMOST, TRANSPARENT,
-                         FloatingController, clamp_rect, compact_style, expanded_style,
+                         WS_CHROME, WS_POPUP, FloatingController, HudHandle, clamp_rect,
+                         compact_style, compact_window_style, expanded_style, expanded_window_style,
                          handle_rect, intersect_bounds, intersects_roi, needs_topmost_raise,
                          relative_to_screen, resize_rect_edges, screen_to_relative)
 from bsm.store import overlay_defaults
@@ -24,6 +25,10 @@ class OverlayMathTests(unittest.TestCase):
     def test_clamp_size_and_position(self):
         self.assertEqual(clamp_rect((9999, -500, 700, 50), (20, 30, 800, 600)), (220, 30, 600, 160))
         self.assertEqual(clamp_rect((20, 30, 180, 200), (20, 30, 100, 120)), (20, 30, 100, 120))
+        # Work-area clamping keeps overlay above taskbar and rejects disjoint monitor rects
+        self.assertEqual(clamp_rect((1400, 800, 400, 400), (0, 0, 1920, 1080), (0, 0, 1920, 1040)),
+                         (1400, 640, 400, 400))
+        self.assertIsNone(clamp_rect((0, 0, 300, 300), (0, 0, 800, 600), (1920, 0, 1920, 1040)))
 
     def test_resize_rect_edges_all_eight_directions(self):
         base = (200, 200, 300, 300)
@@ -53,8 +58,36 @@ class OverlayMathTests(unittest.TestCase):
         self.assertFalse(intersects_roi((200, 200, 89, 89), None))
 
     def test_handle_rect_anchors_at_top_right(self):
-        self.assertEqual(handle_rect((100, 200, 300, 260)), (292, 204, 104, 24))
-        self.assertEqual(handle_rect((0, 0, 160, 160)), (52, 4, 104, 24))
+        self.assertEqual(handle_rect((100, 200, 300, 260)), (284, 204, 112, 26))
+        self.assertEqual(handle_rect((0, 0, 160, 160)), (44, 4, 112, 26))
+
+    def test_window_style_roundtrip_and_hud_handle_vector_icons(self):
+        native_style = 0x06CF0008
+        compact_s = compact_window_style(native_style)
+        self.assertTrue((compact_s & 0xFFFFFFFF) & WS_POPUP)
+        self.assertFalse((compact_s & 0xFFFFFFFF) & WS_CHROME)
+        restored_s = expanded_window_style(compact_s)
+        self.assertEqual(restored_s, native_style)
+
+        # HudHandle paints crisp vector icon images (no Unicode fallback text glyphs)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            handle = HudHandle(root)
+            handle.canvas = tk.Canvas(root, width=112, height=26)
+            handle.rect = (0, 0, 112, 26)
+            handle.paint()
+            types = [handle.canvas.type(i) for i in handle.canvas.find_all()]
+            self.assertEqual(types.count("image"), 4)
+            self.assertNotIn("text", types)
+            handle.editing = True
+            handle.paint()
+            types_edit = [handle.canvas.type(i) for i in handle.canvas.find_all()]
+            self.assertGreaterEqual(types_edit.count("image"), 4)
+            self.assertNotIn("text", types_edit)
+            self.assertNotIn("polygon", types_edit)
+        finally:
+            root.destroy()
 
     def test_styles_and_hotkey(self):
         compact_base = TOPMOST | LAYERED | NOACTIVATE | APPWINDOW | 0x100
@@ -80,6 +113,8 @@ class OverlayMathTests(unittest.TestCase):
         self.assertEqual(event_hotkey(0x70, 0x20000), "Alt+F1")
         self.assertIsNone(event_hotkey(ord("M"), 0))
         self.assertEqual(event_hotkey(ord("D"), 0x4 | 0x8), "Ctrl+D")  # NumLock on
+        self.assertEqual(event_hotkey(229, 0x20004, keysym="m"), "Ctrl+Alt+M")  # IME VK_PROCESSKEY fallback
+        self.assertEqual(event_hotkey(229, 0x20000, keysym="F5"), "Alt+F5")
 
     def test_shortcut_reminder_and_compact_rect(self):
         ctrl = FloatingController(None, overlay_defaults(), Mock(), Mock())

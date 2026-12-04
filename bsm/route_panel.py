@@ -16,7 +16,7 @@ from .routes import (
 )
 from .theme import C
 from . import widgets
-from .widgets import DarkList, Pill, Row
+from .widgets import DarkList, Pill, Row, ToggleSwitch
 
 _PREVIEW_REGIONS = (("xysg", "新芽山谷"), ("fls", "弗利斯"))
 
@@ -34,7 +34,7 @@ class RoutePanelMixin:
     def build_routes_tab(self):
         top_row = ttk.Frame(self.routes_tab)
         top_row.pack(fill="x", pady=(0, 6))
-        self.route_vis_btn = Pill(top_row, self.toggle_route_visibility, "● 路线显示", compact=True)
+        self.route_vis_btn = Pill(top_row, self.toggle_route_visibility, "路线显示", compact=True)
         self.route_vis_btn.pack(side="left")
 
         reg_box = ttk.Frame(top_row)
@@ -57,15 +57,17 @@ class RoutePanelMixin:
         self.route_preset_frame.pack(fill="x", padx=6, pady=(0, 4))
 
         self.route_desc_var = tk.StringVar()
-        tk.Label(
+        desc_lbl = tk.Label(
             preset_card, textvariable=self.route_desc_var, bg=C.FIELD, fg=C.MUTED, anchor="w",
             justify="left", font=("Microsoft YaHei UI", 8),
             wraplength=round(288 * widgets.SCALE),
-        ).pack(fill="x", padx=8, pady=(0, 4))
+        )
+        desc_lbl.pack(fill="x", padx=8, pady=(0, 4))
+        self._sidebar_wrap_labels.append(desc_lbl)
 
-        self.route_optional_btn = Pill(
-            preset_card, self.toggle_route_optional, "● 可选 Boss 加餐",
-            compact=True, background=C.FIELD,
+        self.route_optional_btn = ToggleSwitch(
+            preset_card, self.toggle_route_optional, "可选 Boss 加餐",
+            background=C.FIELD,
         )
 
         # 来源声明页脚（贴底保留，避免路线列表压掉它）
@@ -151,7 +153,7 @@ class RoutePanelMixin:
             return
         state = self.route_state()
         visible = bool(state.get("visible", True))
-        self.route_vis_btn.update_label("● 路线显示" if visible else "○ 路线隐藏", visible)
+        self.route_vis_btn.update_label("路线显示" if visible else "路线隐藏", visible)
 
         for reg, btn in self.route_region_btns.items():
             label = "新芽山谷" if reg == "xysg" else "弗利斯"
@@ -183,11 +185,9 @@ class RoutePanelMixin:
         has_optional = any(seg.optional for seg in preset.segments)
         if has_optional:
             show_opt = bool(state.get("show_optional", True))
-            self.route_optional_btn.update_label(
-                ("● " if show_opt else "○ ") + "可选 Boss 加餐", show_opt,
-            )
+            self.route_optional_btn.set_state(show_opt)
             if not self.route_optional_btn.winfo_manager():
-                self.route_optional_btn.pack(anchor="w", padx=6, pady=(0, 6))
+                self.route_optional_btn.pack(fill="x", padx=6, pady=(0, 6))
         elif self.route_optional_btn.winfo_manager():
             self.route_optional_btn.pack_forget()
 
@@ -298,7 +298,6 @@ class RoutePanelMixin:
         x1, y1, x2, y2 = bounds
         self.follow = False
         self.update_follow()
-        self.center = self.clamped((x1 + x2) / 2, (y1 + y2) / 2)
         cw = self.canvas.winfo_width()
         ch = self.canvas.winfo_height()
         if min(cw, ch) <= 10:
@@ -311,6 +310,7 @@ class RoutePanelMixin:
             self.preview_zoom = fit_z
         else:
             self.zoom = fit_z
+        self.center = self.clamped((x1 + x2) / 2, (y1 + y2) / 2)
         self.dirty_layers = True
         self.request_draw()
 
@@ -321,11 +321,11 @@ class RoutePanelMixin:
         self.selected_route_segment = seg.id
         self.follow = False
         self.update_follow()
-        self.center = self.clamped(*seg.points[0])
         if self.fix is None:
             self.preview_zoom = max(.35, self.view_zoom())
         else:
             self.zoom = max(.35, self.zoom)
+        self.center = self.clamped(*seg.points[0])
         self.refresh_routes_ui()
         self.dirty_layers = True
         self.request_draw()

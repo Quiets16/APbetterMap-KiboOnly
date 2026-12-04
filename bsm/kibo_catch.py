@@ -1,13 +1,10 @@
 """抓捕结算画面识别：WinRT 中文 OCR 识别左上角「异色 / 星彩」前缀 + OpenCV 识别右侧三星彩色天赋（闪光）。"""
-import asyncio
 from dataclasses import dataclass
 import logging
 import re
 import sys
 from threading import Lock
-
-import cv2
-import numpy as np
+from time import monotonic
 
 PREFIX_PATTERN = re.compile(r"(异色|星彩)([\u4e00-\u9fff]{1,10})?")
 CATCH_KEYWORDS = ("放生", "小屋", "点击空白", "空白区域", "查看详情", "家园")
@@ -33,14 +30,17 @@ class WinOcr:
         self._loop = None
         self._max_dim = 0
         self._failed = False
+        self._recognize_failures = 0
+        self._retry_at = 0.0
+        self.notice = None
 
     def _ensure_engine(self):
-        if self._failed:
+        if self._failed and monotonic() < self._retry_at:
             return None
         if self._engine is not None:
             return self._engine
         if sys.platform != "win32":
-            self._failed = True
+            self.disable("当前系统不支持 Windows OCR")
             return None
         try:
             from winrt.windows.globalization import Language
@@ -50,17 +50,37 @@ class WinOcr:
             if engine is None:
                 engine = OcrEngine.try_create_from_user_profile_languages()
             if engine is None:
-                self._failed = True
-                logging.warning("Windows 中文 OCR 不可用，自动抓捕统计将仅依赖人工或图像特征")
+                self.disable("缺少中文 OCR 语言包")
                 return None
+            import asyncio
             self._engine = engine
             self._max_dim = int(getattr(OcrEngine, "max_image_dimension", 0) or 0)
-            self._loop = asyncio.new_event_loop()
+            if self._loop is None or self._loop.is_closed():
+                self._loop = asyncio.new_event_loop()
+            self._failed = False
+            self._recognize_failures = 0
+            self.notice = None
             return engine
         except Exception:  # noqa: BLE001
-            self._failed = True
-            logging.warning("初始化 WinRT OCR 失败", exc_info=True)
+            self.disable("无法启动中文 OCR")
             return None
+
+    def initialize(self):
+        with self._lock:
+            self._ensure_engine()
+
+    def disable(self, reason="识别连续失败，稍后重试"):
+        notice = f"文字识别不可用：{reason}"
+        if notice != self.notice:
+            logging.warning("%s，自动抓捕识别暂停并将在 30 秒后重试", notice)
+        self.notice = notice
+        self._failed = True
+        self._engine = None
+        self._retry_at = monotonic() + 30.0
+
+    @property
+    def unavailable(self):
+        return self._failed
 
     def recognize(self, bgr):
         if bgr is None or bgr.size == 0:
@@ -70,6 +90,7 @@ class WinOcr:
             if engine is None:
                 return ""
             try:
+                import cv2
                 from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
                 from winrt.windows.security.cryptography import CryptographicBuffer
 
@@ -89,9 +110,14 @@ class WinOcr:
                     buf, BitmapPixelFormat.BGRA8, w, h, BitmapAlphaMode.PREMULTIPLIED
                 ) as bmp:
                     result = self._loop.run_until_complete(engine.recognize_async(bmp))
+                self._recognize_failures = 0
                 return " ".join(line.text.replace(" ", "") for line in result.lines)
             except Exception:  # noqa: BLE001
-                logging.debug("OCR 识别失败", exc_info=True)
+                if self._recognize_failures == 0:
+                    logging.warning("Windows OCR 识别失败", exc_info=True)
+                self._recognize_failures += 1
+                if self._recognize_failures >= 5:
+                    self.disable()
                 return ""
 
 
@@ -102,7 +128,18 @@ def default_ocr(bgr):
     return _DEFAULT_OCR.recognize(bgr)
 
 
+def default_ocr_notice():
+    return _DEFAULT_OCR.notice
+
+
+def ensure_default_ocr():
+    _DEFAULT_OCR.initialize()
+    return _DEFAULT_OCR.notice
+
+
 def _is_rainbow_circle(patch_bgr, cx, cy, radius):
+    import cv2
+    import numpy as np
     ph, pw = patch_bgr.shape[:2]
     yy, xx = np.ogrid[:ph, :pw]
     circle = (xx - cx) ** 2 + (yy - cy) ** 2 <= radius ** 2
@@ -134,6 +171,7 @@ def _is_rainbow_circle(patch_bgr, cx, cy, radius):
 
 def _enhance_white_text(bgr):
     """增强浅色/复杂背景上的白色标题文字对比度，提高 WinRT OCR 对「星彩/异色」前缀的召回。"""
+    import cv2
     h, w = bgr.shape[:2]
     scale = 3 if h < 70 else (2 if h < 130 else 1)
     up = cv2.resize(bgr, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC) if scale > 1 else bgr
@@ -148,6 +186,7 @@ def _enhance_white_text(bgr):
 
 def _enhance_dark_text(bgr):
     """增强底部浅色面板上深色操作提示文字的局部对比度。"""
+    import cv2
     h, w = bgr.shape[:2]
     scale = 2 if h < 200 else 1
     up = cv2.resize(bgr, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC) if scale > 1 else bgr
@@ -160,6 +199,8 @@ def detect_rainbow_talent(frame_bgr):
     """检测抓捕画面右侧天赋区是否存在三星彩色天赋徽章（闪光）。"""
     if frame_bgr is None or frame_bgr.size == 0:
         return False
+    import cv2
+    import numpy as np
     h, w = frame_bgr.shape[:2]
     if h < 120 or w < 200:
         return False
@@ -223,6 +264,7 @@ def is_bottom_white_panel(panel_bgr):
     """判断底部面板 ROI 是否呈现抓捕结算界面的浅色面板特征。"""
     if panel_bgr is None or panel_bgr.size == 0:
         return False
+    import cv2
     hsv = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2HSV)
     return float(hsv[:, :, 2].mean()) >= 170.0 and float(hsv[:, :, 1].mean()) <= 65.0
 
@@ -238,6 +280,7 @@ def _has_green_power_pill(frame_bgr):
     pill = frame_bgr[int(h * 0.54):int(h * 0.63), int(w * 0.42):int(w * 0.58)]
     if pill.size == 0:
         return False
+    import cv2
     hsv = cv2.cvtColor(pill, cv2.COLOR_BGR2HSV)
     green = (hsv[:, :, 0] >= 45) & (hsv[:, :, 0] <= 85) & (hsv[:, :, 1] > 50) & (hsv[:, :, 2] > 90)
     return float(green.mean()) >= 0.06
@@ -251,9 +294,15 @@ def analyze_catch_frame(frame_bgr, ocr_fn=None):
     if h < 120 or w < 200 or not _has_bottom_white_panel(frame_bgr):
         return CatchFrame(False)
 
+    if ocr_fn is None and _DEFAULT_OCR.unavailable:
+        _DEFAULT_OCR.initialize()
+        if _DEFAULT_OCR.unavailable:
+            return CatchFrame(False)
     ocr = ocr_fn or default_ocr
     bot = frame_bgr[int(h * 0.76):int(h * 0.96), int(w * 0.20):int(w * 0.80)]
     bot_text = ocr(bot)
+    if ocr_fn is None and _DEFAULT_OCR.unavailable:
+        return CatchFrame(False)
     if any(keyword in bot_text for keyword in NON_CATCH_BOT_KEYWORDS):
         return CatchFrame(False)
     has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)

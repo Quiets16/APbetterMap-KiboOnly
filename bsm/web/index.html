@@ -8,20 +8,23 @@
 <style>
 :root {
   color-scheme: light dark;
-  --panel:#f6f8fc; --field:#e8edf5; --map:#dce3ed; --text:#182437;
-  --muted:#4f5c6e; --border:#c9d3e1; --accent:#885a13; --shadow:#1620312b;
+  --panel:#f3f3f3; --field:#ffffff; --map:#e6e6e6; --text:#1a1a1a;
+  --muted:#5f5f5f; --border:#dfdfdf; --accent:#0067c0; --shadow:#0000001c;
+  --ok:#0f7b0f; --wait:#9d5d00; --off:#7a7a7a;
 }
 @media (prefers-color-scheme:dark) {
   :root:not([data-theme=light]) {
-    --panel:#1d2634; --field:#131a26; --map:#161d28; --text:#f2f4f8;
-    --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
+    --panel:#202020; --field:#2b2b2b; --map:#181818; --text:#f3f3f3;
+    --muted:#a6a6a6; --border:#383838; --accent:#60cdff; --shadow:#0007;
+    --ok:#6ccb5f; --wait:#f7b955; --off:#8b8b8b;
   }
 }
 :root[data-theme=light] { color-scheme:light }
 :root[data-theme=dark] {
   color-scheme:dark;
-  --panel:#1d2634; --field:#131a26; --map:#161d28; --text:#f2f4f8;
-  --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
+  --panel:#202020; --field:#2b2b2b; --map:#181818; --text:#f3f3f3;
+  --muted:#a6a6a6; --border:#383838; --accent:#60cdff; --shadow:#0007;
+  --ok:#6ccb5f; --wait:#f7b955; --off:#8b8b8b;
 }
 * { box-sizing:border-box }
 html, body { overscroll-behavior:none; overflow:hidden; height:100% }
@@ -32,25 +35,26 @@ canvas { position:fixed; top:0; left:0; width:100%; height:var(--viewport-height
   touch-action:none; cursor:grab }
 canvas:active { cursor:grabbing }
 header, section, #offline, #sweepBar { background:var(--panel); border:1px solid var(--border);
-  border-radius:16px; box-shadow:0 5px 20px var(--shadow) }
+  border-radius:10px; box-shadow:0 4px 16px var(--shadow) }
 header { position:fixed; top:max(10px,env(safe-area-inset-top));
   left:max(10px,env(safe-area-inset-left)); right:max(10px,env(safe-area-inset-right));
   display:flex; align-items:center; gap:4px; padding:6px; touch-action:none }
 header strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 header button { flex-shrink:0; padding:0 6px }
 #status { flex:1; min-width:calc(4em + 26px); color:var(--muted); font-size:12px; overflow:hidden;
-  text-overflow:ellipsis; white-space:nowrap; background:var(--field); border-radius:20px; padding:5px 7px }
+  text-overflow:ellipsis; white-space:nowrap; background:var(--field); border:1px solid var(--border);
+  border-radius:6px; padding:5px 7px }
 #status::before { content:""; display:inline-block; width:7px; height:7px; margin-right:5px;
-  border-radius:50%; background:#7b8799 }
+  border-radius:50%; background:var(--off) }
 @media (max-width:380px) {
   header { gap:2px }
   header button { padding:0 4px }
 }
-#status[data-level=ok]::before { background:#65d5a1 }
-#status[data-level=wait]::before { background:#ebc57a }
-button { min-height:42px; padding:0 10px; border:1px solid var(--border); border-radius:10px;
+#status[data-level=ok]::before { background:var(--ok) }
+#status[data-level=wait]::before { background:var(--wait) }
+button { min-height:44px; padding:0 10px; border:1px solid var(--border); border-radius:6px;
   background:var(--field); color:var(--text); font:inherit; cursor:pointer; touch-action:manipulation }
-button[aria-pressed=true] { color:var(--accent); font-weight:650 }
+button[aria-pressed=true] { color:var(--accent); border-color:var(--accent); font-weight:600 }
 button:disabled { opacity:.65; cursor:wait }
 #offline { position:fixed; top:var(--header-end,70px);
   left:50%; transform:translateX(-50%); padding:8px 14px; width:max-content;
@@ -58,8 +62,8 @@ button:disabled { opacity:.65; cursor:wait }
 #sweepBar { position:fixed; top:var(--panel-start,70px);
   left:max(10px,env(safe-area-inset-left)); display:flex; align-items:center; flex-wrap:wrap; gap:6px;
   max-width:calc(100% - max(10px,env(safe-area-inset-left)) - max(10px,env(safe-area-inset-right)));
-  border-radius:14px; padding:4px 6px 4px 10px; font-size:12px }
-#sweepBar button { min-height:30px; padding:0 8px; border-radius:8px; font-size:12px }
+  border-radius:8px; padding:4px 6px 4px 10px; font-size:12px }
+#sweepBar button { min-height:40px; padding:0 10px; border-radius:6px; font-size:12px }
 #sweepBar[hidden] { display:none }
 section { position:fixed; bottom:calc(var(--viewport-bottom,0px) + max(10px,env(safe-area-inset-bottom)));
   left:50%; transform:translateX(-50%); width:min(440px, calc(100% - 24px)); padding:12px;
@@ -104,7 +108,7 @@ const SIZE = 8192, LANDMARKS = new Set(["boss", "teleport-star"]);
 const MAX_RETRY_MS = 30000, REQUEST_TIMEOUT_MS = 7000, TILE_LIMIT = 128;
 const IMAGE_CONCURRENCY = 6, IMAGE_RETRY_MS = 2000, ICON_LIMIT = 96;
 const MAX_DPR = 2, MAX_CANVAS_PIXELS = 3000000;
-const SSE_STALE_MS = 35000, SSE_CHECK_MS = 5000, DOUBLE_TAP_MS = 300;
+const SSE_STALE_MS = 15000, SSE_CHECK_MS = 5000, DOUBLE_TAP_MS = 300;
 const tiles = new Map(), icons = new Map(), pointers = new Map();
 const pendingRequests = new Map();
 const systemTheme = matchMedia("(prefers-color-scheme: dark)");
@@ -339,7 +343,9 @@ function useState(next) {
   $("region").textContent = state.region_name;
   $("status").textContent = state.state;
   $("status").dataset.level = state.state === "已定位" ? "ok" :
-    /^(搜索中|跟踪中|未探索区域)/.test(state.state) ? "wait" : "off";
+    /^(搜索中|跟踪中|未探索区域|正在校准)/.test(state.state) ? "wait" : "off";
+  if (typeof state.sweep_enabled === "boolean") sweep.enabled = state.sweep_enabled;
+  updateSweepUI();
   if (regionChanged) { loadPois(); loadSweep(); }
   updateSheet();
   needsDraw = true;
@@ -450,7 +456,11 @@ function updateSweepUI() {
   const bc = st.boss?.[0] || 0, bt = st.boss?.[1] || 0;
   const cs = sweep.catch_summary || {}, ct = cs.total || 0, sh = cs.shiny || 0;
   const catchTxt = ct > 0 ? (" · 特殊 " + ct + (sh > 0 ? "(闪" + sh + ")" : "")) : "";
-  $("sweepStats").textContent = "扫描 · 奇波 " + kc + "/" + kt + " · 首领 " + bc + "/" + bt + catchTxt;
+  const mountTxt = sweep.enabled ? (
+    state.mounted ? (state.dash_ready ? " · 骑乘·冲刺就绪" : " · 骑乘") : " · 未骑乘"
+  ) : "";
+  const modeTxt = sweep.enabled ? ("扫图中" + mountTxt) : "扫图未开启";
+  $("sweepStats").textContent = modeTxt + " · 奇波 " + kc + "/" + kt + " · 首领 " + bc + "/" + bt + catchTxt;
   $("sweepBar").hidden = !sweep.enabled && !(sweep.strokes && sweep.strokes.length) && ct === 0;
 }
 async function loadSweep(delay = 1500) {

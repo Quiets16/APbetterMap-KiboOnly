@@ -6,6 +6,8 @@ import math
 import cv2
 import numpy as np
 
+from .mapdata import FOG_STATE
+
 CENTER = (153, 145)
 RADIUS = 123
 FRAME_SIZE = (310, 290)
@@ -18,7 +20,6 @@ FOG_MIN_PATCH = 800
 FOG_PADDING = (7, 7)
 FOG_LIMIT = .60
 MIN_USABLE_FRACTION = .30
-FOG_STATE = "未探索区域"
 
 
 def features(bgr, kind):

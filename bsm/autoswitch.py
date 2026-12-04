@@ -13,10 +13,17 @@ from . import capture
 KEY_SCANCODES = {"1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05, "shift": 0x2A}
 KEY_VK = {"1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34}
 
-# 自动切人仅在按住 Alt / Win 时暂停（防呼出鼠标/切窗或 Win+1/2/3 切任务栏），放开 Shift 与 Ctrl。
+# 自动切人始终拦截 Alt / Win（防呼出鼠标/切窗或 Win+1/2/3 切任务栏）。
 SWITCH_BLOCK_MODIFIERS = (0x12, 0x5B, 0x5C)  # Alt, LWin, RWin
-# 自动冲刺在已按住 Shift 或 Alt / Win 时暂停（按住 Ctrl 飞行下降时不阻断）。
+# 可配置的「按住暂停自动切人」按键映射（默认空格/Ctrl，支持在 user.json 白名单自定义）。
+HOLD_KEY_VK = {"space": 0x20, "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "tab": 0x09}
+DEFAULT_HOLD_KEYS = ("space", "ctrl")
+DEFAULT_HOLD_RESUME_DELAY = 0.35
+# 自动冲刺在已按住 Shift 或 Alt / Win 时暂停（按住 Space 上升或 Ctrl 下降时不阻断）。
 SPRINT_BLOCK_MODIFIERS = (0x10, 0x12, 0x5B, 0x5C)  # Shift, Alt, LWin, RWin
+# 坐骑上下马按键 T（按下上升沿即刻解除骑乘状态，不等待读屏；排除 Ctrl/Alt/Win 组合键）。
+DISMOUNT_KEY_VK = 0x54  # 'T'
+DISMOUNT_IGNORE_MODIFIERS = (0x11, 0x12, 0x5B, 0x5C)  # Ctrl, Alt, LWin, RWin
 
 KEY_HOLD_SECONDS = 0.055
 SELF_PRESS_GUARD_SECONDS = 0.25
@@ -205,16 +212,64 @@ def _key_down(vk):
     return bool(capture._key_state(vk) & 0x8000)
 
 
+def resolve_hold_keys(hold_keys):
+    """把 "space"/"ctrl" 之类的键名（或 VK 整数）解析为去重后的 VK 元组。"""
+    if hold_keys is None:
+        names = DEFAULT_HOLD_KEYS
+    elif isinstance(hold_keys, (str, int)):
+        names = (hold_keys,)
+    else:
+        names = tuple(hold_keys)
+    vks = []
+    for item in names:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            vk = item
+        elif isinstance(item, str):
+            vk = HOLD_KEY_VK.get(item.strip().lower())
+        else:
+            vk = None
+        if vk and vk not in vks:
+            vks.append(vk)
+    return tuple(vks)
+
+
+class DismountKeyWatcher:
+    """监听游戏前台骑乘状态下按下 T 键（上升沿），立即触发解除骑乘而无需等待读屏。"""
+
+    def __init__(self, vk=DISMOUNT_KEY_VK, key_reader=None):
+        self.vk = int(vk)
+        self.key_reader = key_reader or _key_down
+        self._prev_down = False
+
+    def reset(self):
+        self._prev_down = False
+
+    def poll(self, *, game_foreground, mounted):
+        down = bool(self.key_reader(self.vk))
+        rising = down and not self._prev_down
+        self._prev_down = down
+        if not (rising and game_foreground and mounted):
+            return False
+        if any(self.key_reader(mod) for mod in DISMOUNT_IGNORE_MODIFIERS):
+            return False
+        return True
+
+
 class AutoSwitcher:
     """定时按 1/2/3 循环切换角色，同时监听玩家手动按 1/2/3 同步下标与扫描触发。"""
 
-    def __init__(self, keys=None, interval=2.8, sender=None, key_reader=None, fg_reset_grace=1.5):
+    def __init__(self, keys=None, interval=2.8, sender=None, key_reader=None, fg_reset_grace=1.5,
+                 hold_keys=None, hold_resume_delay=DEFAULT_HOLD_RESUME_DELAY):
         cleaned = [k for k in (keys or ("1", "2", "3")) if k in KEY_VK]
         self.keys = cleaned or ["1", "2", "3"]
         self.interval = round(min(15.0, max(1.0, float(interval))), 1)
         self.sender = sender or (lambda k: send_key_scancode(k, async_up=True, on_error=self._mark_error))
         self.key_reader = key_reader or _key_down
         self.fg_reset_grace = max(0.0, float(fg_reset_grace))
+        self.hold_keys = resolve_hold_keys(hold_keys)
+        self.hold_resume_delay = max(0.0, float(hold_resume_delay))
         self.index = 0
         self.next_press = 0.0
         self.paused_until = 0.0
@@ -228,13 +283,15 @@ class AutoSwitcher:
     def _mark_error(self):
         self.send_failed = True
 
-    def configure(self, keys=None, interval=None):
+    def configure(self, keys=None, interval=None, hold_keys=None):
         if keys is not None:
             cleaned = [k for k in keys if k in KEY_VK]
             if cleaned:
                 self.keys = cleaned
         if interval is not None:
             self.interval = round(min(15.0, max(1.0, float(interval))), 1)
+        if hold_keys is not None:
+            self.hold_keys = resolve_hold_keys(hold_keys)
 
     def pause_for(self, seconds, now=None):
         t = perf_counter() if now is None else now
@@ -243,15 +300,21 @@ class AutoSwitcher:
     def modifiers_down(self):
         return any(self.key_reader(vk) for vk in SWITCH_BLOCK_MODIFIERS)
 
-    def poll_manual_keys(self, game_foreground, now=None):
+    def holding(self):
+        """玩家正按住可配置让路键（默认空格/Ctrl）时返回 True。"""
+        return any(self.key_reader(vk) for vk in self.hold_keys)
+
+    def poll_manual_keys(self, game_foreground, now=None, *, suppress=False):
         t = perf_counter() if now is None else now
         pressed_key = None
         for key, vk in KEY_VK.items():
             down = bool(self.key_reader(vk))
             is_self = key == self._self_press_key and t < self._self_press_until
-            if down and not self._prev_manual[key] and game_foreground and not is_self:
+            if not suppress and down and not self._prev_manual[key] and game_foreground and not is_self:
                 pressed_key = key
             self._prev_manual[key] = down
+        if suppress:
+            return False
         if pressed_key is not None:
             self.next_press = t + self.interval
             if pressed_key in self.keys:
@@ -259,14 +322,19 @@ class AutoSwitcher:
             return True
         return False
 
-    def step(self, now, *, active, game_foreground, located=True, mounted=True):
+    def step(self, now, *, active, game_foreground, located=True, mounted=True, star_bond=False):
         """返回 (auto_pressed, manual_pressed)。"""
-        manual_pressed = self.poll_manual_keys(game_foreground, now)
+        manual_pressed = self.poll_manual_keys(game_foreground, now, suppress=bool(star_bond))
         if not active:
             self.next_press = 0.0
             self._fg_lost_since = None
             self.last_block_reason = "inactive"
             return False, manual_pressed
+        if star_bond:
+            self.next_press = 0.0
+            self._fg_lost_since = None
+            self.last_block_reason = "star_bond"
+            return False, False
         if not located:
             self.next_press = 0.0
             self._fg_lost_since = None
@@ -285,16 +353,22 @@ class AutoSwitcher:
             self.last_block_reason = "not_foreground"
             return False, manual_pressed
         self._fg_lost_since = None
+        if self.next_press == 0.0:
+            self.next_press = now + self.interval
+        if self.modifiers_down():
+            self.next_press = max(self.next_press, now + self.hold_resume_delay)
+            self.last_block_reason = "modifier"
+            return False, manual_pressed
+        if self.holding():
+            # 按住期间仍正常计时，仅将下一次切人下界顺延至松手后 hold_resume_delay（默认 0.35s），
+            # 顺延满即直接切人，避免松手瞬间补刀也无需重等一整轮间隔。
+            self.next_press = max(self.next_press, now + self.hold_resume_delay)
+            self.last_block_reason = "hold_key"
+            return False, manual_pressed
         if now < self.paused_until:
             self.last_block_reason = "paused"
             return False, manual_pressed
-        if self.modifiers_down():
-            self.last_block_reason = "modifier"
-            return False, manual_pressed
         self.last_block_reason = None
-        if self.next_press == 0.0:
-            self.next_press = now + self.interval
-            return False, manual_pressed
         if now + 1e-6 >= self.next_press:
             key = self.keys[self.index % len(self.keys)]
             self.index += 1
@@ -331,9 +405,13 @@ class AutoSprint:
     def modifiers_down(self):
         return any(self.key_reader(vk) for vk in SPRINT_BLOCK_MODIFIERS)
 
-    def step(self, now, *, active, game_foreground, located=True, mounted=True, dash_ready=False):
+    def step(self, now, *, active, game_foreground, located=True, mounted=True, dash_ready=False,
+             star_bond=False):
         if not active:
             self.last_block_reason = "inactive"
+            return False
+        if star_bond:
+            self.last_block_reason = "star_bond"
             return False
         if not located:
             self.last_block_reason = "not_located"

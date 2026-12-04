@@ -8,7 +8,8 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from bsm.calibrate import crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
+from bsm.calibrate import (calibrate_cloud_minimap, crop_roi, detect_minimap, game_viewport,
+                           mobile_prior_circle, prior_circle, roi_bounds, search_size)
 from bsm.capture import Capture, capture_roi
 from bsm import config
 from bsm.mapdata import read_image
@@ -215,6 +216,36 @@ class CalibrationTests(unittest.TestCase):
             client.return_value = (400, 200, 1920, 1080)
             source.grab(12)
             calibrate.assert_called_with(400, 200, 1920, 1080, "1920x1080", recover=False)
+
+    def test_game_viewport_crops_letterbox_and_browser_chrome(self):
+        # 1920x1080 browser window with 120px dark top toolbar and 16:9 colorful game content centered below.
+        frame = np.full((1080, 1920, 3), 18, dtype=np.uint8)
+        rng = np.random.default_rng(7)
+        gx, gy, gw, gh = 160, 120, 1600, 900
+        frame[gy:gy + gh, gx:gx + gw] = rng.integers(60, 220, (gh, gw, 3), dtype=np.uint8)
+        vp = game_viewport(frame)
+        self.assertIsNotNone(vp)
+        vx, vy, vw, vh = vp
+        self.assertLessEqual(abs(vx - gx), 12)
+        self.assertLessEqual(abs(vy - gy), 12)
+        self.assertLessEqual(abs(vw - gw), 24)
+        self.assertLessEqual(abs(vh - gh), 24)
+
+    def test_calibrate_cloud_minimap_detects_mobile_prior(self):
+        w, h = 1280, 720
+        frame = np.full((h + 80, w, 3), 15, dtype=np.uint8)
+        rng = np.random.default_rng(11)
+        view = rng.integers(55, 115, (h, w, 3), dtype=np.uint8)
+        cx, cy, r = mobile_prior_circle(w, h)
+        # Draw a clear bright minimap ring at mobile prior position inside view.
+        cv2.circle(view, (round(cx), round(cy)), round(r), (230, 230, 230), 2)
+        frame[80:80 + h, :w] = view
+        with patch("bsm.calibrate.minimap_visible", return_value=True):
+            det, source, vp = calibrate_cloud_minimap(frame)
+        self.assertIsNotNone(vp)
+        self.assertIsNotNone(det)
+        self.assertEqual(source, "prior")
+        self.assertLessEqual(math.hypot(det[0] - cx, det[1] - (cy + 80)), 8.0)
 
 
 if __name__ == "__main__":

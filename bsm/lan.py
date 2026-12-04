@@ -11,6 +11,8 @@ from queue import SimpleQueue
 import re
 import secrets
 import socket
+import subprocess
+import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 from time import monotonic
@@ -34,6 +36,7 @@ ICON_KEYS = {name: str(i) for i, name in enumerate(ICON_NAMES)}
 MAX_BODY = 4096
 SSE_CLIENT_LIMIT = 12
 SSE_PING_SECONDS = 10
+ACCEPT_FAILURE_LIMIT = 50
 
 
 def is_local_ipv4(value):
@@ -44,8 +47,41 @@ def is_local_ipv4(value):
     return any(address in network for network in LOCAL_NETWORKS)
 
 
+def windows_lan_addresses():
+    # Include secondary IPv4 addresses and virtual adapters, with physical default routes first.
+    script = """
+    Get-NetIPConfiguration -All | ForEach-Object {
+        if ($_.NetAdapter.Status -ne 'Up') { return }
+        $physical = $_.NetAdapter.HardwareInterface -and
+            $_.InterfaceDescription -notmatch 'VPN|Virtual|TAP|Tunnel|WireGuard'
+        $rank = if ($physical -and $_.IPv4DefaultGateway) { 0 }
+                elseif ($physical) { 1 }
+                elseif ($_.IPv4DefaultGateway) { 2 }
+                else { 3 }
+        foreach ($ip in $_.IPv4Address) { "$rank $($ip.IPAddress)" }
+    }
+    """
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="ascii", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=8, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ranked = {}
+    for line in result.stdout.splitlines():
+        rank, _, ip = line.strip().partition(" ")
+        if rank in ("0", "1", "2", "3") and is_local_ipv4(ip) and not ip.startswith("127."):
+            ranked[ip] = min(int(rank), ranked.get(ip, 3))
+    return sorted(ranked, key=lambda ip: (ip.startswith("169.254."), ranked[ip], IPv4Address(ip)))
+
+
 def lan_addresses():
+    preferred = windows_lan_addresses() if sys.platform == "win32" else []
+    if preferred:
+        return preferred
     addresses = set()
+    default = None
     try:
         addresses.update(info[4][0] for info in socket.getaddrinfo(
             socket.gethostname(), None, socket.AF_INET))
@@ -54,10 +90,12 @@ def lan_addresses():
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect(("192.0.2.1", 9))  # Select the default interface without sending packets.
-            addresses.add(probe.getsockname()[0])
+            default = probe.getsockname()[0]
+            addresses.add(default)
     except OSError:
         pass
-    return sorted(ip for ip in addresses if is_local_ipv4(ip) and not ip.startswith("127."))
+    return sorted((ip for ip in addresses if is_local_ipv4(ip) and not ip.startswith("127.")),
+                  key=lambda ip: (ip.startswith("169.254."), ip != default, IPv4Address(ip)))
 
 
 def load_token(path):
@@ -133,6 +171,10 @@ def encode_tile(data, level, tx, ty):
     return jpeg.tobytes() if ok else None
 
 
+class AcceptError(Exception):
+    """Propagate accept failures through socketserver's OSError handler."""
+
+
 class LocalHTTPServer(ThreadingHTTPServer):
     request_queue_size = 32
 
@@ -148,6 +190,14 @@ class LocalHTTPServer(ThreadingHTTPServer):
             self.allow_reuse_address = False
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def get_request(self):
+        try:
+            return super().get_request()
+        except BlockingIOError:
+            raise
+        except OSError as error:
+            raise AcceptError() from error
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -176,6 +226,7 @@ class LanServer:
         self.lock = Lock()
         self.stopped = Event()
         self.http = self.thread = None
+        self.failed = False
         self.clients = 0
         self.state = {}
         self.points = {}
@@ -197,6 +248,7 @@ class LanServer:
         self.page = page.read_bytes()
         self.token = load_token(self.token_path)
         self.stopped = Event()
+        self.failed = False
         candidates = range(port, min(port + 10, 65535) + 1) if port else (0,)
         for candidate in candidates:
             try:
@@ -218,17 +270,21 @@ class LanServer:
                 try:
                     http.handle_request()
                     failures = 0
-                except OSError:
+                except (OSError, AcceptError):
                     # 睡眠唤醒、换网卡时 select/accept 可能报错一次；连续出错才放弃。
                     failures += 1
                     if failures == 1:
                         logging.warning("手机同步收请求出错，继续运行", exc_info=True)
-                    if failures >= 50:
-                        raise
-                    time.sleep(min(1, .05 * failures))
+                    if failures >= ACCEPT_FAILURE_LIMIT:
+                        logging.exception("手机同步监听已中断")
+                        break
+                    http.stopped.wait(min(1, .05 * failures))
         finally:
+            failed = not http.stopped.is_set()
+            http.stopped.set()
             http.server_close()
             self.http = None
+            self.failed = failed
 
     def stop(self, wait=True):
         self.stopped.set()

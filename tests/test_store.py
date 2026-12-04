@@ -75,13 +75,18 @@ class StoreTests(unittest.TestCase):
     def test_corrupt_file_without_backup_starts_fresh_with_notice(self):
         self.path.write_text("not json", encoding="utf-8")
         store = UserStore(self.path)
-        self.assertEqual(store.data["theme"], "dark")
+        self.assertEqual(store.data["theme"], "system")
         self.assertIn("没有可用备份", store.notice)
 
     def test_invalid_fields_are_dropped_individually(self):
         data = sanitize({"filters": {"宝箱": False}, "theme": "pink",
-                         "collapsed": "yes", "lan": {"enabled": True, "port": 80}})
-        self.assertEqual(data["theme"], "dark")
+                         "collapsed": "yes", "sidebar_width": 9999,
+                         "lan": {"enabled": True, "port": 80}})
+        self.assertEqual(data["theme"], "system")
+        self.assertEqual(data["sidebar_width"], 480)
+        self.assertEqual(sanitize({"sidebar_width": 120})["sidebar_width"], 260)
+        self.assertEqual(sanitize({"theme": "dark"})["theme"], "dark")
+        self.assertEqual(sanitize({"theme": "light"})["theme"], "light")
         self.assertFalse(data["collapsed"])
         self.assertEqual(data["lan"], {"enabled": True, "port": 8765})
         self.assertNotIn("filters", data)
@@ -89,6 +94,33 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn("markers", data)
         self.assertNotIn("drawings", data)
         self.assertNotIn("main_topmost", data)
+
+    def test_v121_pause_switch_keys_and_target_window_sanitization(self):
+        default = sanitize({})
+        self.assertTrue(default["sweep"]["pause_switch_on_hold"])
+        self.assertEqual(default["sweep"]["pause_switch_keys"], ["space", "ctrl"])
+        self.assertIsNone(default["target_window"])
+
+        cleaned = sanitize({
+            "sweep": {
+                "pause_switch_on_hold": False,
+                "pause_switch_keys": ["space", "shift", "space", "invalid", 123, "tab"],
+            },
+            "target_window": {"exe_stem": " chrome ", "class": "Chrome_WidgetWin_1", "title": "云·蓝色星原"},
+        })
+        self.assertFalse(cleaned["sweep"]["pause_switch_on_hold"])
+        self.assertEqual(cleaned["sweep"]["pause_switch_keys"], ["space", "shift", "tab"])
+        self.assertEqual(cleaned["target_window"], {
+            "exe_stem": "chrome", "class": "Chrome_WidgetWin_1", "title": "云·蓝色星原",
+        })
+
+        # Empty hold-key list is preserved explicitly; incomplete target_window is dropped.
+        cleaned_empty = sanitize({
+            "sweep": {"pause_switch_keys": []},
+            "target_window": {"exe_stem": "", "class": "Chrome_WidgetWin_1"},
+        })
+        self.assertEqual(cleaned_empty["sweep"]["pause_switch_keys"], [])
+        self.assertIsNone(cleaned_empty["target_window"])
 
 
 class ConfigRegionTests(unittest.TestCase):

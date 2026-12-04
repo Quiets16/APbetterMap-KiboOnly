@@ -6,10 +6,6 @@ import re
 from time import perf_counter
 import uuid
 
-import cv2
-import numpy as np
-
-from .imageio import imwrite_any
 from .mapdata import ROOT, SIZE
 from .poi import BOSS_CATEGORIES, EGG_CATEGORIES, KIBO_CATEGORIES
 from .render import METERS_PER_PIXEL
@@ -23,6 +19,8 @@ MASK_SIZE = SIZE // MASK_SCALE
 MAX_POINTS_PER_REGION = 20000
 
 TARGET_CATEGORIES = KIBO_CATEGORIES | BOSS_CATEGORIES
+PAUSE_HOLD_KEYS = ("space", "ctrl", "shift", "alt", "tab")
+DEFAULT_PAUSE_HOLD_KEYS = ("space", "ctrl")
 
 
 def sweep_day_key(now=None):
@@ -93,6 +91,8 @@ def save_catch_image(frame_bgr, day, catch_id, region, label="", root=None, exis
         fname = f"{stamp}_{safe_reg}_{_safe_stem(label)}_{str(catch_id or '')[:6]}.jpg"
         target = catches_root / safe_day / fname
     target.parent.mkdir(parents=True, exist_ok=True)
+    import cv2
+    from .imageio import imwrite_any
     imwrite_any(target, frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     return target.relative_to(base.resolve()).as_posix()
 
@@ -121,6 +121,7 @@ class SweepTracker:
 
     def __init__(self, enabled=False, visible=True, keep_swept_pins=True, catch_screenshot=True,
                  auto_switch=False, switch_interval=2.8, switch_keys=None, auto_sprint=False,
+                 pause_switch_on_hold=True, pause_switch_keys=None,
                  day=None, strokes=None, catches=None, special_spots=None):
         self.enabled = bool(enabled)
         self.visible = bool(visible)
@@ -131,6 +132,14 @@ class SweepTracker:
         keys = [k for k in (switch_keys or ("1", "2", "3")) if k in ("1", "2", "3", "4")]
         self.switch_keys = list(dict.fromkeys(keys)) or ["1", "2", "3"]
         self.auto_sprint = bool(auto_sprint)
+        self.pause_switch_on_hold = bool(pause_switch_on_hold)
+        if pause_switch_keys is None:
+            held = list(DEFAULT_PAUSE_HOLD_KEYS)
+        elif isinstance(pause_switch_keys, (list, tuple)):
+            held = [k for k in pause_switch_keys if isinstance(k, str) and k in PAUSE_HOLD_KEYS]
+        else:
+            held = list(DEFAULT_PAUSE_HOLD_KEYS)
+        self.pause_switch_keys = list(dict.fromkeys(held))
         self.day = day or sweep_day_key()
         self.strokes = {}
         if isinstance(strokes, dict):
@@ -146,6 +155,7 @@ class SweepTracker:
         self.catches = [dict(entry) for entry in catches] if isinstance(catches, list) else []
         self.special_spots = [dict(entry) for entry in special_spots] if isinstance(special_spots, list) else []
         self.masks = {}
+        self._cleared_today = {}
         self.version = 0
         self._last_region = None
         self._last_scan_mono = None
@@ -163,6 +173,8 @@ class SweepTracker:
         switch_interval = raw.get("switch_interval", 2.8)
         switch_keys = raw.get("switch_keys", ["1", "2", "3"])
         auto_sprint = bool(raw.get("auto_sprint", False))
+        pause_switch_on_hold = bool(raw.get("pause_switch_on_hold", True))
+        pause_switch_keys = raw.get("pause_switch_keys", None)
         day = raw.get("day") if isinstance(raw.get("day"), str) else ""
         if day != today:
             return cls(
@@ -170,6 +182,7 @@ class SweepTracker:
                 catch_screenshot=catch_screenshot,
                 auto_switch=auto_switch, switch_interval=switch_interval,
                 switch_keys=switch_keys, auto_sprint=auto_sprint,
+                pause_switch_on_hold=pause_switch_on_hold, pause_switch_keys=pause_switch_keys,
                 day=today, strokes={}, catches=[], special_spots=[],
             )
         return cls(
@@ -177,6 +190,7 @@ class SweepTracker:
             catch_screenshot=catch_screenshot,
             auto_switch=auto_switch, switch_interval=switch_interval,
             switch_keys=switch_keys, auto_sprint=auto_sprint,
+            pause_switch_on_hold=pause_switch_on_hold, pause_switch_keys=pause_switch_keys,
             day=today, strokes=raw.get("strokes"), catches=raw.get("catches"),
             special_spots=raw.get("special_spots"),
         )
@@ -190,6 +204,8 @@ class SweepTracker:
             "auto_switch": self.auto_switch,
             "switch_interval": self.switch_interval,
             "switch_keys": list(self.switch_keys),
+            "pause_switch_on_hold": self.pause_switch_on_hold,
+            "pause_switch_keys": list(self.pause_switch_keys),
             "auto_sprint": self.auto_sprint,
             "day": self.day,
             "strokes": {
@@ -207,6 +223,7 @@ class SweepTracker:
         self.day = today
         self.strokes.clear()
         self.masks.clear()
+        self._cleared_today.clear()
         self.catches.clear()
         self.special_spots.clear()
         self._last_scan_mono = None
@@ -272,6 +289,20 @@ class SweepTracker:
         self.version += 1
         return True
 
+    def set_pause_switch_on_hold(self, value):
+        value = bool(value)
+        if value == self.pause_switch_on_hold:
+            return False
+        self.pause_switch_on_hold = value
+        self.version += 1
+        return True
+
+    def switch_hold_keys(self):
+        """返回当前需要在按住时暂停自动切人的按键名称元组。"""
+        if not self.pause_switch_on_hold:
+            return ()
+        return tuple(self.pause_switch_keys)
+
     def scan_remaining(self, mono=None):
         if self._last_scan_mono is None:
             return None
@@ -285,6 +316,8 @@ class SweepTracker:
         reg_strokes = self.strokes.get(region)
         if not reg_strokes or region not in METERS_PER_PIXEL:
             return None
+        import cv2
+        import numpy as np
         mask = np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.uint8)
         for stroke in reg_strokes:
             if not stroke:
@@ -306,6 +339,7 @@ class SweepTracker:
         if mask is None:
             mask = self._rasterize(region)
             if mask is None:
+                import numpy as np
                 mask = np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.uint8)
                 self.masks[region] = mask
         return mask
@@ -337,6 +371,7 @@ class SweepTracker:
 
         mask = self._ensure_mask(region)
         reg_strokes.append([pt])
+        import cv2
         cv2.circle(mask, _mask_point(px, py), self._mask_radius(region, r_m), 255, -1)
         self._last_scan_mono = t
         self._last_region = region
@@ -356,17 +391,39 @@ class SweepTracker:
             return self.stamp_scan(region, x, y, now=now, mono=t, radius_m=radius_m) or did_reset
         return did_reset
 
+    def can_undo_clear(self, region):
+        return (region, self.day) in self._cleared_today
+
     def clear(self, region=None):
         if region is None:
             had_data = bool(self.strokes or self.masks)
             self.strokes.clear()
             self.masks.clear()
+            self._cleared_today.clear()
         else:
-            had_data = bool(self.strokes.pop(region, None)) or (self.masks.pop(region, None) is not None)
+            prev_strokes = self.strokes.pop(region, None)
+            prev_mask = self.masks.pop(region, None)
+            had_data = bool(prev_strokes) or (prev_mask is not None)
+            if prev_strokes:
+                self._cleared_today[(region, self.day)] = [
+                    [list(pt) for pt in stroke] for stroke in prev_strokes if stroke
+                ]
         self._last_scan_mono = None
         if had_data:
             self.version += 1
         return had_data
+
+    def undo_clear(self, region):
+        saved = self._cleared_today.pop((region, self.day), None)
+        if not saved:
+            return False
+        existing = self.strokes.get(region, [])
+        self.strokes[region] = [
+            [list(pt) for pt in stroke] for stroke in saved if stroke
+        ] + [[list(pt) for pt in stroke] for stroke in existing if stroke]
+        self.masks.pop(region, None)
+        self.version += 1
+        return True
 
     def add_catch(self, region, x, y, name="", prefix="", shiny=False, source="auto", image="", now=None):
         self.ensure_fresh_day(now)
@@ -496,6 +553,13 @@ class SweepTracker:
         return bool(mask[my, mx])
 
     def stats(self, region, points, origin=None):
+        if not points:
+            return {
+                "kibo": (0, 0),
+                "boss": (0, 0),
+                "egg": (0, 0),
+                "uncovered": [],
+            }
         mask = self.mask(region)
         kc = kt = bc = bt = ec = et = 0
         uncovered = []

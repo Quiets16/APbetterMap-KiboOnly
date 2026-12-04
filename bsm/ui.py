@@ -9,29 +9,33 @@ from tkinter import font as tkfont, messagebox, ttk
 
 from PIL import ImageTk
 
-from .autoswitch import AutoSprint, AutoSwitcher, is_process_admin
+from .autoswitch import AutoSprint, AutoSwitcher, DismountKeyWatcher, is_process_admin
 from .canvas_view import CanvasViewMixin
-from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground,
-                      show_window, suppress_startup_activation)
+from .capture import (ancestor, foreground, iconic, is_game_window, is_window,
+                      is_window_foreground, monitor_from_window, mouse_down,
+                      set_foreground, set_window_pos, show_window, show_window_async,
+                      suppress_startup_activation)
 from .catch_gallery import CatchGalleryMixin
 from .config import DEFAULTS as CONFIG_DEFAULTS, save, valid_geometry
 from .help_dialog import HelpDialogMixin
 from .kibo_catch import CatchMonitor
 from .lan_panel import LanPanelMixin
-from .locator import FOG_STATE
-from .mapdata import clear_tiles, REGIONS, ROOT, SIZE
+from .mapdata import FOG_STATE, REGIONS, ROOT, SIZE, clear_tiles
 from .minimap_kibo import MinimapKiboTracker
 from .mount import MountState
 from .overlay import FloatingController
-from .render import SPECIAL_KIBO_BASE_SIZE, location_pin_icon, phone_icon, pin, special_kibo_pin
+from .render import (METERS_PER_PIXEL, SPECIAL_KIBO_BASE_SIZE, camera_icon, compact_window_icon,
+                     follow_icon, help_icon, hud_minus_icon, hud_plus_icon, location_pin_icon,
+                     menu_icon, phone_icon, pin, special_kibo_pin, sweep_icon, theme_icon)
 from .route_panel import RoutePanelMixin
 from .settings_panel import SettingsPanelMixin
-from .store import UserStore
+from .store import SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, UserStore
 from .sweep import SWEEP_RADIUS_METERS, SweepTracker, save_catch_image
 from .sweep_panel import SweepPanelMixin
-from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
+from .theme import (C, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, apply_theme, apply_window_chrome,
+                    dark_title, recolor, set_noactivate, set_palette)
 from . import widgets
-from .widgets import DarkList, Pill, Row, Segmented, StatusChip, rounded
+from .widgets import DarkList, Pill, PivotBar, Row, StatusChip, rounded
 from .window_chrome import WindowChromeMixin, geometry_on_screen
 
 TABS = (("sweep", "扫图"), ("routes", "路线"), ("settings", "设置"))
@@ -66,7 +70,15 @@ class MapWindow(
         self.trail = deque(maxlen=35)
         self.center = (SIZE / 2, SIZE / 2)
         self.drag_origin = self.preview_zoom = None
-        self._win_drag = self._win_resize = self._edge_cursor_restore = None
+        self._was_zoomed = False
+        self._pre_collapse_zoom = None
+        self._pre_collapse_preview_zoom = None
+        self._suppress_resize_draw = False
+        self._pin_pan_cache = None
+        self._follow_btn_key = None
+        self._sidebar_drag = None
+        self._sidebar_edge_hover = False
+        self._sidebar_wrap_labels = []
         self.follow = True
         self.zoom = min(5, max(.08, float(settings["zoom"])))
         self.map_cache = None
@@ -91,9 +103,18 @@ class MapWindow(
         self.sweep_stats_cache = {}
         self.last_sweep_list = 0
         self.sweep_list_view = None
-        self.autoswitch = AutoSwitcher(self.sweep.switch_keys, self.sweep.switch_interval)
+        self.autoswitch = AutoSwitcher(
+            self.sweep.switch_keys,
+            self.sweep.switch_interval,
+            hold_keys=self.sweep.switch_hold_keys(),
+        )
         self.autosprint = AutoSprint()
+        self.dismount_watcher = DismountKeyWatcher()
+        self._dismount_guard_until = 0.0
         self.mount_state = MountState()
+        self.star_bond_active = False
+        self.capture_hint = None
+        self.ocr_notice = None
         self.catch_monitor = CatchMonitor()
         self.minimap_kibo_tracker = MinimapKiboTracker()
         for c in self.sweep.catches:
@@ -122,9 +143,10 @@ class MapWindow(
         self._send_failed_seen = False
         self.compact_topmost_timer = None
         self.hud_chrome_key = None
+        self.hud_status_extras = []
         self._sync_worker_sweep_flag()
 
-        set_palette(self.store.data.get("theme", "dark"))
+        set_palette(self.store.data.get("theme", "system"))
         self.zoom = self.store.data["zooms"]["main"].get(self.region, self.zoom)
         overlay_zoom = self.store.data["zooms"]["overlay"].get(self.region)
         if overlay_zoom:
@@ -132,8 +154,6 @@ class MapWindow(
         widgets.set_scale(float(root.tk.call("tk", "scaling")) / (96 / 72))  # 高分屏按系统缩放放大
         apply_theme(root)
         root.title("蓝原更好的地图 · 一网打尽")
-        root.overrideredirect(True)
-        root.configure(highlightthickness=1, highlightbackground=C.BORDER)
         using_default_geom = (settings["geometry"] == CONFIG_DEFAULTS["geometry"]
                               or not valid_geometry(settings["geometry"])
                               or not geometry_on_screen(settings["geometry"]))
@@ -145,53 +165,78 @@ class MapWindow(
             self.expanded_geometry = CONFIG_DEFAULTS["geometry"]
             root.geometry(self.expanded_geometry)
             using_default_geom = True
-        root.minsize(420, 320)
+        root.minsize(480, 360)
         root.wm_attributes("-topmost", self.overlay.settings.get("expanded_topmost", True))
 
-        top = self.topbar = ttk.Frame(root, padding=(8, 6, 8, 5))
+        top = self.topbar = ttk.Frame(root, padding=(10, 6, 10, 6))
         top.pack(fill="x")
-        self.sidebar_button = Pill(top, self.toggle_sidebar, compact=True)
-        self.sweep_button = Pill(top, self.toggle_sweep, "◎ 扫图", compact=True)
-        self.follow_button = Pill(top, self.toggle_follow)
+        icon_px = round(16 * widgets.SCALE)
+        self.sidebar_photo = ImageTk.PhotoImage(menu_icon(icon_px, C.TEXT), master=self.root)
+        self.sidebar_button = Pill(top, self.toggle_sidebar, "", compact=True,
+                                   icon_image=self.sidebar_photo, subtle=True)
+        self.sidebar_button.tip = "展开侧栏" if self.store.data["collapsed"] else "收起侧栏"
+        self.sweep_photo = ImageTk.PhotoImage(
+            sweep_icon(icon_px, C.ON_TEXT if self.sweep.enabled else C.TEXT), master=self.root
+        )
+        self.sweep_button = Pill(top, self.toggle_sweep, "扫图", compact=True,
+                                 icon_image=self.sweep_photo)
+        self.sweep_button.tip = "开启或暂停今日奇波扫图（快捷键 S）"
+        self.follow_photo = ImageTk.PhotoImage(
+            follow_icon(icon_px, C.ON_TEXT if self.follow else C.TEXT, active=self.follow), master=self.root
+        )
+        self.follow_button = Pill(top, self.toggle_follow, "跟随中", compact=True,
+                                  icon_image=self.follow_photo)
+        self.follow_button.tip = "自动跟随角色移动（快捷键 F）"
         actions = ttk.Frame(top)
         self.recenter_photo = ImageTk.PhotoImage(
-            location_pin_icon(round(19 * widgets.SCALE), C.TEXT), master=self.root
+            location_pin_icon(round(18 * widgets.SCALE), C.TEXT), master=self.root
         )
-        self.recenter_button = Pill(actions, self.recenter, "", compact=True, icon_image=self.recenter_photo)
+        self.recenter_button = Pill(actions, self.recenter, "", compact=True,
+                                    icon_image=self.recenter_photo, subtle=True)
         self.recenter_button.tip = "回到当前位置"
-        self.recenter_button.pack(side="left", padx=(4, 4))
-        for label, steps in (("−", -2), ("+", 2)):
-            Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
+        self.recenter_button.pack(side="left", padx=(4, 2))
+        self.zoom_out_photo = ImageTk.PhotoImage(hud_minus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
+        self.zoom_in_photo = ImageTk.PhotoImage(hud_plus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
+        self.zoom_out_button = Pill(actions, lambda: self.adjust_zoom(-2), "", compact=True,
+                                    icon_image=self.zoom_out_photo, subtle=True)
+        self.zoom_out_button.tip = "缩小地图"
+        self.zoom_out_button.pack(side="left", padx=1)
+        self.zoom_in_button = Pill(actions, lambda: self.adjust_zoom(2), "", compact=True,
+                                   icon_image=self.zoom_in_photo, subtle=True)
+        self.zoom_in_button.tip = "放大地图"
+        self.zoom_in_button.pack(side="left", padx=1)
         self.update_sweep_button()
         self.update_follow()
         self.tools = ttk.Frame(top)
         self.lan_photo = ImageTk.PhotoImage(
-            phone_icon(round(18 * widgets.SCALE), C.TEXT), master=self.root
+            phone_icon(round(17 * widgets.SCALE), C.TEXT), master=self.root
         )
         self.lan_clients = 0
-        self.lan_button = Pill(self.tools, self.toggle_lan_panel, "", compact=True, icon_image=self.lan_photo)
+        self.lan_button = Pill(self.tools, self.toggle_lan_panel, "", compact=True,
+                               icon_image=self.lan_photo, subtle=True)
         self.lan_button.tip = "手机局域网查看与控制"
-        self.lan_button.pack(side="left", padx=(4, 0))
-        self.theme_button = Pill(self.tools, self.toggle_theme, compact=True)
-        self.theme_button.pack(side="left", padx=(4, 0))
+        self.lan_button.pack(side="left", padx=(2, 0))
+        self.theme_photo = ImageTk.PhotoImage(
+            theme_icon(icon_px, C.TEXT, dark=C.name == "dark"), master=self.root
+        )
+        self.theme_button = Pill(self.tools, self.toggle_theme, "", compact=True,
+                                 icon_image=self.theme_photo, subtle=True)
+        self.theme_button.pack(side="left", padx=(2, 0))
         self.update_theme_button()
-        self.help_button = Pill(self.tools, self.open_help_dialog, "?", compact=True)
+        self.help_photo = ImageTk.PhotoImage(help_icon(icon_px, C.TEXT), master=self.root)
+        self.help_button = Pill(self.tools, self.open_help_dialog, "", compact=True,
+                                icon_image=self.help_photo, subtle=True)
         self.help_button.tip = "使用说明与刷新机制"
-        self.help_button.pack(side="left", padx=(4, 0))
-        self.chip = StatusChip(top)
+        self.help_button.pack(side="left", padx=(2, 0))
         self.win_controls = ttk.Frame(top)
-        self.compact_button = Pill(self.win_controls, self.enter_compact, "↗", compact=True)
-        self.compact_button.tip = "收起为穿透小窗"
-        self.compact_button.pack(side="left", padx=(0, 4))
-        self.min_button = Pill(self.win_controls, self.minimize_window, "—", compact=True)
-        self.min_button.tip = "最小化到任务栏"
-        self.min_button.pack(side="left", padx=(0, 4))
-        self.close_button = Pill(self.win_controls, self.close, "✕", compact=True, kind="danger")
-        self.close_button.tip = "退出程序"
-        self.close_button.pack(side="left")
+        self.compact_photo = ImageTk.PhotoImage(compact_window_icon(icon_px, C.TEXT), master=self.root)
+        self.compact_button = Pill(self.win_controls, self.enter_compact, "", compact=True,
+                                   icon_image=self.compact_photo, subtle=True)
+        self.compact_button.tip = f"收起为穿透小窗 ({self.overlay.settings['hotkey']})"
+        self.compact_button.pack(side="left")
 
         fixed = self._toolbar_widgets = (self.sidebar_button, self.sweep_button, self.follow_button,
-                                       actions, self.tools, self.chip, self.win_controls)
+                                         actions, self.tools, self.win_controls)
         toolbar_layout = None
 
         def arrange_toolbar(event):
@@ -200,7 +245,7 @@ class MapWindow(
             layout = []
             for widget in fixed:
                 width = widget.winfo_reqwidth()
-                if used and used + width > event.width - 16:
+                if used and used + width > event.width - 20:
                     row, used = row + 1, 0
                 layout.append(row)
                 used += width
@@ -213,19 +258,21 @@ class MapWindow(
                 band.pack_forget()
             for i in range(row + 1):
                 toolbar_rows[i].pack(fill="x", pady=(5 if i else 0, 0))
-            for widget, i in zip(fixed, layout):
-                side = "right" if widget in (self.win_controls, self.chip) else "left"
-                pad = (6, 0) if widget in (self.sweep_button, self.follow_button) else (
-                    6 if widget is self.win_controls else 0
-                )
-                widget.pack(in_=toolbar_rows[i], side=side, padx=pad)
-                widget.tk.call("raise", widget._w, toolbar_rows[i]._w)
+            right_set = {self.win_controls, self.tools}
+            for i in range(row + 1):
+                row_items = [widget for widget, r_idx in zip(fixed, layout) if r_idx == i]
+                left_items = [w for w in row_items if w not in right_set]
+                right_items = [w for w in row_items if w in right_set]
+                for widget in left_items:
+                    pad = (6, 0) if widget in (self.sweep_button, self.follow_button) else 0
+                    widget.pack(in_=toolbar_rows[i], side="left", padx=pad)
+                    widget.tk.call("raise", widget._w, toolbar_rows[i]._w)
+                for widget in reversed(right_items):
+                    pad = (6, 0) if widget is self.win_controls else 0
+                    widget.pack(in_=toolbar_rows[i], side="right", padx=pad)
+                    widget.tk.call("raise", widget._w, toolbar_rows[i]._w)
 
         toolbar_rows = [ttk.Frame(top) for _ in fixed]
-        for target in (top, *toolbar_rows):
-            target.bind("<ButtonPress-1>", self._start_window_drag)
-            target.bind("<B1-Motion>", self._drag_window)
-            target.bind("<ButtonRelease-1>", self._end_window_drag)
         top.bind("<Configure>", arrange_toolbar)
         self.top_sep = tk.Frame(root, height=1, bg=C.BORDER)
         self.top_sep.pack(fill="x")
@@ -243,26 +290,49 @@ class MapWindow(
         status_bar = self.status_bar = tk.Frame(root, bg=C.STATUS)
         status_bar.pack(side="bottom", fill="x")
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
-        ttk.Label(status_bar, textvariable=display, padding=(10, 4), style="Status.TLabel").pack(
-            side="left")
+        status_row = self.status_row = tk.Frame(status_bar, bg=C.STATUS)
+        status_row.pack(fill="x", padx=6, pady=3)
+        self.chip = StatusChip(status_row, command=self.open_target_window_picker, background=C.STATUS)
+        self.chip.pack(side="left", padx=(0, 6))
+        tk.Frame(status_row, width=1, height=round(14 * widgets.SCALE), bg=C.BORDER).pack(
+            side="left", padx=(0, 8), pady=4)
+        ttk.Label(status_row, textvariable=display, style="Status.TLabel").pack(side="left")
         self.sweep_status = tk.StringVar()
-        ttk.Label(status_bar, textvariable=self.sweep_status, style="Status.TLabel").pack(side="left")
-        self.resize_grip = tk.Label(status_bar, text="◢", bg=C.STATUS, fg=C.MUTED,
-                                    cursor="size_nw_se", font=("Microsoft YaHei UI", 9), padx=4)
-        self.resize_grip.pack(side="right")
-        ttk.Label(status_bar, text="点位来自游戏配置，可能有未开放的", padding=(8, 4),
-                  style="Status.TLabel").pack(side="right")
+        ttk.Label(status_row, textvariable=self.sweep_status, style="Status.TLabel").pack(
+            side="left", padx=(4, 0))
+        self.status_note_lbl = ttk.Label(status_row, text="点位源自游戏配置", style="Status.TLabel")
+        self.status_note_lbl.pack(side="right", padx=(8, 4))
+
+        def _toggle_status_note(event):
+            if event.width < round(620 * widgets.SCALE):
+                if self.status_note_lbl.winfo_manager():
+                    self.status_note_lbl.pack_forget()
+            elif not self.status_note_lbl.winfo_manager():
+                self.status_note_lbl.pack(side="right", padx=(8, 4))
+
+        status_row.bind("<Configure>", _toggle_status_note)
 
         body = self.body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
-        self.sidebar = ttk.Frame(body, width=round(316 * widgets.SCALE), padding=(8, 8, 8, 6))
+        self.sidebar_width = int(self.store.data.get("sidebar_width", SIDEBAR_WIDTH_DEFAULT))
+        self.sidebar = ttk.Frame(body, width=round(self.sidebar_width * widgets.SCALE), padding=(10, 8, 10, 8))
         self.sidebar.pack_propagate(False)
         self.overlay_key_notice = tk.StringVar()
         self.build_sidebar()
+        self._restore_target_window_preference()
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
         self.build_lan_panel()
-        self.sidebar_edge = tk.Frame(body, width=1, bg=C.BORDER)
+        self.sidebar_edge = tk.Canvas(
+            body, width=max(5, round(5 * widgets.SCALE)), bg=C.PANEL,
+            highlightthickness=0, cursor="sb_h_double_arrow",
+        )
+        self.sidebar_edge.bind("<Configure>", lambda _: self._paint_sidebar_edge())
+        self.sidebar_edge.bind("<Enter>", lambda _: self._set_sidebar_edge_hover(True))
+        self.sidebar_edge.bind("<Leave>", lambda _: self._set_sidebar_edge_hover(False))
+        self.sidebar_edge.bind("<ButtonPress-1>", self._start_sidebar_resize)
+        self.sidebar_edge.bind("<B1-Motion>", self._drag_sidebar_resize)
+        self.sidebar_edge.bind("<ButtonRelease-1>", self._end_sidebar_resize)
         self.layout_sidebar()
         self.refresh_pois()
 
@@ -273,24 +343,25 @@ class MapWindow(
         self.player = c.create_image(0, 0, state="hidden")
         self.player_photos = {}
         self.scale_font = tkfont.Font(c, family="Microsoft YaHei UI", size=10)
-        self.scale_bg = rounded(c, 0, 0, 40, 35, 11, fill=C.FIELD, outline=C.BORDER,
+        self.scale_bg = rounded(c, 0, 0, 40, 35, 6, fill=C.FIELD, outline=C.BORDER,
                                 state="hidden", tags=("scale",))
         self.scale_text = c.create_text(0, 0, anchor="nw", font=self.scale_font,
                                         fill=C.TEXT, state="hidden", tags=("scale",))
         self.scale_line = c.create_line(0, 0, 0, 0, fill=C.TEXT, width=2,
                                         state="hidden", tags=("scale",))
         self.scale_key = None
-        self.tooltip_box = rounded(c, 0, 0, 20, 20, 8, fill=C.FIELD, outline=C.BORDER, state="hidden")
+        self.tooltip_box = rounded(c, 0, 0, 20, 20, 6, fill=C.FIELD, outline=C.BORDER_STRONG, state="hidden")
         self.tooltip = c.create_text(0, 0, fill=C.TEXT, anchor="nw", state="hidden",
                                      font=("Microsoft YaHei UI", 10))
         # 紧凑小窗模式下的画布 HUD 覆层元素（直接绘在主画布顶层）
         self.hud_border = c.create_rectangle(0, 0, 0, 0, width=2, state="hidden")
-        self.hud_status_bg = c.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
-        self.hud_status = c.create_text(0, 0, anchor="nw", font=("Microsoft YaHei UI", 9), state="hidden")
-        self.hud_hint_bg = c.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
+        self.hud_status_font = tkfont.Font(c, family="Microsoft YaHei UI", size=9)
+        self.hud_status_bg = rounded(c, 0, 0, 40, 24, 5, fill=C.PANEL, outline=C.BORDER, state="hidden")
+        self.hud_status = c.create_text(0, 0, anchor="nw", font=self.hud_status_font, state="hidden")
+        self.hud_hint_bg = rounded(c, 0, 0, 40, 24, 5, fill=C.PANEL, outline=C.BORDER, state="hidden")
         self.hud_hint = c.create_text(0, 0, anchor="sw", justify="left",
                                       font=("Microsoft YaHei UI", 9), state="hidden")
-        self.hud_keys_bg = c.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
+        self.hud_keys_bg = rounded(c, 0, 0, 40, 22, 5, fill=C.PANEL, outline=C.BORDER, state="hidden")
         self.hud_keys_font = tkfont.Font(c, family="Microsoft YaHei UI", size=8)
         self.hud_keys = c.create_text(0, 0, anchor="sw", font=self.hud_keys_font, state="hidden")
         self.hud_grip = c.create_line(0, 0, 0, 0, width=2, state="hidden")
@@ -304,16 +375,14 @@ class MapWindow(
         c.bind("<Motion>", self.hover)
         c.bind("<Leave>", lambda _: self.hide_tooltip())
         root.bind("<KeyPress-f>", self.follow_key)
+        root.bind("<KeyPress-F>", self.follow_key)
         root.bind("<KeyPress-s>", self.sweep_key)
         root.bind("<KeyPress-S>", self.sweep_key)
         root.bind("<Escape>", self._escape_pressed, add="+")
-        root.bind("<Leave>", lambda _: self._apply_edge_cursor(None, None) if not self._win_resize else None, add="+")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error
         root.bind("<Destroy>", self.cancel_timers, add="+")
-        self._install_edge_resize()
-        if using_default_geom:
-            self._fit_default_geometry()
+        self._fit_default_geometry()
         self.poll_timer = root.after(40, self.poll)
         if self.lan_settings().get("enabled"):
             self.start_lan()
@@ -325,7 +394,7 @@ class MapWindow(
         Thread(target=target, name=name, daemon=True).start()
 
     def build_sidebar(self):
-        self.tab_bar = Segmented(self.sidebar, TABS, self.show_tab, "sweep")
+        self.tab_bar = PivotBar(self.sidebar, TABS, self.show_tab, "sweep")
         self.tab_bar.pack(fill="x", pady=(0, 8))
         self.pages = ttk.Frame(self.sidebar)
         self.pages.pack(fill="both", expand=True)
@@ -381,21 +450,134 @@ class MapWindow(
         listing.set_rows((Row(label, point.category, suffix)
                           for point, label, suffix in zip(points, labels, suffixes)), selected)
 
+    def _paint_sidebar_edge(self):
+        edge = getattr(self, "sidebar_edge", None)
+        if edge is None:
+            return
+        w, h = edge.winfo_width(), edge.winfo_height()
+        if w <= 1 or h <= 1:
+            return
+        edge.configure(bg=C.PANEL)
+        edge.delete("all")
+        active = self._sidebar_edge_hover or self._sidebar_drag is not None
+        cx = w // 2
+        edge.create_line(cx, 0, cx, h, fill=C.ACCENT if active else C.BORDER,
+                         width=2 if active else 1)
+
+    def _set_sidebar_edge_hover(self, hovered):
+        if hovered != self._sidebar_edge_hover:
+            self._sidebar_edge_hover = hovered
+            self._paint_sidebar_edge()
+
+    def _start_sidebar_resize(self, event):
+        if self.mode == "expanded" and not self.store.data["collapsed"]:
+            cur_w = self.sidebar.winfo_width()
+            if cur_w <= 1:
+                cur_w = round(self.sidebar_width * widgets.SCALE)
+            self._sidebar_drag = (event.x_root, cur_w)
+            self._paint_sidebar_edge()
+
+    def _apply_sidebar_width(self, width_px):
+        scale = widgets.SCALE
+        body_w = self.body.winfo_width()
+        min_px = round(SIDEBAR_WIDTH_MIN * scale)
+        max_px = round(SIDEBAR_WIDTH_MAX * scale)
+        if body_w > min_px + 260:
+            max_px = min(max_px, body_w - 260)
+        clamped_px = max(min_px, min(max_px, int(round(width_px))))
+        logical = int(round(clamped_px / scale))
+        self.sidebar_width = max(SIDEBAR_WIDTH_MIN, min(SIDEBAR_WIDTH_MAX, logical))
+        self.sidebar.configure(width=clamped_px)
+        self._update_sidebar_wraplengths(clamped_px)
+
+    def _update_sidebar_wraplengths(self, sidebar_px):
+        inner = max(180, sidebar_px - round(36 * widgets.SCALE))
+        for lbl in getattr(self, "_sidebar_wrap_labels", ()):
+            try:
+                if lbl.winfo_exists():
+                    lbl.configure(wraplength=inner)
+            except tk.TclError:
+                pass
+        if hasattr(self, "admin_status_lbl") and self.admin_status_lbl.winfo_exists():
+            extra = 0 if self.is_admin else round(82 * widgets.SCALE)
+            self.admin_status_lbl.configure(wraplength=max(120, inner - extra))
+
+    def _drag_sidebar_resize(self, event):
+        if self._sidebar_drag is None or self.mode != "expanded":
+            return
+        x0, w0 = self._sidebar_drag
+        self._apply_sidebar_width(w0 + (event.x_root - x0))
+
+    def _end_sidebar_resize(self, _):
+        if self._sidebar_drag is not None:
+            self._sidebar_drag = None
+            self.store.data["sidebar_width"] = self.sidebar_width
+            self.schedule_save()
+            self._paint_sidebar_edge()
+
     def layout_sidebar(self):
         if self.mode != "expanded":
             return
         collapsed = self.store.data["collapsed"]
-        self.sidebar_button.update_label("▶ 侧栏" if collapsed else "◀ 侧栏")
+        icon_px = round(16 * widgets.SCALE)
+        self.sidebar_photo = ImageTk.PhotoImage(menu_icon(icon_px, C.TEXT), master=self.root)
+        self.sidebar_button.icon_image = self.sidebar_photo
+        self.sidebar_button.update_label("")
+        self.sidebar_button.tip = "展开侧栏" if collapsed else "收起侧栏"
         if collapsed:
             self.sidebar.pack_forget()
             self.sidebar_edge.pack_forget()
         else:
             self.sidebar.pack(side="left", fill="y", before=self.canvas)
             self.sidebar_edge.pack(side="left", fill="y", before=self.canvas)
+            self._paint_sidebar_edge()
 
     def toggle_sidebar(self):
-        self.store.data["collapsed"] = not self.store.data["collapsed"]
-        self.layout_sidebar()
+        collapsing = not self.store.data["collapsed"]
+        self.store.data["collapsed"] = collapsing
+        if self.mode == "expanded":
+            self._suppress_resize_draw = True
+            try:
+                self.layout_sidebar()
+                self.root.update_idletasks()
+            finally:
+                self._suppress_resize_draw = False
+            cw = max(1, self.canvas.winfo_width())
+            ch = max(1, self.canvas.winfo_height())
+            cover_zoom = max(cw, ch) / SIZE
+            if collapsing:
+                if self.fix is None:
+                    if self.preview_zoom is not None and self.preview_zoom < cover_zoom:
+                        self._pre_collapse_preview_zoom = self.preview_zoom
+                        self.preview_zoom = cover_zoom
+                elif self.zoom < cover_zoom:
+                    self._pre_collapse_zoom = self.zoom
+                    self.zoom = cover_zoom
+            else:
+                prev_preview = getattr(self, "_pre_collapse_preview_zoom", None)
+                if prev_preview is not None and self.fix is None:
+                    self.preview_zoom = prev_preview
+                self._pre_collapse_preview_zoom = None
+                prev = getattr(self, "_pre_collapse_zoom", None)
+                if prev is not None and self.fix is not None:
+                    self.zoom = prev
+                self._pre_collapse_zoom = None
+            self.map_cache = None
+            self.marker_view = None
+            self._pin_pan_cache = None
+            self.dirty_layers = True
+            if not self.follow or self.fix is None:
+                self.center = self.clamped(*self.center)
+            if self.draw_pending and getattr(self, "draw_timer", None) is not None:
+                try:
+                    self.root.after_cancel(self.draw_timer)
+                except tk.TclError:
+                    pass
+                self.draw_timer = None
+                self.draw_pending = False
+            self.draw()
+        else:
+            self.layout_sidebar()
         self.schedule_save()
 
     def schedule_save(self):
@@ -422,13 +604,13 @@ class MapWindow(
     def jump(self, point):
         if point is None:
             return
-        self.center = self.clamped(point.x, point.y)
         self.follow = False
         self.update_follow()
         if self.fix is None:
             self.preview_zoom = max(.4, self.view_zoom())
         else:
             self.zoom = max(.4, self.zoom)
+        self.center = self.clamped(point.x, point.y)
         self.select_point(point)
 
     def select_point(self, point):
@@ -442,63 +624,111 @@ class MapWindow(
         previous = previous or foreground()
         if self.store.notice:  # 存档损坏并已恢复：在状态栏提示
             self.status.set(self.store.notice)
-        with suppress_startup_activation():
+        preserve_game = bool(previous and is_game_window(previous))
+        if preserve_game:
+            with suppress_startup_activation():
+                self.root.update_idletasks()
+                child = self.root.winfo_id()
+                hwnd = ancestor(child, 2) or child
+                before_map = hwnd and hwnd != child
+                if before_map:
+                    previous_style = set_noactivate(hwnd, True)
+                    dark_title(hwnd, C.name == "dark")
+                    apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL, corner=DWMWCP_DEFAULT)
+                self.root.deiconify()
+                self.root.update_idletasks()
+                hwnd = ancestor(child, 2) or child
+                if not before_map:
+                    previous_style = set_noactivate(hwnd, True)
+                    dark_title(hwnd, C.name == "dark")
+                    apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL, corner=DWMWCP_DEFAULT)
+                show_window(hwnd, 4)  # SW_SHOWNOACTIVATE
+            self.overlay.attach(hwnd, self.root.winfo_id(), self.body.winfo_id(), self.canvas.winfo_id())
+            self.overlay.apply_window_mode("expanded", editing=False)
+            restored = []
+
+            def restore_style():
+                if not restored:
+                    restored.append(True)
+                    if self.mode == "expanded":
+                        set_noactivate(hwnd, previous_style)
+
+            self.startup_style_timer = self.root.after(1000, restore_style)
+            deadline = perf_counter() + 3
+            touched = []
+
+            def on_user_input(_):
+                if not touched:
+                    touched.append(True)
+                    restore_style()
+                    set_foreground(hwnd)
+
+            for sequence in ("<ButtonPress>", "<KeyPress>"):
+                self.root.bind_all(sequence, on_user_input, add="+")
+
+            def guard():
+                if touched or self.mode != "expanded":
+                    return
+                if (previous and previous != hwnd and foreground() in (hwnd, None, 0)
+                        and not mouse_down() and is_window(previous)):
+                    set_foreground(previous)
+                    logging.info("启动时把前台还给原窗口")
+                if perf_counter() < deadline:
+                    self.startup_guard_timer = self.root.after(30, guard)
+            guard()
+        else:
+            # 从资源管理器/桌面主动双击启动时正常激活并置前，避免被原窗口遮挡造成“点击没反应”的错觉。
+            self.root.update_idletasks()
+            self.root.deiconify()
             self.root.update_idletasks()
             child = self.root.winfo_id()
             hwnd = ancestor(child, 2) or child
-            before_map = hwnd and hwnd != child
-            if before_map:
-                previous_style = set_noactivate(hwnd, True)
-                dark_title(hwnd, C.name == "dark")
-            self.root.deiconify()
-            self.root.update_idletasks()
-            hwnd = ancestor(child, 2) or child
-            if not before_map:
-                previous_style = set_noactivate(hwnd, True)
-                dark_title(hwnd, C.name == "dark")
-            show_window(hwnd, 4)  # SW_SHOWNOACTIVATE
-        self.overlay.attach(hwnd, self.root.winfo_id(), self.body.winfo_id(), self.canvas.winfo_id())
-        self.overlay.apply_window_mode("expanded", editing=False)
-        restored = []
+            dark_title(hwnd, C.name == "dark")
+            apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL, corner=DWMWCP_DEFAULT)
+            self.overlay.attach(hwnd, self.root.winfo_id(), self.body.winfo_id(), self.canvas.winfo_id())
+            self.overlay.apply_window_mode("expanded", editing=False)
+            show_window(hwnd, 5)  # SW_SHOW
+            set_foreground(hwnd)
 
-        def restore_style():
-            if not restored:
-                restored.append(True)
-                if self.mode == "expanded":
-                    set_noactivate(hwnd, previous_style)
-
-        self.startup_style_timer = self.root.after(1000, restore_style)
-        deadline = perf_counter() + 3
-        touched = []
-
-        def on_user_input(_):
-            if not touched:
-                touched.append(True)
-                restore_style()
-                set_foreground(hwnd)
-
-        for sequence in ("<ButtonPress>", "<KeyPress>"):
-            self.root.bind_all(sequence, on_user_input, add="+")
-
-        def guard():
-            if touched or self.mode != "expanded":
-                return
-            if (previous and previous != hwnd and foreground() in (hwnd, None, 0)
-                    and not mouse_down() and is_window(previous)):
-                set_foreground(previous)
-                logging.info("启动时把前台还给原窗口")
-            if perf_counter() < deadline:
-                self.startup_guard_timer = self.root.after(30, guard)
-        guard()
+    def wake_main_window(self):
+        """响应重复双击 exe 的唤醒消息：还原最小化/退出小窗穿透态并把主窗拉回可见前台。"""
+        if self.mode == "compact":
+            self.enter_expanded()
+        elif self.overlay.minimized:
+            self.overlay.restore()
+        hwnd = self.overlay.hwnd
+        if hwnd:
+            try:
+                if not monitor_from_window(hwnd, 0):  # MONITOR_DEFAULTTONULL
+                    set_window_pos(hwnd, None, 80, 80, 0, 0, 0x0001 | 0x0004)  # NOSIZE | NOZORDER
+            except OSError:
+                pass
+            show_window_async(hwnd, 9 if iconic(hwnd) else 5)  # SW_RESTORE / SW_SHOW
+            set_foreground(hwnd)
+        try:
+            self.root.lift()
+        except tk.TclError:
+            pass
 
     # —— 模式切换：展开态 <-> 紧凑小窗穿透态 ——
     def enter_compact(self, *, editing=False):
         if self.mode == "compact" and self.overlay.editing == editing:
             return
         if self.mode == "expanded":
-            current_geom = self.root.geometry()
-            if valid_geometry(current_geom) and geometry_on_screen(current_geom):
-                self.expanded_geometry = current_geom
+            try:
+                was_zoomed = self.root.state() == "zoomed"
+            except tk.TclError:
+                was_zoomed = False
+            self._was_zoomed = was_zoomed
+            if not was_zoomed:
+                current_geom = self.root.geometry()
+                if valid_geometry(current_geom) and geometry_on_screen(current_geom):
+                    self.expanded_geometry = current_geom
+            else:
+                try:
+                    self.root.state("normal")
+                except tk.TclError:
+                    pass
             self.store.data["zooms"]["main"][self.region] = self.zoom
         self.cancel_hotkey_capture()
         self.hide_lan_panel()
@@ -516,6 +746,16 @@ class MapWindow(
         self.overlay.minimized = False
         self.overlay.last_input = perf_counter()
         self.overlay.rect = None
+        if not editing:
+            # 收起为小窗时默认贴紧屏幕右上角
+            self.overlay.settings["x"] = 1.0
+            self.overlay.settings["y"] = 0.0
+            self.overlay.settings["desktop_x"] = None
+            self.overlay.settings["desktop_y"] = None
+        try:
+            self.root.minsize(1, 1)
+        except tk.TclError:
+            pass
         self.overlay.apply_window_mode("compact", editing=editing)
         self.overlay.sync_compact_geometry(perf_counter(), self.overlay_snapshot)
         self.sync_overlay_controls()
@@ -543,18 +783,31 @@ class MapWindow(
             self.compact_topmost_timer = None
         if self.overlay.minimized:
             self.overlay.restore()
+            if self.overlay.hwnd:
+                set_foreground(self.overlay.hwnd)
+            try:
+                self.root.lift()
+            except tk.TclError:
+                pass
         if self.mode == "expanded":
             if tab:
                 self.show_tab(tab)
             return
         self.mode = "expanded"
+        try:
+            self.root.minsize(480, 360)
+        except tk.TclError:
+            pass
         self.overlay.apply_window_mode("expanded", editing=False)
         self.topbar.pack(fill="x", before=self.body)
         self.top_sep.pack(fill="x", before=self.body)
         self.status_bar.pack(side="bottom", fill="x", before=self.body)
         self.layout_sidebar()
         try:
-            self.root.geometry(self.expanded_geometry)
+            self._apply_centered_expanded_geometry()
+            if self._was_zoomed:
+                self._was_zoomed = False
+                self.root.state("zoomed")
         except tk.TclError:
             pass
         if self.overlay.hwnd:
@@ -564,6 +817,7 @@ class MapWindow(
         self.sync_overlay_controls()
         self.map_cache = None
         self.marker_view = None
+        self._pin_pan_cache = None
         self.dirty_layers = True
         self.hud_chrome_key = None
         self.request_draw()
@@ -636,7 +890,8 @@ class MapWindow(
             if remember_zoom:
                 self.swap_region_zoom(self.region, region)
             self.region = region
-            self.center = (SIZE / 2, SIZE / 2)
+            min_x, min_y, max_x, max_y = self._layer_bounds()
+            self.center = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
             self.trail.clear()
             self.select_point(None)
             self.selected_route_segment = None
@@ -684,18 +939,56 @@ class MapWindow(
         self.request_draw()
 
     def _refresh_topbar_icons(self):
+        icon_px = round(16 * widgets.SCALE)
+        if hasattr(self, "sidebar_button"):
+            self.sidebar_photo = ImageTk.PhotoImage(menu_icon(icon_px, C.TEXT), master=self.root)
+            self.sidebar_button.icon_image = self.sidebar_photo
+            self.sidebar_button.paint()
+        if hasattr(self, "sweep_button"):
+            self.update_sweep_button()
+        if hasattr(self, "follow_button"):
+            self.update_follow()
         if hasattr(self, "recenter_button"):
             self.recenter_photo = ImageTk.PhotoImage(
-                location_pin_icon(round(19 * widgets.SCALE), C.TEXT), master=self.root
+                location_pin_icon(round(18 * widgets.SCALE), C.TEXT), master=self.root
             )
             self.recenter_button.icon_image = self.recenter_photo
             self.recenter_button.paint()
+        if hasattr(self, "zoom_out_button"):
+            self.zoom_out_photo = ImageTk.PhotoImage(hud_minus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
+            self.zoom_out_button.icon_image = self.zoom_out_photo
+            self.zoom_out_button.paint()
+        if hasattr(self, "zoom_in_button"):
+            self.zoom_in_photo = ImageTk.PhotoImage(hud_plus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
+            self.zoom_in_button.icon_image = self.zoom_in_photo
+            self.zoom_in_button.paint()
         if hasattr(self, "lan_button"):
             self.update_lan_button(getattr(self, "lan_clients", 0), refresh_icon=True)
+        if hasattr(self, "theme_button"):
+            self.update_theme_button()
+        if hasattr(self, "help_button"):
+            self.help_photo = ImageTk.PhotoImage(help_icon(icon_px, C.TEXT), master=self.root)
+            self.help_button.icon_image = self.help_photo
+            self.help_button.paint()
+        if hasattr(self, "compact_button"):
+            self.compact_photo = ImageTk.PhotoImage(compact_window_icon(icon_px, C.TEXT), master=self.root)
+            self.compact_button.icon_image = self.compact_photo
+            self.compact_button.paint()
+        if hasattr(self, "catch_gallery_btn"):
+            self.camera_photo = ImageTk.PhotoImage(
+                camera_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root
+            )
+            self.catch_gallery_btn.icon_image = self.camera_photo
+            self.catch_gallery_btn.paint()
 
     def update_theme_button(self):
         if hasattr(self, "theme_button"):
-            self.theme_button.update_label("☀" if C.name == "dark" else "☾")
+            icon_px = round(16 * widgets.SCALE)
+            self.theme_photo = ImageTk.PhotoImage(
+                theme_icon(icon_px, C.TEXT, dark=C.name == "dark"), master=self.root
+            )
+            self.theme_button.icon_image = self.theme_photo
+            self.theme_button.update_label("")
             self.theme_button.tip = "切换到浅色外观" if C.name == "dark" else "切换到深色外观"
 
     def toggle_theme(self):
@@ -703,15 +996,22 @@ class MapWindow(
         mapping = set_palette("light" if C.name == "dark" else "dark")
         apply_theme(self.root)
         recolor(self.root, mapping)
+        self._paint_sidebar_edge()
         self.overlay.handle.paint()
         try:
-            dark_title(ancestor(self.root.winfo_id(), 2), C.name == "dark")
+            hwnd = ancestor(self.root.winfo_id(), 2)
+            dark_title(hwnd, C.name == "dark")
+            apply_window_chrome(
+                hwnd, C.name == "dark", caption_hex=C.PANEL,
+                corner=DWMWCP_DONOTROUND if self.mode == "compact" else DWMWCP_DEFAULT,
+            )
         except Exception:  # noqa: BLE001 — 标题栏改色失败不影响使用
             logging.exception("标题栏改色失败")
         self.update_theme_button()
         self._refresh_topbar_icons()
         self._recolor_help_dialog(mapping)
         self._recolor_target_picker(mapping)
+        self._recolor_catch_gallery(mapping)
         self.store.data["theme"] = C.name
         self.schedule_save()
         self.scale_key = None
@@ -728,10 +1028,22 @@ class MapWindow(
             self.recenter()
 
     def update_follow(self):
-        self.follow_button.update_label("◉ 跟随中" if self.follow else "○ 跟随", self.follow)
+        icon_px = round(16 * widgets.SCALE)
+        key = (bool(self.follow), C.name, icon_px)
+        if getattr(self, "_follow_btn_key", None) == key:
+            return
+        self._follow_btn_key = key
+        color = C.ON_TEXT if self.follow else C.TEXT
+        self.follow_photo = ImageTk.PhotoImage(
+            follow_icon(icon_px, color, active=self.follow), master=self.root
+        )
+        self.follow_button.icon_image = self.follow_photo
+        self.follow_button.update_label("跟随中" if self.follow else "跟随", self.follow)
 
     def follow_key(self, event):
-        if not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox)) and not event.state & 4:
+        if (self.hotkey_capture is None
+                and not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox))
+                and not event.state & (0x4 | 0x20000)):
             self.toggle_follow()
 
     def _escape_pressed(self, _):
@@ -780,6 +1092,21 @@ class MapWindow(
                     self.request_draw()
                 elif event == "status":
                     self.status.set(payload)
+                    if self.fix is None and isinstance(payload, str) and payload.startswith("正在校准"):
+                        self.chip.update_state(payload, "wait")
+                        self.hud_chrome_key = None
+                        self.request_draw()
+                elif event == "capture_hint":
+                    if payload != self.capture_hint:
+                        self.capture_hint = payload
+                        self.hud_chrome_key = None
+                        self.request_draw()
+                    if payload:
+                        self.status.set(payload)
+                elif event == "ocr_capability":
+                    self.ocr_notice = payload
+                    if payload:
+                        self.status.set(payload)
                 elif event == "catch_frame":
                     if not self.sweep.catch_screenshot:
                         self.catch_monitor.reset()
@@ -865,15 +1192,30 @@ class MapWindow(
                             )
                 elif event == "minimap_kibo_clear":
                     self.minimap_kibo_tracker.pause()
+                elif event == "star_bond_state":
+                    active_sb = bool(payload) and bool(self.sweep.enabled)
+                    if active_sb != self.star_bond_active:
+                        self.star_bond_active = active_sb
+                        self.update_mount_label()
+                        self.hud_chrome_key = None
+                        if self.mode == "compact":
+                            self.request_draw()
                 elif event == "mount_state":
+                    if payload.mounted and perf_counter() < self._dismount_guard_until:
+                        continue
                     prev_mounted = self.mount_state.mounted
                     self.mount_state = payload
                     self.update_mount_label()
+                    self.hud_chrome_key = None
+                    if self.mode == "compact":
+                        self.request_draw()
                     if (payload.mounted and not prev_mounted and self.sweep.enabled
                             and self.fix is not None and self.chip.text in ("已定位", "跟踪中(弱)")):
-                        if self.sweep.record(self.fix.region, self.fix.x, self.fix.y,
-                                             scan_triggered=True, radius_m=SWEEP_RADIUS_METERS):
-                            self.on_sweep_changed()
+                        game_hwnd = self.overlay_snapshot[0]
+                        if not game_hwnd or is_window_foreground(game_hwnd):
+                            if self.sweep.record(self.fix.region, self.fix.x, self.fix.y,
+                                                 scan_triggered=True, radius_m=SWEEP_RADIUS_METERS):
+                                self.on_sweep_changed()
                 elif event == "loading":
                     self.show_loading(payload)
                 elif event == "frame":
@@ -895,11 +1237,17 @@ class MapWindow(
                         if state == "已定位":
                             self.last_located_fix = (fix.region, fix.x, fix.y)
                             self.catch_monitor.reset()
+                            if (previous is not None and previous.region == fix.region
+                                    and math.hypot(fix.x - previous.x, fix.y - previous.y)
+                                    * METERS_PER_PIXEL.get(fix.region, 1.0) > 250.0):
+                                self.trail.clear()
                             if not self.trail or self.trail[-1] != (fix.x, fix.y):
                                 self.trail.append((fix.x, fix.y))
                                 self.request_draw()
-                            if self.sweep.record(fix.region, fix.x, fix.y, radius_m=self.current_sweep_radius()):
-                                self.on_sweep_changed()
+                            game_hwnd = self.overlay_snapshot[0]
+                            if not game_hwnd or is_window_foreground(game_hwnd):
+                                if self.sweep.record(fix.region, fix.x, fix.y, radius_m=self.current_sweep_radius()):
+                                    self.on_sweep_changed()
                     elif self.fix:
                         self.preview_zoom = self.zoom
                         self.trail.clear()
@@ -907,7 +1255,7 @@ class MapWindow(
                     if fix and self.follow:
                         self.preview_zoom = None
                     level = "ok" if state == "已定位" else (
-                        "wait" if state == FOG_STATE or state.startswith(("跟踪中", "搜索中")) else "off")
+                        "wait" if state == FOG_STATE or state.startswith(("跟踪中", "搜索中", "正在校准")) else "off")
                     self.chip.update_state(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
                     self.status.set(f"{REGIONS.get(self.region, '')}  ·  {score}{fps:.1f} 帧/秒")
@@ -954,9 +1302,14 @@ class MapWindow(
                     future.result()[0].stop(wait=False)
             self.lan_start.add_done_callback(stop_after_start)
         if self.mode == "expanded":
-            current_geom = self.root.geometry()
-            if valid_geometry(current_geom) and geometry_on_screen(current_geom):
-                self.expanded_geometry = current_geom
+            try:
+                not_zoomed = self.root.state() != "zoomed"
+            except tk.TclError:
+                not_zoomed = True
+            if not_zoomed:
+                current_geom = self.root.geometry()
+                if valid_geometry(current_geom) and geometry_on_screen(current_geom):
+                    self.expanded_geometry = current_geom
         self.store.data["zooms"]["main"][self.region] = self.zoom
         self.store.data["zooms"]["overlay"][self.region] = self.overlay.settings["zoom"]
         if self.save_pending is not None:

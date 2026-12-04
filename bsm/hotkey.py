@@ -10,6 +10,7 @@ from . import capture
 WM_QUIT, WM_HOTKEY = 0x12, 0x312
 MODIFIERS = {"Ctrl": 0x0002, "Alt": 0x0001, "Shift": 0x0004}
 DEFAULT_OVERLAY_KEY = "Ctrl+M"
+FALLBACK_OVERLAY_KEYS = ("Ctrl+M", "Ctrl+Shift+M", "Alt+M", "Ctrl+Alt+M")
 
 
 def parse_hotkey(value):
@@ -31,13 +32,16 @@ def hotkey_hint(settings):
     return f"{settings['hotkey']} 展开/小窗"
 
 
-def event_hotkey(keycode, state):
+def event_hotkey(keycode, state, keysym=None):
     """Tk on Windows supplies a virtual-key code, even for shifted digits.
-    Alt is 0x20000; 0x8 is NumLock on Windows and must not count as Alt."""
+    Alt is 0x20000; 0x8 is NumLock on Windows and must not count as Alt.
+    Fallback to keysym when Windows IME sends VK_PROCESSKEY (229)."""
     if 0x30 <= keycode <= 0x39 or 0x41 <= keycode <= 0x5A:
         key = chr(keycode)
     elif 0x70 <= keycode <= 0x7B:
         key = f"F{keycode - 0x6F}"
+    elif isinstance(keysym, str) and keysym.isascii() and re.fullmatch(r"[A-Za-z0-9]|F(?:[1-9]|1[0-2])", keysym):
+        key = keysym.upper()
     else:
         return None
     mods = [name for name, mask in (("Ctrl", 0x4), ("Alt", 0x20000), ("Shift", 0x1))

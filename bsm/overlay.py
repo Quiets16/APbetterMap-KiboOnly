@@ -7,21 +7,29 @@ import sys
 from time import perf_counter
 import tkinter as tk
 
+from PIL import ImageTk
+
 from . import capture, widgets
 from .hotkey import hotkey_hint
-from .theme import C
+from .render import hud_check_icon, hud_expand_icon, hud_minus_icon, hud_move_icon, hud_plus_icon
+from .theme import C, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUNDSMALL, apply_window_chrome
 
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
 APPWINDOW = 0x00040000
+WS_CHROME = 0x00CF0000  # WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+WS_POPUP = 0x80000000
 NO_ACTIVATE_POS = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0004, 0x0020
 SWP_SHOWWINDOW = 0x0040
 GW_HWNDPREV = 3
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 HANDLE_ACTIONS = ("zoom_out", "zoom_in", "edit", "expand")
-HANDLE_WIDTH = 104
-HANDLE_HEIGHT = 24
+HANDLE_WIDTH = 112
+HANDLE_HEIGHT = 26
 WARNING = "悬浮窗挡住了游戏小地图，请挪开或开启「对截屏隐身」"
+WAKE_MESSAGE_NAME = "APbetterMap-KiboOnly.WakeMainWindow"
+WAKE_MESSAGE = (capture.register_window_message(WAKE_MESSAGE_NAME)
+                if sys.platform == "win32" and hasattr(capture, "register_window_message") else 0)
 
 
 def needs_topmost_raise(hud_hwnd, handle_hwnd, game_hwnd, *, get_style, get_window_fn, max_steps=64):
@@ -74,6 +82,16 @@ def expanded_style(style, topmost=True):
     return required | TOPMOST if topmost else required & ~TOPMOST
 
 
+def compact_window_style(style):
+    """剥离系统原生标题栏与粗边框，原地切换为无边框穿透悬浮窗口（不销毁重建 HWND）。"""
+    return c.c_long(((style & 0xFFFFFFFF) & ~WS_CHROME) | WS_POPUP).value
+
+
+def expanded_window_style(style):
+    """恢复 Windows 原生标题栏、系统菜单、最大/最小化按钮与标准可调边框。"""
+    return c.c_long(((style & 0xFFFFFFFF) & ~WS_POPUP) | WS_CHROME).value
+
+
 def relative_to_screen(position, client):
     x, y, width, height = client
     return x + round(position[0] * width), y + round(position[1] * height)
@@ -84,9 +102,34 @@ def screen_to_relative(position, client):
     return (position[0] - x) / width, (position[1] - y) / height
 
 
-def clamp_rect(rect, client):
+def monitor_work_area(hwnd):
+    if sys.platform != "win32" or not hwnd or not hasattr(capture, "monitor_from_window"):
+        return None
+    try:
+        if hasattr(capture, "is_window") and not capture.is_window(hwnd):
+            return None
+        monitor = capture.monitor_from_window(hwnd, 2)
+        if monitor:
+            info = capture.MONITORINFO(cbSize=c.sizeof(capture.MONITORINFO))
+            if capture.get_monitor_info(monitor, c.byref(info)):
+                work = info.rcWork
+                if work.right > work.left and work.bottom > work.top:
+                    return work.left, work.top, work.right - work.left, work.bottom - work.top
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def clamp_rect(rect, client, work_area=None):
     x, y, width, height = rect
     left, top, cw, ch = client
+    if work_area:
+        wx, wy, ww, wh = work_area
+        right, bottom = min(left + cw, wx + ww), min(top + ch, wy + wh)
+        left, top = max(left, wx), max(top, wy)
+        cw, ch = right - left, bottom - top
+        if min(cw, ch) <= 0:
+            return None
     width = min(cw, 600, max(160, width))
     height = min(ch, 600, max(160, height))
     return (max(left, min(x, left + cw - width)), max(top, min(y, top + ch - height)),
@@ -164,6 +207,8 @@ class HudHandle:
         self._subclassed = []
         self._remove_subclass = None
         self.pending_actions = deque()
+        self._icon_cache = {}
+        self._painted_icons = []
 
     def create(self):
         window = self.window = tk.Toplevel(self.master, takefocus=False)
@@ -204,6 +249,7 @@ class HudHandle:
         style = self.get_style(hwnd, -20)
         wanted = (style | TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE) & ~TRANSPARENT
         self.set_style(hwnd, -20, wanted)
+        apply_window_chrome(hwnd, C.name == "dark", corner=DWMWCP_ROUNDSMALL)
         self._install_mouse_handler(window.winfo_id(), canvas.winfo_id())
         self.paint()
 
@@ -255,6 +301,23 @@ class HudHandle:
             self.hover = hovered
             self.paint()
 
+    def _icon_photo(self, action, size, color):
+        key = (action, size, color)
+        photo = self._icon_cache.get(key)
+        if photo is None:
+            factory = {
+                "zoom_out": hud_minus_icon,
+                "zoom_in": hud_plus_icon,
+                "move": hud_move_icon,
+                "check": hud_check_icon,
+                "expand": hud_expand_icon,
+            }[action]
+            photo = ImageTk.PhotoImage(factory(size, color), master=self.canvas)
+            if len(self._icon_cache) > 64:
+                self._icon_cache.clear()
+            self._icon_cache[key] = photo
+        return photo
+
     def paint(self):
         if self.canvas is None:
             return
@@ -265,28 +328,40 @@ class HudHandle:
         height = h_cur if h_cur > 1 else (self.rect[3] if self.rect else HANDLE_HEIGHT)
         c_widget.configure(bg=C.PANEL, highlightbackground=C.ACCENT if self.editing else C.BORDER)
         c_widget.delete("all")
-        glyphs = ("−", "+", "✓" if self.editing else "✥", "⤢")
-        count = len(glyphs)
+        self._painted_icons.clear()
+        icons = ("zoom_out", "zoom_in", "check" if self.editing else "move", "expand")
+        count = len(icons)
         cell_w = width / count
-        for i, glyph in enumerate(glyphs):
+        icon_px = max(11, min(round(13 * widgets.SCALE), height - 8))
+        pad_x = max(2, round(2 * widgets.SCALE))
+        pad_y = max(2, round(2 * widgets.SCALE))
+        rad = max(3, round(4 * widgets.SCALE))
+        for i, icon_name in enumerate(icons):
             x1 = round(i * cell_w)
             x2 = round((i + 1) * cell_w)
             is_edit_on = self.editing and i == 2
             is_hover = self.hover == i
             if is_edit_on:
-                fill = C.ON_HOVER if is_hover else C.ON_FILL
-                fg = C.ON_TEXT
+                fill = C.PRIMARY_HOVER if is_hover else C.ACCENT
+                fg = C.PRIMARY_TEXT
             elif is_hover:
                 fill = C.HOVER
                 fg = C.ACCENT_TEXT
             else:
-                fill = C.PANEL
+                fill = None
                 fg = C.TEXT
-            c_widget.create_rectangle(x1, 0, x2, height, fill=fill, width=0)
-            if i > 0:
-                c_widget.create_line(x1, 3, x1, max(4, height - 3), fill=C.BORDER)
-            c_widget.create_text((x1 + x2) / 2, height / 2, text=glyph, fill=fg,
-                                 font=("Microsoft YaHei UI", 10, "bold"))
+            if fill is not None:
+                cell_photo = widgets.rounded_box_photo(
+                    c_widget, max(4, x2 - x1 - pad_x * 2), max(4, height - pad_y * 2),
+                    rad, fill, "", C.PANEL,
+                )
+                self._painted_icons.append(cell_photo)
+                c_widget.create_image(x1 + pad_x, pad_y, anchor="nw", image=cell_photo)
+            if i > 0 and not is_edit_on and not (self.editing and i == 3):
+                c_widget.create_line(x1, pad_y + 2, x1, max(pad_y + 3, height - pad_y - 2), fill=C.BORDER)
+            photo = self._icon_photo(icon_name, icon_px, fg)
+            self._painted_icons.append(photo)
+            c_widget.create_image((x1 + x2) / 2, height / 2, image=photo)
 
     def ensure_topmost(self, force=False):
         if not self.shown or not self.hwnd or not self.position:
@@ -361,6 +436,8 @@ class HudHandle:
                 except OSError:
                     pass
         self._subclassed.clear()
+        self._icon_cache.clear()
+        self._painted_icons.clear()
         if self.window is not None:
             try:
                 self.window.destroy()
@@ -395,6 +472,8 @@ class FloatingController:
         self.shown_game = None
         self.minimized = False
         self._last_foreground = None
+        self._wake_pending = False
+        self.capturing_hotkey = False
         self.get_style = self.set_style = self.position = self.set_affinity = self.cursor = None
         self.mouse_handler = None
 
@@ -410,11 +489,28 @@ class FloatingController:
         style = self.get_style(hwnd, -16)
         if not style & 0x00020000:  # WS_MINIMIZEBOX：无边框窗口也能正常最小化到任务栏
             self.set_style(hwnd, -16, style | 0x00020000)
+        if WAKE_MESSAGE and hasattr(capture, "allow_window_message"):
+            capture.allow_window_message(hwnd, WAKE_MESSAGE)
         targets = tuple(dict.fromkeys(t for t in (hwnd, *children) if t))
         self._install_mouse_handler(*targets)
 
+    def consume_wake(self):
+        if self._wake_pending:
+            self._wake_pending = False
+            return True
+        return False
+
     def _install_mouse_handler(self, *targets):
         def handler(hwnd, message, wp, lp, _id, _ref):
+            if WAKE_MESSAGE and message == WAKE_MESSAGE:
+                self._wake_pending = True
+                return 0
+            if self.capturing_hotkey:
+                # 原生标题栏下按 Alt 录入快捷键时屏蔽系统菜单激活，避免焦点被抢导致录入取消
+                if message == 0x0112 and (wp & 0xFFF0) == 0xF100:  # WM_SYSCOMMAND / SC_KEYMENU
+                    return 0
+                if message == 0x0105 and wp == 0x12:  # WM_SYSKEYUP / VK_MENU
+                    return 0
             if self.mode == "compact":
                 if message == 0x21:  # WM_MOUSEACTIVATE
                     return 3  # MA_NOACTIVATE
@@ -459,6 +555,10 @@ class FloatingController:
             except tk.TclError:
                 pass
         if self.hwnd and self.get_style and self.set_style and self.position:
+            cur_win = self.get_style(self.hwnd, -16)
+            wanted_win = compact_window_style(cur_win) if mode == "compact" else expanded_window_style(cur_win)
+            if cur_win != wanted_win:
+                self.set_style(self.hwnd, -16, wanted_win)
             current = self.get_style(self.hwnd, -20)
             if mode == "compact":
                 wanted = compact_style(current, self.editing)
@@ -468,6 +568,11 @@ class FloatingController:
                 insert_after = HWND_TOPMOST if want_topmost else HWND_NOTOPMOST
             if current != wanted:
                 self.set_style(self.hwnd, -20, wanted)
+            apply_window_chrome(
+                self.hwnd, C.name == "dark",
+                caption_hex=C.PANEL,
+                corner=DWMWCP_DONOTROUND if mode == "compact" else DWMWCP_DEFAULT,
+            )
             self.position(self.hwnd, insert_after, 0, 0, 0, 0,
                           SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | NO_ACTIVATE_POS)
         if mode == "compact":
@@ -528,7 +633,7 @@ class FloatingController:
                                 self.settings.get("exclude_capture", True), force_top=True)
         self.changed()
 
-    def screen_bounds(self, point=None, rect=None):
+    def screen_bounds(self, point=None, rect=None, work_area=False):
         """Return the (x, y, w, h) bounds of the monitor containing `point`/`rect` (never outside screen)."""
         if sys.platform == "win32":
             try:
@@ -543,6 +648,9 @@ class FloatingController:
                 hmon = capture.monitor_from_rect(c.byref(probe), 2)  # MONITOR_DEFAULTTONEAREST
                 info = capture.MONITORINFO(cbSize=c.sizeof(capture.MONITORINFO))
                 if hmon and capture.get_monitor_info(hmon, c.byref(info)):
+                    box = info.rcWork if work_area else info.rcMonitor
+                    if box.right > box.left and box.bottom > box.top:
+                        return box.left, box.top, box.right - box.left, box.bottom - box.top
                     mon = info.rcMonitor
                     if mon.right > mon.left and mon.bottom > mon.top:
                         return mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top
@@ -566,7 +674,11 @@ class FloatingController:
         h_val = min(600, max(160, cfg["h"] or 600))
         if client:
             screen = self.screen_bounds(rect=client)
-            rect = clamp_rect((*relative_to_screen((cfg["x"], cfg["y"]), screen), w_val, h_val), screen)
+            work = monitor_work_area(hwnd)
+            if work and client == screen:
+                work = None  # 全屏游戏覆盖整屏时允许贴底边放置
+            raw = (*relative_to_screen((cfg["x"], cfg["y"]), screen), w_val, h_val)
+            rect = clamp_rect(raw, screen, work) or clamp_rect(raw, screen)
             if roi and previous_client and previous_client[2:] == client[2:]:
                 roi = (roi[0] + client[0] - previous_client[0],
                        roi[1] + client[1] - previous_client[1], *roi[2:])
@@ -586,7 +698,7 @@ class FloatingController:
                                   self.master.winfo_width(), self.master.winfo_height())
             except tk.TclError:
                 pass
-        bounds = self.screen_bounds(rect=probe_rect)
+        bounds = self.screen_bounds(rect=probe_rect, work_area=True)
         if dx is None:
             dx = bounds[0] + max(0, bounds[2] - w_val)
         if dy is None:
@@ -648,7 +760,7 @@ class FloatingController:
             self.last_input = now
         x0, y0, rx0, ry0, width, height, edges = self.drag
         dx, dy = point.x - x0, point.y - y0
-        bounds = self.screen_bounds(point=(point.x, point.y))
+        bounds = self.screen_bounds(point=(point.x, point.y), work_area=not self.client)
         if any(edges):
             rect = resize_rect_edges((rx0, ry0, width, height), edges, dx, dy, bounds=bounds)
         else:

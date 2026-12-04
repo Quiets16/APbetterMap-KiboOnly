@@ -29,13 +29,14 @@ class ToolbarTests(unittest.TestCase):
                     window = ui.MapWindow(root, {"region": "auto", "zoom": 1, "geometry": "1200x800+0+0",
                                                  "hz": 5}, Worker(), lambda *a, **k: None, None)
                 self.assertFalse(hasattr(window, "region_picker"))
+                self.assertIs(window.chip.master, window.status_row)
                 top = window.sidebar_button.master
                 for width in (1200, 700, 400):  # 宽窗口一行、窄窗口多行都要检查
                     top.event_generate("<Configure>", width=width, height=40)
                     root.update_idletasks()
                     order = [str(w) for w in top.winfo_children()]  # 堆叠顺序：靠后的在上层
-                    for widget in (window.sidebar_button, window.follow_button,
-                                   window.tools, window.chip, window.win_controls):
+                    for widget in (window.sidebar_button, window.sweep_button, window.follow_button,
+                                   window.tools, window.win_controls):
                         container = widget.winfo_manager() and widget.pack_info()["in"]
                         self.assertGreater(order.index(str(widget)), order.index(str(container)),
                                            f"{widget} 被 {container} 盖住了（宽度 {width}）")

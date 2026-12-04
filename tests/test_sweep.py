@@ -164,6 +164,39 @@ class SweepRecordingTests(unittest.TestCase):
         st_origin = tracker.stats("xysg", points, origin=(3900, 3900))
         self.assertEqual([p.id for p in st_origin["uncovered"]], ["k2", "b2"])
 
+    def test_pause_switch_preferences_and_region_undo_clear(self):
+        day1 = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        day2 = datetime(2026, 12, 3, 5, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(day1))
+        self.assertTrue(tracker.pause_switch_on_hold)
+        self.assertEqual(tracker.switch_hold_keys(), ("space", "ctrl"))
+        self.assertTrue(tracker.set_pause_switch_on_hold(False))
+        self.assertEqual(tracker.switch_hold_keys(), ())
+        self.assertTrue(tracker.set_pause_switch_on_hold(True))
+        self.assertEqual(tracker.switch_hold_keys(), ("space", "ctrl"))
+
+        # Record strokes in two regions, clear one, undo restores only that region.
+        tracker.record("xysg", 1000, 1000, now=day1, mono=1.0)
+        tracker.record("fls", 2000, 2000, now=day1, mono=2.0)
+        self.assertFalse(tracker.can_undo_clear("xysg"))
+        self.assertTrue(tracker.clear("xysg"))
+        self.assertNotIn("xysg", tracker.strokes)
+        self.assertIn("fls", tracker.strokes)
+        self.assertTrue(tracker.can_undo_clear("xysg"))
+        self.assertFalse(tracker.can_undo_clear("fls"))
+        self.assertTrue(tracker.undo_clear("xysg"))
+        self.assertTrue(tracker.is_covered("xysg", 1000, 1000))
+        self.assertFalse(tracker.can_undo_clear("xysg"))
+
+        # Day rollover clears undo history while preserving pause_switch_on_hold / pause_switch_keys.
+        tracker.clear("xysg")
+        self.assertTrue(tracker.can_undo_clear("xysg"))
+        tracker.set_pause_switch_on_hold(False)
+        self.assertTrue(tracker.ensure_fresh_day(now=day2))
+        self.assertFalse(tracker.can_undo_clear("xysg"))
+        self.assertFalse(tracker.pause_switch_on_hold)
+        self.assertEqual(tracker.pause_switch_keys, ["space", "ctrl"])
+
 
 class SweepPersistenceAndRenderTests(unittest.TestCase):
     def test_store_sanitizes_and_excludes_from_export(self):

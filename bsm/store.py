@@ -45,6 +45,8 @@ def sweep_defaults():
         "auto_switch": False,
         "switch_interval": 2.8,
         "switch_keys": ["1", "2", "3"],
+        "pause_switch_on_hold": True,
+        "pause_switch_keys": ["space", "ctrl"],
         "auto_sprint": False,
         "day": "",
         "strokes": {},
@@ -53,13 +55,19 @@ def sweep_defaults():
     }
 
 
+SIDEBAR_WIDTH_DEFAULT = 324
+SIDEBAR_WIDTH_MIN = 260
+SIDEBAR_WIDTH_MAX = 480
+
+
 def defaults():
-    return {"collapsed": False, "theme": "dark",
+    return {"collapsed": False, "theme": "system", "sidebar_width": SIDEBAR_WIDTH_DEFAULT,
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             "sweep": sweep_defaults(),
-            "routes": route_defaults()}
+            "routes": route_defaults(),
+            "target_window": None}
 
 
 def _number(value):
@@ -71,12 +79,20 @@ def _clean_sweep(raw):
     result = sweep_defaults()
     if not isinstance(raw, dict):
         return result
-    for key in ("enabled", "visible", "keep_swept_pins", "catch_screenshot", "auto_switch", "auto_sprint"):
+    for key in ("enabled", "visible", "keep_swept_pins", "catch_screenshot", "auto_switch",
+                "auto_sprint", "pause_switch_on_hold"):
         if isinstance(raw.get(key), bool):
             result[key] = raw[key]
     interval = raw.get("switch_interval")
     if _number(interval):
         result["switch_interval"] = round(min(15.0, max(1.0, float(interval))), 1)
+    hold_keys = raw.get("pause_switch_keys")
+    if isinstance(hold_keys, list):
+        kept_hold = []
+        for k in hold_keys:
+            if isinstance(k, str) and k in ("space", "ctrl", "shift", "alt", "tab") and k not in kept_hold:
+                kept_hold.append(k)
+        result["pause_switch_keys"] = kept_hold
     keys = raw.get("switch_keys")
     if isinstance(keys, list):
         kept_keys = []
@@ -190,8 +206,11 @@ def sanitize(raw):
         return data
     if isinstance(raw.get("collapsed"), bool):
         data["collapsed"] = raw["collapsed"]
-    if raw.get("theme") in ("dark", "light"):
+    if raw.get("theme") in ("system", "dark", "light"):
         data["theme"] = raw["theme"]
+    sw = raw.get("sidebar_width")
+    if _number(sw):
+        data["sidebar_width"] = int(round(min(SIDEBAR_WIDTH_MAX, max(SIDEBAR_WIDTH_MIN, float(sw)))))
     lan = raw.get("lan")
     if isinstance(lan, dict):
         if isinstance(lan.get("enabled"), bool):
@@ -235,6 +254,19 @@ def sanitize(raw):
                                        if isinstance(region, str) and _number(value)}
     data["sweep"] = _clean_sweep(raw.get("sweep"))
     data["routes"] = clean_route_state(raw.get("routes"))
+    tw = raw.get("target_window")
+    if isinstance(tw, dict):
+        exe_stem = tw.get("exe_stem")
+        cls = tw.get("class")
+        title = tw.get("title", "")
+        if (isinstance(exe_stem, str) and exe_stem.strip()
+                and isinstance(cls, str) and cls.strip()
+                and isinstance(title, str)):
+            data["target_window"] = {
+                "exe_stem": exe_stem.strip()[:120],
+                "class": cls.strip()[:120],
+                "title": title.strip()[:200],
+            }
     return data
 
 

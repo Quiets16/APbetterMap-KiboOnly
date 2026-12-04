@@ -2,8 +2,6 @@
 from functools import lru_cache
 import math
 
-import cv2
-import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from .mapdata import RESOURCES, ROOT, SIZE
@@ -15,12 +13,17 @@ SPECIAL_KIBO_BASE_SIZE = 26
 # Fit world X/Z against map lng/(8192-lat), excluding spawners.
 # RMS residuals: 1.06e-5 m for xysg and 1.23e-5 m for fls.
 METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
-_EDGE_KERNEL = np.ones((3, 3), np.uint8)
+_EDGE_KERNEL = None
 
 
 def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, map_bottom,
                         theme_name="dark", uncovered=()):
     """把扫图 100 米覆盖掩膜（以及全图缩放下未覆盖的奇波/首领提示点）合成为底图 BGR。"""
+    global _EDGE_KERNEL
+    import cv2
+    import numpy as np
+    if _EDGE_KERNEL is None:
+        _EDGE_KERNEL = np.ones((3, 3), np.uint8)
     out_h, out_w = scaled_bgr.shape[:2]
     span_x = map_right - map_left
     span_y = map_bottom - map_top
@@ -83,6 +86,8 @@ def composite_routes_bgr(scaled_bgr, routes, map_left, map_top, map_right, map_b
     """在视口底图 BGR 上叠加矢量扫图路线（深色描边、方向箭头、起点编号与终点环）。"""
     if not routes:
         return scaled_bgr
+    import cv2
+    import numpy as np
     out_h, out_w = scaled_bgr.shape[:2]
     span_x = map_right - map_left
     span_y = map_bottom - map_top
@@ -181,6 +186,7 @@ def composite_routes_bgr(scaled_bgr, routes, map_left, map_top, map_right, map_b
 
 def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=(),
                    routes=(), highlight_route_id=None):
+    import cv2
     factor = 8 if zoom <= .125 else 2
     if zoom >= .75 and hasattr(data, "original_crop"):
         factor = 1
@@ -378,24 +384,335 @@ def location_pin_icon(size=20, color="#E8ECF3"):
     return image.resize((round(size * 0.78), int(size)), Image.Resampling.LANCZOS)
 
 
-@lru_cache(maxsize=16)
-def phone_icon(size=18, color="#E8ECF3"):
-    """绘制顶栏「手机同步」单色极简手机图标。"""
+@lru_cache(maxsize=64)
+def phone_icon(size=18, color="#F2F2F2"):
+    """重新绘制 Win11 Fluent 极简智能手机图标（均衡比例、利落圆角与听筒/底条）。"""
+    s = max(12, int(size))
     k = 8
-    h = max(12, int(size)) * k
-    w = round(h * 0.68)
+    h = s * k
+    w = max(8, round(s * 0.66)) * k
     image = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    stroke = max(1.3, size * 0.085) * k
-    pad = stroke * 0.7
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((pad, pad, w - pad, h - pad), radius=round(w * 0.22),
-                           outline=color, width=round(stroke))
+    stroke = max(2, round(max(1.3, s * 0.088) * k))
+    pad_x = stroke * 0.75
+    pad_y = stroke * 0.65
+    rad = round(w * 0.22)
+    # 圆润机身外框
+    draw.rounded_rectangle((pad_x, pad_y, w - pad_x, h - pad_y), radius=rad,
+                           outline=color, width=stroke)
     cx = w / 2.0
-    sw = max(2, round(stroke * 0.85))
-    top_y = pad + stroke * 1.9
-    sp_w = w * 0.18
-    draw.line((cx - sp_w, top_y, cx + sp_w, top_y), fill=color, width=sw)
-    bot_y = h - pad - stroke * 1.9
-    bar_w = w * 0.20
-    draw.line((cx - bar_w, bot_y, cx + bar_w, bot_y), fill=color, width=sw)
-    return image.resize((round(size * 0.68), int(size)), Image.Resampling.LANCZOS)
+    # 顶部细听筒/灵动条
+    top_y = pad_y + h * 0.145
+    ear_hw = w * 0.13
+    ear_w = max(2, round(stroke * 0.8))
+    _draw_round_segment(draw, (cx - ear_hw, top_y), (cx + ear_hw, top_y), ear_w, color)
+    # 底部手势横条
+    bot_y = h - pad_y - h * 0.13
+    bar_hw = w * 0.17
+    _draw_round_segment(draw, (cx - bar_hw, bot_y), (cx + bar_hw, bot_y), ear_w, color)
+    return image.resize((max(8, round(s * 0.66)), s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=16)
+def camera_icon(size=15, color="#E8ECF3"):
+    """绘制扫图页「查看截图」单色极简相机图标（避免 Windows Tk 渲染 emoji 触发字体回退卡顿）。"""
+    k = 6
+    h = max(12, int(size)) * k
+    w = round(h * 1.25)
+    image = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    stroke = max(1.3, size * 0.10) * k
+    sw = max(2, round(stroke))
+    pad = stroke * 0.8
+    body_top = pad + h * 0.18
+    body_bot = h - pad
+    draw.rounded_rectangle((pad, body_top, w - pad, body_bot), radius=round(h * 0.16),
+                           outline=color, width=sw)
+    # 顶部取景器凸起
+    bump = [
+        (w * 0.30, body_top),
+        (w * 0.38, pad + h * 0.04),
+        (w * 0.62, pad + h * 0.04),
+        (w * 0.70, body_top),
+    ]
+    draw.line(bump, fill=color, width=sw, joint="curve")
+    # 镜头圆环
+    cx = w / 2.0
+    cy = (body_top + body_bot) / 2.0
+    r = (body_bot - body_top) * 0.27
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=sw)
+    return image.resize((round(size * 1.25), int(size)), Image.Resampling.LANCZOS)
+
+
+def _draw_round_segment(draw, p1, p2, width, color):
+    draw.line((p1, p2), fill=color, width=width)
+    r = width / 2.0
+    for x, y in (p1, p2):
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+
+
+@lru_cache(maxsize=64)
+def hud_minus_icon(size=14, color="#F3F3F3"):
+    """Fluent 线性缩小减号图标。"""
+    s = max(10, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.4, s * 0.115) * k))
+    pad = n * 0.20
+    mid = n / 2.0
+    _draw_round_segment(draw, (pad, mid), (n - pad, mid), w, color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def hud_plus_icon(size=14, color="#F3F3F3"):
+    """Fluent 线性放大加号图标。"""
+    s = max(10, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.4, s * 0.115) * k))
+    pad = n * 0.20
+    mid = n / 2.0
+    _draw_round_segment(draw, (pad, mid), (n - pad, mid), w, color)
+    _draw_round_segment(draw, (mid, pad), (mid, n - pad), w, color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def hud_move_icon(size=14, color="#F3F3F3"):
+    """重绘高分屏四向移动十字箭头图标（替代字体回退的 ✥）。"""
+    s = max(10, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    mid = n / 2.0
+    w = max(2, round(max(1.3, s * 0.105) * k))
+    tip = n * 0.08
+    head_len = n * 0.21
+    head_half = n * 0.155
+    shaft_start = tip + head_len * 0.65
+    # 中心正交十字主干
+    draw.line(((shaft_start, mid), (n - shaft_start, mid)), fill=color, width=w)
+    draw.line(((mid, shaft_start), (mid, n - shaft_start)), fill=color, width=w)
+    # 上/下/左/右四个锐利对称实心箭头
+    draw.polygon([(mid, tip), (mid - head_half, tip + head_len), (mid + head_half, tip + head_len)], fill=color)
+    draw.polygon([(mid, n - tip), (mid - head_half, n - tip - head_len), (mid + head_half, n - tip - head_len)], fill=color)
+    draw.polygon([(tip, mid), (tip + head_len, mid - head_half), (tip + head_len, mid + head_half)], fill=color)
+    draw.polygon([(n - tip, mid), (n - tip - head_len, mid - head_half), (n - tip - head_len, mid + head_half)], fill=color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def hud_check_icon(size=14, color="#F3F3F3"):
+    """Fluent 线性勾选图标（小窗编辑态锁定确认）。"""
+    s = max(10, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.5, s * 0.125) * k))
+    p1 = (n * 0.17, n * 0.53)
+    p2 = (n * 0.41, n * 0.76)
+    p3 = (n * 0.84, n * 0.26)
+    _draw_round_segment(draw, p1, p2, w, color)
+    _draw_round_segment(draw, p2, p3, w, color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def hud_expand_icon(size=14, color="#F3F3F3"):
+    """Fluent 斜向展开双箭头图标（替代 ⤢）。"""
+    s = max(10, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.105) * k))
+    pad = n * 0.15
+    arm = n * 0.30
+    tr = (n - pad, pad)
+    bl = (pad, n - pad)
+    # 斜向对角主杆
+    _draw_round_segment(draw, bl, tr, w, color)
+    # 右上拐角折线箭头
+    _draw_round_segment(draw, (tr[0] - arm, tr[1]), tr, w, color)
+    _draw_round_segment(draw, tr, (tr[0], tr[1] + arm), w, color)
+    # 左下拐角折线箭头
+    _draw_round_segment(draw, (bl[0] + arm, bl[1]), bl, w, color)
+    _draw_round_segment(draw, bl, (bl[0], bl[1] - arm), w, color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def compact_window_icon(size=16, color="#F3F3F3"):
+    """Fluent 画中画/收起为悬浮小窗图标（替代 ↗）。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.095) * k))
+    pad = n * 0.12
+    draw.rounded_rectangle((pad, pad * 1.25, n - pad, n - pad * 1.25),
+                           radius=round(n * 0.14), outline=color, width=w)
+    # 右上角悬浮小窗实心方块
+    draw.rounded_rectangle((n * 0.52, pad * 1.25 + w * 1.5, n - pad - w * 1.5, n * 0.52),
+                           radius=round(n * 0.07), fill=color)
+    # 左下指向右上的小箭头
+    p1 = (n * 0.27, n * 0.72)
+    p2 = (n * 0.46, n * 0.53)
+    _draw_round_segment(draw, p1, p2, max(2, round(w * 0.85)), color)
+    _draw_round_segment(draw, (p2[0] - n * 0.12, p2[1]), p2, max(2, round(w * 0.85)), color)
+    _draw_round_segment(draw, p2, (p2[0], p2[1] + n * 0.12), max(2, round(w * 0.85)), color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def menu_icon(size=16, color="#F2F2F2"):
+    """Fluent 三横线菜单图标（侧栏展开/收起按钮）。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.35, s * 0.095) * k))
+    pad = n * 0.15
+    for frac in (0.27, 0.50, 0.73):
+        y = n * frac
+        _draw_round_segment(draw, (pad, y), (n - pad, y), w, color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def sidebar_icon(size=16, color="#F3F3F3", collapsed=False):
+    """Fluent 导航侧栏开关图标。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.095) * k))
+    pad = n * 0.12
+    top, bot = pad * 1.2, n - pad * 1.2
+    draw.rounded_rectangle((pad, top, n - pad, bot), radius=round(n * 0.14), outline=color, width=w)
+    div_x = n * 0.37
+    draw.line(((div_x, top + w * 0.5), (div_x, bot - w * 0.5)), fill=color, width=w)
+    if not collapsed:
+        bar_pad = w * 1.4
+        draw.rounded_rectangle((pad + bar_pad, top + bar_pad, div_x - w * 0.9, bot - bar_pad),
+                               radius=round(n * 0.05), fill=color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def theme_icon(size=16, color="#F3F3F3", dark=True):
+    """Fluent 深浅主题线性图标（深色时画太阳，浅色时画弯月）。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.095) * k))
+    mid = n / 2.0
+    if dark:
+        r = n * 0.19
+        draw.ellipse((mid - r, mid - r, mid + r, mid + r), outline=color, width=w)
+        r_in, r_out = n * 0.31, n * 0.41
+        for i in range(8):
+            ang = i * math.pi / 4.0
+            p1 = (mid + r_in * math.cos(ang), mid + r_in * math.sin(ang))
+            p2 = (mid + r_out * math.cos(ang), mid + r_out * math.sin(ang))
+            _draw_round_segment(draw, p1, p2, w, color)
+    else:
+        mask = Image.new("L", (n, n), 0)
+        md = ImageDraw.Draw(mask)
+        r = n * 0.36
+        md.ellipse((mid - r, mid - r, mid + r, mid + r), fill=255)
+        cut_x, cut_y, cut_r = mid + n * 0.17, mid - n * 0.14, n * 0.31
+        md.ellipse((cut_x - cut_r, cut_y - cut_r, cut_x + cut_r, cut_y + cut_r), fill=0)
+        solid = Image.new("RGBA", (n, n), color)
+        image.paste(solid, (0, 0), mask)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def help_icon(size=16, color="#F3F3F3"):
+    """Fluent 帮助圆环问号图标。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.092) * k))
+    pad = n * 0.11
+    draw.ellipse((pad, pad, n - pad, n - pad), outline=color, width=w)
+    # 问号上半圆弧 + 竖颈
+    arc_box = (n * 0.36, n * 0.25, n * 0.64, n * 0.51)
+    draw.arc(arc_box, start=200, end=30, fill=color, width=w)
+    _draw_round_segment(draw, (n * 0.62, n * 0.44), (n * 0.50, n * 0.55), w, color)
+    _draw_round_segment(draw, (n * 0.50, n * 0.55), (n * 0.50, n * 0.61), w, color)
+    dr = w * 0.65
+    draw.ellipse((n * 0.50 - dr, n * 0.72 - dr, n * 0.50 + dr, n * 0.72 + dr), fill=color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def sweep_icon(size=16, color="#F3F3F3"):
+    """Fluent 扫图雷达同心环图标（替代 ◎）。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.092) * k))
+    mid = n / 2.0
+    r1 = n * 0.38
+    draw.ellipse((mid - r1, mid - r1, mid + r1, mid + r1), outline=color, width=w)
+    r2 = n * 0.21
+    draw.arc((mid - r2, mid - r2, mid + r2, mid + r2), start=220, end=50, fill=color, width=w)
+    dr = n * 0.075
+    draw.ellipse((mid - dr, mid - dr, mid + dr, mid + dr), fill=color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def follow_icon(size=16, color="#F3F3F3", active=True):
+    """Fluent 居中跟随靶心图标（替代 ◉ / ○）。"""
+    s = max(12, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.092) * k))
+    mid = n / 2.0
+    r = n * 0.26
+    draw.ellipse((mid - r, mid - r, mid + r, mid + r), outline=color, width=w)
+    t_in, t_out = n * 0.31, n * 0.43
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        _draw_round_segment(draw, (mid + dx * t_in, mid + dy * t_in),
+                            (mid + dx * t_out, mid + dy * t_out), w, color)
+    if active:
+        dr = n * 0.11
+        draw.ellipse((mid - dr, mid - dr, mid + dr, mid + dr), fill=color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=64)
+def search_icon(size=14, color="#A6A6A6"):
+    """Fluent 放大镜搜索线性图标。"""
+    s = max(10, int(size))
+    k = 8
+    n = s * k
+    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w = max(2, round(max(1.3, s * 0.10) * k))
+    cx, cy, r = n * 0.43, n * 0.43, n * 0.27
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=w)
+    d = r * 0.72
+    _draw_round_segment(draw, (cx + d, cy + d), (n * 0.85, n * 0.85), w, color)
+    return image.resize((s, s), Image.Resampling.LANCZOS)

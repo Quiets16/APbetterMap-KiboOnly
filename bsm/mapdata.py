@@ -13,11 +13,6 @@ import time
 from zipfile import BadZipFile, ZipFile
 import zlib
 
-import cv2
-import numpy as np
-
-from .imageio import atomic_write, imread_any as read_image, imwrite_any
-
 # 可写数据目录：源码运行时是项目根目录；打包成 exe 后是 exe 所在目录（设置、缓存、用户数据都放这里）。
 ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
         else Path(__file__).resolve().parents[1])
@@ -25,6 +20,22 @@ ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
 RESOURCES = Path(getattr(sys, "_MEIPASS", ROOT))
 REGIONS = {"xysg": "新芽山谷", "fls": "弗利斯城邦", "xll": "夏露露村"}
 SIZE = 8192
+FOG_STATE = "未探索区域"
+
+
+def read_image(path, mode=None):
+    from .imageio import imread_any
+    return imread_any(path) if mode is None else imread_any(path, mode)
+
+
+def atomic_write(path, content):
+    from .imageio import atomic_write as _atomic_write
+    return _atomic_write(path, content)
+
+
+def imwrite_any(path, image, params=()):
+    from .imageio import imwrite_any as _imwrite_any
+    return _imwrite_any(path, image, params)
 # 这些区域的底图来自 B站 Wiki 瓦片（z7，8192² 画布）。
 TILE_REGIONS = ("xysg", "fls")
 # 这些区域只有一张整图（来自星原档案室 promilia.wiki），放在 8192 画布正中，切成同规格瓦片复用整套流程。
@@ -46,6 +57,8 @@ def tile_pixel(x, y, px=0, py=0):
 def _decode_tile_bytes(data, source):
     if not data:
         raise OSError(f"无法解码地图瓦片或尺寸不符：{source}")
+    import cv2
+    import numpy as np
     encoded = np.frombuffer(data, np.uint8)
     image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
     if image is None or image.shape != (256, 256, 3) or image.dtype != np.uint8:
@@ -116,6 +129,7 @@ def read_tile(path):
 
 @lru_cache(maxsize=64)
 def _read_tile(path):
+    import numpy as np
     image = read_image(path)
     if image is None or image.shape != (256, 256, 3) or image.dtype != np.uint8:
         raise OSError(f"无法解码地图瓦片或尺寸不符：{path}")
@@ -134,7 +148,7 @@ def clear_tiles():
         _PACK_CACHE.clear()
 
 
-def _tile_entries(root, region):
+def _tile_entries(root, region, failures=None):
     directory = root / "tiles" / region
     result = []
     try:
@@ -146,18 +160,38 @@ def _tile_entries(root, region):
         for entry in sorted(entries, key=lambda entry: entry.name):
             path = directory / entry.name
             ext = path.suffix.lower()
-            if ext not in (".png", ".webp") or not entry.is_file():
+            if ext not in (".png", ".webp"):
                 continue
             try:
                 x, y = map(int, path.stem.split("_"))
             except ValueError:
                 continue
             if -16 <= x < 16 and -16 <= y < 16:
-                # 同一坐标优先保留 .png（开发/测试兼容性），否则 .webp
-                if (x, y) not in by_coord or ext == ".png":
-                    by_coord[(x, y)] = (x, y, path, entry.stat())
+                for attempt in range(2):
+                    try:
+                        if entry.is_file():
+                            # 同一坐标优先保留 .png（开发/测试兼容性），否则 .webp
+                            if (x, y) not in by_coord or ext == ".png":
+                                by_coord[(x, y)] = (x, y, path, entry.stat())
+                        break
+                    except OSError:
+                        if attempt == 1 and failures is not None:
+                            failures.append(path)
         result = [by_coord[k] for k in sorted(by_coord)]
     return result
+
+
+def read_build_tile(path):
+    """构建缓存时容忍杀软瞬时占锁，失败重试一次。"""
+    import cv2
+    for _ in range(2):
+        try:
+            tile = read_image(path)
+        except (OSError, cv2.error):
+            continue
+        if tile is not None and tile.shape == (256, 256, 3):
+            return tile
+    return None
 
 
 def _list_pack_entries(archive):
@@ -193,8 +227,8 @@ def _pack_signature(pack_path, st):
     return json.dumps([pack_path.name, st.st_size, zlib.crc32(manifest)]).encode("utf-8")
 
 
-def _tile_source(root, region):
-    tiles = _tile_entries(root, region)
+def _tile_source(root, region, failures=None):
+    tiles = _tile_entries(root, region, failures)
     if tiles:
         return "dir", tiles
     pack = root / "tiles" / f"{region}.zip"
@@ -244,6 +278,8 @@ def ensure_native_tiles(root=ROOT / "maps", regions=None):
                and _is_valid_png_tile_header(n) for n in names):
             continue
         (root / "cache" / f"{region}.json").unlink(missing_ok=True)
+        import cv2
+        import numpy as np
         image = read_image(source, cv2.IMREAD_UNCHANGED)
         if (image is None or image.shape[:2] != (size, size) or image.dtype != np.uint8
                 or (image.ndim != 2 and image.shape[2] not in (3, 4))):
@@ -292,18 +328,21 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
     cache = root / "cache"
     available = []
     for region in regions:
-        kind, source = _tile_source(root, region)
+        failures = []
+        kind, source = _tile_source(root, region, failures)
+        stamp = cache / f"{region}.json"
         if kind is None:
+            if failures:
+                stamp.unlink(missing_ok=True)
             continue
         if kind == "pack":
             st = source.stat()
             signature = _pack_signature(source, st)
         else:
             signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in source]).encode("utf-8")
-        stamp = cache / f"{region}.json"
         current = _read_stamp(stamp)
         # 读不了标记文件但缓存图都在：先用现有缓存（下次启动再核对），别重建时又撞上同一个锁。
-        if ((current == signature or current is LOCKED)
+        if (not failures and (current == signature or current is LOCKED)
                 and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
             if current is LOCKED:
                 logging.warning("地图缓存标记暂时读不了，先用现有缓存：%s", region)
@@ -317,10 +356,12 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
         except OSError as error:
             raise OSError(f"无法创建地图缓存目录 {cache}（{error}）") from error
         stamp.unlink(missing_ok=True)
+        import cv2
+        import numpy as np
         canvases = {f: np.zeros((SIZE // f, SIZE // f, 3), np.uint8) for f in LEVELS}
         coverages = {f: np.zeros((SIZE // f, SIZE // f), np.uint8) for f in LEVELS}
         any_valid = False
-        complete = True
+        complete = not failures
         if kind == "pack":
             try:
                 with ZipFile(source, "r") as archive:
@@ -348,7 +389,7 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
             tile_count = len(source)
             with ThreadPoolExecutor(max_workers=4) as pool:
                 for batch in batched(source, 64):
-                    images = pool.map(read_image, (path for _, _, path, _ in batch))
+                    images = pool.map(read_build_tile, (path for _, _, path, _ in batch))
                     for (x, y, _, _), tile in zip(batch, images):
                         if tile is None or tile.shape != (256, 256, 3):
                             complete = False
@@ -393,6 +434,7 @@ class _CroppedCanvas:
         self.shape = (side, side, 3)
 
     def __getitem__(self, key):
+        import numpy as np
         ys, xs = key
         side = self.shape[0]
         y1, y2, _ = ys.indices(side)
@@ -462,6 +504,8 @@ class MapData:
             self._levels[factor] = self._read_level_arrays(factor)
 
     def _read_level_arrays(self, factor):
+        import cv2
+        import numpy as np
         image, mask = cache_paths(self.cache, self.region, factor)
         size = SIZE // factor
         bgr = read_image(image, cv2.IMREAD_UNCHANGED)
@@ -522,6 +566,7 @@ class MapData:
         return level
 
     def get_level_features(self, factor, kind):
+        import cv2
         bgr, cov, x, y = self._get_level(factor)
         if kind == "color":
             return bgr, cov, x, y
@@ -555,6 +600,8 @@ class MapData:
         return self.original_crop(0, 0, SIZE, SIZE)
 
     def original_crop(self, left, top, right, bottom):
+        import cv2
+        import numpy as np
         crop = np.empty((bottom-top, right-left, 3), np.uint8)
         pack = getattr(self, "tile_pack", None)
         has_pack = pack is not None and pack.is_file()

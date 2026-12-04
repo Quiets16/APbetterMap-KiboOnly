@@ -96,6 +96,7 @@ class UISmokeTests(unittest.TestCase):
         stack.enter_context(patch.object(overlay.HudHandle, "show_at"))
         stack.enter_context(patch.object(overlay.HudHandle, "hide"))
         stack.enter_context(patch.object(ui, "is_process_admin", return_value=False))
+        stack.enter_context(patch("bsm.theme.detect_windows_theme", return_value="dark"))
         stack.callback(set_palette, C.name)
         stack.callback(widgets.set_scale, widgets.SCALE)
         self.root = tk.Tk()
@@ -185,13 +186,17 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(hasattr(w, "detail_card"))
         self.assertFalse(hasattr(w, "center_button"))
         top = w.topbar
-        self.assertTrue(self.pills(top, "◎ 扫图"))
-        self.assertTrue(self.pills(top, "↗"))
+        self.assertFalse(w.root.overrideredirect())
+        self.assertFalse(hasattr(w, "min_button"))
+        self.assertFalse(hasattr(w, "close_button"))
+        self.assertTrue(self.pills(top, "扫图"))
+        self.assertIsNotNone(w.compact_button.icon_image)
         self.assertIs(w.lan_button.master, w.tools)
         self.assertIsNotNone(w.lan_button.icon_image)
         self.assertIsNotNone(w.recenter_button.icon_image)
-        self.assertTrue(self.pills(top, "?"))
-        self.assertTrue(self.pills(top, "☀"))
+        self.assertIsNotNone(w.help_button.icon_image)
+        self.assertIsNotNone(w.theme_button.icon_image)
+        self.assertIs(w.chip.master, w.status_row)
         self.assertFalse(self.pills(w.settings_tab, "📱 开启手机同步"))
         self.assertFalse(self.pills(w.settings_tab, "☀ 切换到浅色"))
 
@@ -202,33 +207,22 @@ class UISmokeTests(unittest.TestCase):
         default_h = int(re.match(r"\d+x(\d+)", w.expanded_geometry).group(1))
         self.assertGreaterEqual(default_h, needed_h)
 
-        # 全方向边缘调整大小（8 个方向与光标映射）
-        w.root.geometry("980x760+100+100")
+        # 侧栏分割线可拖动调宽并按上下限钳位持久化
+        w.root.geometry("1020x760+100+100")
         w.root.update_idletasks()
-        bx, by = w.root.winfo_rootx(), w.root.winfo_rooty()
-        bw, bh = w.root.winfo_width(), w.root.winfo_height()
-        for dx, dy, expected_dirs, expected_cursor in (
-            (1, bh // 2, (True, False, False, False), "size_we"),
-            (bw - 1, bh // 2, (False, True, False, False), "size_we"),
-            (bw // 2, 1, (False, False, True, False), "size_ns"),
-            (bw // 2, bh - 1, (False, False, False, True), "size_ns"),
-            (1, 1, (True, False, True, False), "size_nw_se"),
-            (bw - 1, 1, (False, True, True, False), "size_ne_sw"),
-            (1, bh - 1, (True, False, False, True), "size_ne_sw"),
-            (bw - 1, bh - 1, (False, True, False, True), "size_nw_se"),
-        ):
-            dirs = w._edge_dirs(bx + dx, by + dy, w.root)
-            self.assertEqual(dirs, expected_dirs)
-            self.assertEqual(w._edge_cursor(dirs), expected_cursor)
-        self.assertEqual(w._edge_press(SimpleNamespace(x_root=bx + 1, y_root=by + 1, widget=w.root)), "break")
-        self.assertEqual(w._edge_drag(SimpleNamespace(x_root=bx - 19, y_root=by - 29, widget=w.root)), "break")
-        self.assertEqual(w.expanded_geometry, f"{bw + 20}x{bh + 30}+{w.root.winfo_x() - 20}+{w.root.winfo_y() - 30}")
-        self.assertEqual(w._edge_release(SimpleNamespace(x_root=bx + 40, y_root=by + 40, widget=w.root)), "break")
-        self.assertIsNone(w._win_resize)
+        w._start_sidebar_resize(SimpleNamespace(x_root=324))
+        w._drag_sidebar_resize(SimpleNamespace(x_root=404))
+        w._end_sidebar_resize(None)
+        self.assertGreaterEqual(w.sidebar_width, 324)
+        self.assertEqual(w.store.data["sidebar_width"], w.sidebar_width)
+        w._apply_sidebar_width(9999)
+        self.assertLessEqual(w.sidebar_width, 480)
+        w._apply_sidebar_width(50)
+        self.assertEqual(w.sidebar_width, 260)
 
         toolbar = (w.sidebar_button, w.sweep_button, w.follow_button,
-                   w.recenter_button.master, w.tools, w.chip, w.win_controls)
-        for width in (480, 1176):
+                   w.recenter_button.master, w.tools, w.win_controls)
+        for width in (320, 1176):
             self.root.geometry(f"{width}x650-30+80")
             self.root.update_idletasks()
             self.dispatch(top, "<Configure>", width=width)
@@ -249,9 +243,9 @@ class UISmokeTests(unittest.TestCase):
         self.assertTrue(w.follow)
         self.assertLess(w.sweep_button.winfo_x(), w.follow_button.winfo_x())
         zoom = w.view_zoom()
-        self.click(top, "+")
+        self.press(w.zoom_in_button)
         self.assertGreater(w.view_zoom(), zoom)
-        self.click(top, "−")
+        self.press(w.zoom_out_button)
         self.assertAlmostEqual(w.view_zoom(), zoom)
 
         # 切换到紧凑小窗态，测试右上角工具条的缩放/移动/展开 4 个按键
@@ -377,12 +371,12 @@ class UISmokeTests(unittest.TestCase):
 
         self.press(w.theme_button)
         self.assertEqual(C.name, "light")
-        self.assertEqual(w.theme_button.label, "☾")
+        self.assertIsNotNone(w.theme_button.icon_image)
         self.assertIn("深色", w.theme_button.tip)
         self.assertEqual(w.settings_body.cget("bg"), C.PANEL)
         self.press(w.theme_button)
         self.assertEqual(C.name, "dark")
-        self.assertEqual(w.theme_button.label, "☀")
+        self.assertIsNotNone(w.theme_button.icon_image)
         self.assertIn("浅色", w.theme_button.tip)
 
         # 顶栏「⤡ 小窗」按钮 tooltip 生命周期
@@ -545,7 +539,7 @@ class UISmokeTests(unittest.TestCase):
 
         # 顶栏「?」使用说明与刷新机制弹窗 + 作者主页与仓库链接跳转
         self.assertEqual(w.root.title(), "蓝原更好的地图 · 一网打尽")
-        self.assertEqual(help_dialog.VERSION, "1.2")
+        self.assertEqual(help_dialog.VERSION, "1.3")
         self.press(w.help_button)
         self.assertIsNotNone(w.help_dialog)
         self.assertTrue(w.help_dialog.winfo_exists())
@@ -589,8 +583,8 @@ class UISmokeTests(unittest.TestCase):
         self.emit(("loading", None))
         self.assertFalse(w.loading_card.winfo_manager())
 
-        # 最小化及热键唤醒恢复
-        self.press(w.min_button)
+        # 最小化及热键唤醒恢复（展开态采用 Windows 原生最小化按钮）
+        w.minimize_window()
         self.assertTrue(w.overlay.minimized)
         w.hotkey.events.put("toggle")
         self.emit()
@@ -694,3 +688,283 @@ class UISmokeTests(unittest.TestCase):
         w.sweep.set_auto_switch(False)
         w.sweep.set_auto_sprint(False)
         self.assertEqual(w._next_poll_ms(False), 200)
+
+    def test_v121_pause_switch_ui_t_dismount_undo_clear_hud_reasons_and_multi_qr(self):
+        w = self.win
+        # 1) Hold-key pause toggle syncs with autoswitch.hold_keys
+        self.assertTrue(w.sweep.pause_switch_on_hold)
+        self.assertEqual(w.autoswitch.hold_keys, (0x20, 0x11))
+        self.press(w.pause_switch_btn)
+        self.assertFalse(w.sweep.pause_switch_on_hold)
+        self.assertEqual(w.autoswitch.hold_keys, ())
+        self.press(w.pause_switch_btn)
+        self.assertTrue(w.sweep.pause_switch_on_hold)
+        self.assertEqual(w.autoswitch.hold_keys, (0x20, 0x11))
+
+        # 2) Clear region + undo clear button
+        self.locate()
+        w.sweep.set_enabled(True)
+        w.sweep.record(REGION, FIX.x, FIX.y, scan_triggered=True)
+        with patch.object(ui.messagebox, "askyesno", return_value=True):
+            self.press(w.sweep_clear_btn)
+        self.assertFalse(w.sweep.strokes.get(REGION))
+        self.assertTrue(w.sweep.can_undo_clear(REGION))
+        self.press(w.sweep_undo_clear_btn)
+        self.assertTrue(w.sweep.strokes.get(REGION))
+
+        # 3) Pressing T immediately clears mount_state and blocks stale queued mounted event
+        from time import perf_counter
+        w.mount_state = MountState(True, True)
+        w.overlay_snapshot = (4242, (0, 0, 1920, 1080), None)
+        w.dismount_watcher.key_reader = lambda vk: vk == 0x54
+        with patch("bsm.sweep_panel.is_window_foreground", return_value=True):
+            w.poll_sweep(perf_counter())
+        self.assertEqual(w.mount_state, MountState(False, False))
+        self.assertTrue(self.worker._dismount_event.is_set())
+        # Queued mounted event arriving inside guard window is dropped
+        w.dismount_watcher.key_reader = lambda vk: False
+        self.emit(("mount_state", MountState(True, True)))
+        self.assertEqual(w.mount_state, MountState(False, False))
+
+        # 4) Teleport > 250m breaks trail; HUD shows specific unlocated reason & capture_hint
+        self.emit(("frame", (w.generation, Fix(REGION, FIX.x + 20, FIX.y, 1.7, .8, .2), "已定位", 4, 5, 90)))
+        self.assertGreaterEqual(len(w.trail), 2)
+        self.emit(("frame", (w.generation, Fix(REGION, FIX.x + 3000, FIX.y, 1.7, .8, .2), "已定位", 4, 5, 90)))
+        self.assertEqual(len(w.trail), 1)
+        self.emit(("frame", (w.generation, None, "未找到游戏", 4, 5, None)))
+        self.assertEqual(w._hud_loc_text(), "未找到游戏")
+        self.emit(("status", "正在校准小地图"))
+        self.assertEqual(w._hud_loc_text(), "正在校准小地图")
+        self.emit(("capture_hint", "全屏画面过暗，请改用无边框窗口"))
+        self.assertEqual(w.capture_hint, "全屏画面过暗，请改用无边框窗口")
+        self.assertIn("全屏画面过暗", w.overlay_notice.get())
+
+        # 5) Multi-URL LAN panel switches QR cleanly
+        urls = ("http://192.168.1.10:8765/?k=abcdefghijkl", "http://10.0.0.2:8765/?k=abcdefghijkl")
+        w.show_lan_links(urls)
+        self.assertEqual(w.lan_qr_url, urls[0])
+        self.assertEqual(len(w._lan_qr_buttons), 2)
+        w.select_lan_qr(urls[1])
+        self.assertEqual(w.lan_qr_url, urls[1])
+        self.assertTrue(w._lan_qr_buttons[urls[1]].on)
+        self.assertFalse(w._lan_qr_buttons[urls[0]].on)
+
+    def test_win11_fluent_hud_mount_bottom_chip_picker_tooltip_and_gallery_recolor(self):
+        w = self.win
+        self.load_point()
+        self.locate()
+
+        # 1) 小窗上方信息：无背景框，扫图未开启时显示「扫图未开启」且不显示骑乘；开启扫图后实时显示骑乘与冲刺状态
+        w.sweep.set_enabled(False)
+        w.mount_state = MountState(True, True)
+        w.overlay.settings["desktop_x"], w.overlay.settings["desktop_y"] = 200, 150
+        with patch.object(overlay.capture, "window_client", return_value=None):
+            w.enter_compact()
+        # 收起小窗时自动重置锚点贴紧右上角
+        self.assertEqual((w.overlay.settings["x"], w.overlay.settings["y"]), (1.0, 0.0))
+        self.assertIsNone(w.overlay.settings["desktop_x"])
+        self.assertIsNone(w.overlay.settings["desktop_y"])
+        w._draw_hud_chrome(420, 420, 1.0)
+        self.assertEqual(w.canvas.itemcget(w.hud_status_bg, "state"), "hidden")
+        self.assertEqual(w.canvas.itemcget(w.hud_keys_bg, "state"), "hidden")
+        self.assertEqual(w.canvas.itemcget(w.hud_hint_bg, "state"), "hidden")
+        off_txt = w.canvas.itemcget(w.hud_status, "text")
+        self.assertIn("扫图未开启", off_txt)
+        self.assertNotIn("骑乘", off_txt)
+        self.assertNotIn("步行", off_txt)
+
+        w.sweep.set_enabled(True)
+        w.mount_state = MountState(True, True)
+        w.hud_chrome_key = None
+        w._draw_hud_chrome(480, 420, 2.0)
+        on_ready_txt = w.canvas.itemcget(w.hud_status, "text")
+        self.assertIn("扫图中", on_ready_txt)
+        self.assertIn("骑乘·冲刺就绪", on_ready_txt)
+
+        w.mount_state = MountState(True, False)
+        w.hud_chrome_key = None
+        w._draw_hud_chrome(480, 420, 2.5)
+        self.assertIn("骑乘·冷却", w.canvas.itemcget(w.hud_status, "text"))
+
+        w.mount_state = MountState(False, False)
+        w.hud_chrome_key = None
+        w._draw_hud_chrome(480, 420, 3.0)
+        self.assertIn("未骑乘", w.canvas.itemcget(w.hud_status, "text"))
+
+        # 窄小窗自动精简骑乘文案避免折行遮挡地图
+        w.mount_state = MountState(True, True)
+        w.hud_chrome_key = None
+        w._draw_hud_chrome(240, 240, 3.5)
+        narrow_txt = w.canvas.itemcget(w.hud_status, "text")
+        self.assertIn("骑乘", narrow_txt)
+        self.assertNotIn("冲刺就绪", narrow_txt)
+        w.enter_expanded()
+
+        # 2) 底部状态栏左侧「未找到游戏」芯片点击弹出选窗 + 搜索过滤 + [推荐]/[当前] 标注
+        self.emit(("frame", (w.generation, None, "未找到游戏", 4, 5, None)))
+        self.assertIn("选择窗口", w.chip._display_text())
+        sample_windows = [
+            (1001, "蓝色星原 - 网易云游戏 - Chrome", "chrome.exe", 1920, 1080),
+            (1002, "记事本", "notepad.exe", 900, 700),
+        ]
+        with patch("bsm.settings_panel.list_candidate_windows", return_value=sample_windows):
+            self.press(w.chip)
+            self.assertIsNotNone(w.target_picker)
+            self.assertEqual(len(w._target_picker_items), 2)
+            self.assertIn("[推荐]", w._target_picker_list.rows[0].label)
+            w._target_picker_query.set("note")
+            self.assertEqual(len(w._target_picker_items), 1)
+            self.assertEqual(w._target_picker_items[0][0], 1002)
+            w._target_picker_query.set("")
+            w._confirm_target_picker(0)
+        self.assertEqual(w.target_window_hwnd, 1001)
+        self.assertEqual(w.chip.manual_tag, "手动")
+        w.reset_target_window()
+        self.assertEqual(w.chip.manual_tag, "")
+
+        # 3) 底部控件 Tooltip 自动向上翻折不被窗口底边裁切
+        tx, ty = widgets.tooltip_coords(10, 725, 140, 26, 180, 28, 1020, 760)
+        self.assertLess(ty, 725)
+        self.assertGreaterEqual(tx, 4)
+
+        # 4) 扫图覆盖进度条 + 截图图库主题热切换
+        self.locate()
+        w.sweep.record(REGION, FIX.x, FIX.y, scan_triggered=True)
+        w.on_sweep_changed(force_list=True)
+        self.assertGreater(w.sweep_boss_bar.ratio, 0.0)
+        w.open_catch_gallery()
+        self.assertIsNotNone(w.catch_gallery)
+        self.press(w.theme_button)
+        self.assertEqual(w.catch_gallery.cget("bg"), C.PANEL)
+        self.press(w.theme_button)
+        w._close_catch_gallery()
+
+        # 5) 手机端同步状态包含扫图与骑乘字段，网页端包含 Fluent 配色与「扫图未开启」
+        self.press(w.lan_button)
+        self.press(w.lan_toggle_button)
+        self.emit()
+        w.lan_published = 0
+        w.mount_state = MountState(True, True)
+        w.poll_lan(100.0)
+        published = w.lan.publish_state.call_args.args[0]
+        self.assertTrue(published["sweep_enabled"])
+        self.assertTrue(published["mounted"])
+        self.assertTrue(published["dash_ready"])
+        html = (Path(__file__).resolve().parents[1] / "bsm/web/index.html").read_text(encoding="utf-8")
+        self.assertIn("扫图未开启", html)
+        self.assertIn("#0067c0", html)
+        self.assertIn("#60cdff", html)
+
+        # 6) 三横线纯图标菜单键 + 收起侧栏时地图自动铺满窗口 + 快捷键录入状态保护
+        self.assertEqual(w.sidebar_button.label, "")
+        self.assertIsNotNone(w.sidebar_button.icon_image)
+        w.fix = None
+        w.preview_zoom = None
+        with patch.object(w.canvas, "winfo_width", return_value=1000), \
+             patch.object(w.canvas, "winfo_height", return_value=600):
+            self.assertFalse(w.store.data["collapsed"])
+            self.assertAlmostEqual(w.view_zoom(), 600 / mapdata.SIZE)
+            w.toggle_sidebar()
+            self.assertTrue(w.store.data["collapsed"])
+            self.assertAlmostEqual(w.view_zoom(), 1000 / mapdata.SIZE)
+            w.toggle_sidebar()
+            self.assertFalse(w.store.data["collapsed"])
+
+        # 快捷键录入时按钮切换为「请按键…」且屏蔽 Alt 系统菜单与 S/F 本地热键
+        hk_btn = w.hotkey_control("hotkey")[0][0]
+        prev_hk = hk_btn.label
+        w.begin_hotkey_capture("hotkey", hk_btn)
+        self.assertTrue(w.overlay.capturing_hotkey)
+        self.assertEqual(hk_btn.label, "请按键…")
+        before_sweep = w.sweep.enabled
+        w.sweep_key(SimpleNamespace(widget=w.root, state=0))
+        self.assertEqual(w.sweep.enabled, before_sweep)
+        w.cancel_hotkey_capture()
+        self.assertFalse(w.overlay.capturing_hotkey)
+        self.assertEqual(hk_btn.label, prev_hk)
+
+        # 7) 自动冲刺右侧不再展示冗余的「未开启」标签；拖拽地图时未覆盖列表不随视图中心变化，按最近定位或区域固定中心排序
+        self.assertFalse(hasattr(w, "mount_state_lbl"))
+        w.show_tab("sweep")
+        w.pois[REGION] = POIIndex([
+            Point("far_edge", "远点", "地区首领", 100, 100),
+            Point("near_center", "中点", "可捕捉奇波", 4120, 4090),
+            Point("near_last", "近点", "可捕捉奇波", 6200, 6200),
+        ])
+        w.fix = None
+        w.last_located_fix = None
+        w.center = (6210, 6210)
+        w.refresh_sweep_list(force=True)
+        self.assertEqual([p.id for p in w.sweep_list.points], ["near_center", "near_last", "far_edge"])
+        w.press(SimpleNamespace(x=200, y=200))
+        with patch.object(w, "set_list") as set_list_mock:
+            w.drag(SimpleNamespace(x=230, y=220))
+            w.refresh_sweep_list(force=False)
+            set_list_mock.assert_not_called()
+        w.release(SimpleNamespace(x=230, y=220))
+        # 松手且视图中心拖到其它区域附近，未覆盖列表顺序与距离依然锚定区域中心
+        self.assertEqual([p.id for p in w.sweep_list.points], ["near_center", "near_last", "far_edge"])
+        # 有同区域最近定位时优先按 last_located_fix 排序；跨区域则回退区域固定中心
+        w.last_located_fix = (REGION, 6190.0, 6190.0)
+        w.center = (120.0, 120.0)
+        w.refresh_sweep_list(force=True)
+        self.assertEqual([p.id for p in w.sweep_list.points], ["near_last", "near_center", "far_edge"])
+        w.last_located_fix = ("xysg", 6190.0, 6190.0)
+        w.refresh_sweep_list(force=True)
+        self.assertEqual([p.id for p in w.sweep_list.points], ["near_center", "near_last", "far_edge"])
+
+        # 8) 星结界面事件立即更新小窗提示并阻止自动切人/自动冲刺（即使当前处于骑乘态）
+        w.sweep.set_enabled(True)
+        w.sweep.set_auto_switch(True)
+        w.sweep.set_auto_sprint(True)
+        w.mount_state = MountState(True, True)
+        self.emit(("star_bond_state", True))
+        self.assertTrue(w.star_bond_active)
+        self.assertIn("星结", w.sweep_radius_var.get())
+        with patch.object(overlay.capture, "window_client", return_value=None):
+            w.enter_compact()
+        w.hud_chrome_key = None
+        w._draw_hud_chrome(480, 320, 4.0)
+        self.assertIn("星结", w.canvas.itemcget(w.hud_status, "text"))
+        w.enter_expanded()
+        self.emit(("star_bond_state", False))
+        self.assertFalse(w.star_bond_active)
+
+        # 9) 拖拽与缩放不允许越过当前地图图层边界（含普通全图与夏露露村局部图层）
+        w.set_region(REGION, remember_zoom=False)
+        w.fix = None
+        w.preview_zoom = 0.5
+        w.root.update_idletasks()
+        cw = w.canvas.winfo_width()
+        ch = w.canvas.winfo_height()
+        half_w = cw / (2.0 * 0.5)
+        half_h = ch / (2.0 * 0.5)
+        w.center = (1000.0, 1000.0)
+        w.press(SimpleNamespace(x=200, y=200))
+        w.drag(SimpleNamespace(x=9000, y=9000))
+        self.assertAlmostEqual(w.center[0], half_w, places=4)
+        self.assertAlmostEqual(w.center[1], half_h, places=4)
+        # 抵边后往回拖应立即跟随，不存在空行程死区
+        w.drag(SimpleNamespace(x=8980, y=8990))
+        self.assertGreater(w.center[0], half_w)
+        self.assertGreater(w.center[1], half_h)
+        w.drag(SimpleNamespace(x=-9000, y=-9000))
+        self.assertAlmostEqual(w.center[0], mapdata.SIZE - half_w, places=4)
+        self.assertAlmostEqual(w.center[1], mapdata.SIZE - half_h, places=4)
+        w.release(SimpleNamespace(x=-9000, y=-9000))
+        # 靠边缩小时自动回拉，确保视口边缘不露空白
+        w.adjust_zoom(-4)
+        z_after = w.view_zoom()
+        self.assertGreaterEqual(w.center[0] - cw / (2.0 * z_after), -1e-6)
+        self.assertLessEqual(w.center[0] + cw / (2.0 * z_after), mapdata.SIZE + 1e-6)
+        # 切换至夏露露村（有效图层仅 [3072, 5120]）同样被准确钳位到真实图层边缘
+        w.set_region("xll", remember_zoom=False)
+        w.preview_zoom = 1.0
+        w.press(SimpleNamespace(x=200, y=200))
+        w.drag(SimpleNamespace(x=5000, y=5000))
+        self.assertAlmostEqual(w.center[0], 3072.0 + cw / 2.0, places=4)
+        self.assertAlmostEqual(w.center[1], 3072.0 + ch / 2.0, places=4)
+        w.drag(SimpleNamespace(x=-5000, y=-5000))
+        self.assertAlmostEqual(w.center[0], 5120.0 - cw / 2.0, places=4)
+        self.assertAlmostEqual(w.center[1], 5120.0 - ch / 2.0, places=4)
+        w.release(SimpleNamespace(x=-5000, y=-5000))

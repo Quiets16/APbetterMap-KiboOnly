@@ -5,13 +5,11 @@ import math
 from pathlib import Path
 from threading import Lock
 
-import cv2
-import numpy as np
-from PIL import Image
-
-from .locator import CENTER, FRAME_SIZE, normalized
 from .mapdata import RESOURCES, ROOT, SIZE
 from .render import METERS_PER_PIXEL
+
+CENTER = (153, 145)
+FRAME_SIZE = (310, 290)
 
 RIM_RADIUS_PX = 98.0
 REFINE_INTERIOR_RADIUS_PX = 92.0
@@ -42,8 +40,16 @@ DEDUP_RAY_MAX_METERS = 135.0
 DEDUP_RAY_ANGLE_RAD = math.radians(16.0)
 DEDUP_RAY_PERP_METERS = 28.0
 
-_YY, _XX = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
-_SEARCH_MASK = ((_XX - CENTER[0]) ** 2 + (_YY - CENTER[1]) ** 2) <= SEARCH_RADIUS_PX ** 2
+_SEARCH_MASK = None
+
+
+def _get_search_mask():
+    global _SEARCH_MASK
+    if _SEARCH_MASK is None:
+        import numpy as np
+        yy, xx = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
+        _SEARCH_MASK = ((xx - CENTER[0]) ** 2 + (yy - CENTER[1]) ** 2) <= SEARCH_RADIUS_PX ** 2
+    return _SEARCH_MASK
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,9 @@ class SpecialKiboDetector:
                 logging.warning("未找到特殊奇波模板图标 assets/special_kibo.png，小地图特殊奇波检测已降级跳过")
                 return None
             try:
+                import cv2
+                import numpy as np
+                from PIL import Image
                 with Image.open(path) as raw:
                     rgba = np.array(raw.convert("RGBA"))
             except (OSError, ValueError):
@@ -163,7 +172,12 @@ class SpecialKiboDetector:
 
     def detect(self, frame_bgr):
         """在小地图帧中检测全部特殊奇波标记，返回按置信度排序的 MinimapKiboHit 列表。"""
-        if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
+        if frame_bgr is None:
+            return []
+        import cv2
+        import numpy as np
+        from .locator import normalized
+        if not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
             return []
         templates = self._ensure_templates()
         if not templates:
@@ -175,7 +189,7 @@ class SpecialKiboDetector:
 
         # Stage 1：亮紫蓝主体快速初筛（R >= 100 过滤深蓝水体）
         pb = (
-            _SEARCH_MASK
+            _get_search_mask()
             & (h_ch >= 112) & (h_ch <= 168)
             & (s_ch >= 42) & (v_ch >= 135)
             & (norm[:, :, 2] >= 100)

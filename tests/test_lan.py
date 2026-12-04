@@ -12,7 +12,8 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 import numpy as np
 from PIL import Image
 
-from bsm.lan import LanServer, is_local_ipv4
+from bsm import lan, qr
+from bsm.lan import ACCEPT_FAILURE_LIMIT, AcceptError, LanServer, is_local_ipv4, windows_lan_addresses
 from bsm.poi import Point
 
 
@@ -26,6 +27,43 @@ class LocalAddressTests(unittest.TestCase):
                         "0.0.0.0", "8.8.8.8", "::1", "::ffff:127.0.0.1", "broken"):
             with self.subTest(address=address):
                 self.assertFalse(is_local_ipv4(address))
+
+    def test_windows_lan_addresses_ranking_qr_cache_and_accept_error(self):
+        from types import SimpleNamespace
+        fake_stdout = "\n".join([
+            "3 192.168.56.1",
+            "0 169.254.10.2",
+            "2 10.0.0.5",
+            "0 192.168.1.25",
+            "1 192.168.2.10",
+            "0 127.0.0.1",
+            "0 8.8.8.8",
+        ])
+        with patch("bsm.lan.subprocess.run", return_value=SimpleNamespace(stdout=fake_stdout)):
+            self.assertEqual(
+                windows_lan_addresses(),
+                ["192.168.1.25", "192.168.2.10", "10.0.0.5", "192.168.56.1", "169.254.10.2"],
+            )
+
+        # QR cached_matrix returns identical immutable tuple matrix on repeated calls.
+        m1 = qr.cached_matrix("http://192.168.1.25:8765/?k=abcdefghijkl")
+        m2 = qr.cached_matrix("http://192.168.1.25:8765/?k=abcdefghijkl")
+        self.assertIs(m1, m2)
+        self.assertIsInstance(m1, tuple)
+
+        # Repeated AcceptError triggers clean exit with server.failed = True.
+        server = LanServer()
+        from threading import Event
+        from unittest.mock import Mock
+        http = Mock()
+        http.stopped = Event()
+        http.handle_request.side_effect = AcceptError("socket broken")
+        server.http = http
+        with patch.object(http.stopped, "wait", return_value=False):
+            server.serve()
+        self.assertTrue(server.failed)
+        self.assertEqual(http.handle_request.call_count, ACCEPT_FAILURE_LIMIT)
+        http.server_close.assert_called_once()
 
 
 class LanTests(unittest.TestCase):

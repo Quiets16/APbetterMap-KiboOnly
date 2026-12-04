@@ -5,16 +5,18 @@ from time import perf_counter
 import tkinter as tk
 from tkinter import ttk
 
+from PIL import ImageTk
+
 from .autoswitch import is_elevated_mismatch, restart_as_admin as launch_as_admin
 from .capture import is_window_foreground
-from .mapdata import REGIONS
+from .mapdata import REGIONS, SIZE
 from .mount import MountState
 from .poi import direction
-from .render import METERS_PER_PIXEL
+from .render import METERS_PER_PIXEL, camera_icon, sweep_icon
 from .sweep import SWEEP_FOOT_RADIUS_METERS, SWEEP_RADIUS_METERS, delete_catch_image
 from .theme import C
 from . import widgets
-from .widgets import Pill
+from .widgets import FluentProgressBar, Pill, ToggleSwitch
 
 
 class SweepPanelMixin:
@@ -22,60 +24,66 @@ class SweepPanelMixin:
 
     def _build_sweep_tab(self):
         sweep_actions = ttk.Frame(self.sweep_tab)
-        sweep_actions.pack(fill="x", pady=(0, 2))
+        sweep_actions.pack(fill="x", pady=(0, 4))
         self.sweep_toggle_btn = Pill(sweep_actions, self.toggle_sweep, "开启扫图", kind="primary")
         self.sweep_toggle_btn.pack(side="left")
-        self.sweep_vis_btn = Pill(sweep_actions, self.toggle_sweep_visibility, "● 覆盖显示", compact=True)
+        self.sweep_vis_btn = Pill(sweep_actions, self.toggle_sweep_visibility, "覆盖显示", compact=True)
         self.sweep_vis_btn.pack(side="left", padx=4)
         self.sweep_clear_btn = Pill(sweep_actions, self.confirm_clear_sweep_region, "清空本图", kind="danger", compact=True)
         self.sweep_clear_btn.pack(side="right")
+        self.sweep_undo_clear_btn = Pill(sweep_actions, self.undo_clear_sweep_region, "撤销清空", compact=True)
+        self.sweep_undo_clear_btn.tip = "恢复刚才清空的本图今日扫图记录"
 
-        sweep_scope_row = ttk.Frame(self.sweep_tab)
-        sweep_scope_row.pack(fill="x", pady=(0, 2))
-        ttk.Label(sweep_scope_row, text="扫描范围：骑乘100米 / 步行35米", style="Muted.TLabel",
-                  font=("Microsoft YaHei UI", 8)).pack(side="left")
-        ttk.Label(sweep_scope_row, text="每日 04:00 刷新", style="Muted.TLabel",
-                  font=("Microsoft YaHei UI", 8)).pack(side="right")
-
-        sweep_mode_row = ttk.Frame(self.sweep_tab)
-        sweep_mode_row.pack(fill="x", pady=(0, 2))
-        ttk.Label(sweep_mode_row, text="扫描机制：每15秒自动扫描一次", style="Muted.TLabel",
-                  font=("Microsoft YaHei UI", 8)).pack(side="left")
-        self.sweep_cd_text = tk.StringVar(value="就绪")
-        ttk.Label(sweep_mode_row, textvariable=self.sweep_cd_text, style="Muted.TLabel",
-                  font=("Microsoft YaHei UI", 8)).pack(side="right")
-        ttk.Label(self.sweep_tab, text="按1/2/3切人或上下坐骑可重置冷却并立即扫描", style="Muted.TLabel",
-                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 5))
+        # 精简为单行紧凑状态徽章，释放列表空间（完整机制见悬停提示）
+        meta_row = tk.Frame(self.sweep_tab, bg=C.PANEL)
+        meta_row.pack(fill="x", pady=(0, 4))
+        self.sweep_radius_var = tk.StringVar(value="半径 100m/35m")
+        radius_lbl = tk.Label(meta_row, textvariable=self.sweep_radius_var, bg=C.FIELD_ALT, fg=C.MUTED,
+                              font=("Microsoft YaHei UI", 8), padx=5, pady=1,
+                              highlightthickness=1, highlightbackground=C.BORDER)
+        radius_lbl.pack(side="left")
+        self.sweep_cd_text = tk.StringVar(value="扫图未开启")
+        cd_lbl = tk.Label(meta_row, textvariable=self.sweep_cd_text, bg=C.PANEL, fg=C.MUTED,
+                          font=("Microsoft YaHei UI", 8))
+        cd_lbl.pack(side="left", padx=(6, 0))
+        tk.Label(meta_row, text="04:00 刷新", bg=C.PANEL, fg=C.HINT,
+                 font=("Microsoft YaHei UI", 8)).pack(side="right")
 
         auto_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
-        auto_card.pack(fill="x", pady=(0, 6))
+        auto_card.pack(fill="x", pady=(0, 4))
         sweep_switch_row = tk.Frame(auto_card, bg=C.FIELD)
-        sweep_switch_row.pack(fill="x", padx=6, pady=(6, 2))
-        self.auto_switch_btn = Pill(sweep_switch_row, self.toggle_auto_switch, "○ 自动切人",
-                                    compact=True, background=C.FIELD)
-        self.auto_switch_btn.pack(side="left")
+        sweep_switch_row.pack(fill="x", padx=7, pady=(4, 0))
+        self.auto_switch_btn = ToggleSwitch(sweep_switch_row, self.toggle_auto_switch, "自动切人",
+                                            background=C.FIELD, compact=True)
+        self.auto_switch_btn.pack(side="left", fill="x", expand=True)
         Pill(sweep_switch_row, lambda: self.adjust_switch_interval(-0.5), "−",
-             compact=True, background=C.FIELD).pack(side="left", padx=(6, 2))
+             compact=True, background=C.FIELD).pack(side="left", padx=(4, 2))
         self.switch_interval_text = tk.StringVar()
         tk.Label(sweep_switch_row, textvariable=self.switch_interval_text, bg=C.FIELD, fg=C.MUTED,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=2)
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=1)
         Pill(sweep_switch_row, lambda: self.adjust_switch_interval(0.5), "+",
              compact=True, background=C.FIELD).pack(side="left", padx=(2, 0))
+        sweep_pause_row = tk.Frame(auto_card, bg=C.FIELD)
+        sweep_pause_row.pack(fill="x", padx=7, pady=0)
+        self.pause_switch_btn = ToggleSwitch(
+            sweep_pause_row, self.toggle_pause_switch, "按住空格/Ctrl 暂停切人",
+            background=C.FIELD,
+        )
+        self.pause_switch_btn.tip = "按住空格/Ctrl 时暂停切人（期间仍正常计时，松开约 0.35 秒后若已满间隔直接切人）"
+        self.pause_switch_btn.pack(fill="x")
         sweep_sprint_row = tk.Frame(auto_card, bg=C.FIELD)
-        sweep_sprint_row.pack(fill="x", padx=6, pady=(2, 2))
-        self.auto_sprint_btn = Pill(sweep_sprint_row, self.toggle_auto_sprint, "○ 自动冲刺",
-                                    compact=True, background=C.FIELD)
-        self.auto_sprint_btn.pack(side="left")
+        sweep_sprint_row.pack(fill="x", padx=7, pady=(0, 1))
+        self.auto_sprint_btn = ToggleSwitch(sweep_sprint_row, self.toggle_auto_sprint, "自动冲刺",
+                                            background=C.FIELD)
+        self.auto_sprint_btn.pack(fill="x")
         self.mount_state_text = tk.StringVar(value="未开启")
-        tk.Label(sweep_sprint_row, textvariable=self.mount_state_text, bg=C.FIELD, fg=C.MUTED,
-                 font=("Microsoft YaHei UI", 9)).pack(side="right", padx=2)
         admin_row = tk.Frame(auto_card, bg=C.FIELD)
-        admin_row.pack(fill="x", padx=6, pady=(2, 2))
+        admin_row.pack(fill="x", padx=7, pady=(1, 1))
         self.admin_status_var = tk.StringVar()
         self.admin_status_lbl = tk.Label(
             admin_row, textvariable=self.admin_status_var, bg=C.FIELD, fg=C.ACCENT_TEXT,
             anchor="w", justify="left", font=("Microsoft YaHei UI", 8, "bold"),
-            wraplength=round((286 if self.is_admin else 206) * widgets.SCALE),
+            wraplength=round((286 if self.is_admin else 200) * widgets.SCALE),
         )
         self.admin_status_lbl.pack(side="left", fill="x", expand=True, padx=(2, 0))
         self.admin_restart_btn = None
@@ -87,17 +95,22 @@ class SweepPanelMixin:
             self.admin_restart_btn.tip = "以管理员身份重启本程序，避免自动按键被拦截"
             self.admin_restart_btn.pack(side="right", padx=(4, 0))
         self.sweep_switch_hint = tk.StringVar(value=self._sweep_hint_text())
-        tk.Label(auto_card, textvariable=self.sweep_switch_hint, bg=C.FIELD, fg=C.MUTED, anchor="w",
-                 justify="left", font=("Microsoft YaHei UI", 8),
-                 wraplength=round(290 * widgets.SCALE)).pack(fill="x", padx=8, pady=(0, 6))
+        hint_lbl = tk.Label(auto_card, textvariable=self.sweep_switch_hint, bg=C.FIELD, fg=C.MUTED,
+                            anchor="w", justify="left", font=("Microsoft YaHei UI", 8),
+                            wraplength=round(288 * widgets.SCALE))
+        hint_lbl.pack(fill="x", padx=9, pady=(0, 4))
+        self._sidebar_wrap_labels.append(hint_lbl)
 
         catch_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
-        catch_card.pack(fill="x", pady=(0, 6))
+        catch_card.pack(fill="x", pady=(0, 4))
         self.catch_summary_var = tk.StringVar()
-        tk.Label(catch_card, textvariable=self.catch_summary_var, bg=C.FIELD, fg=C.TEXT, anchor="w",
-                 justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 4))
+        catch_sum_lbl = tk.Label(catch_card, textvariable=self.catch_summary_var, bg=C.FIELD, fg=C.TEXT,
+                                 anchor="w", justify="left", font=("Microsoft YaHei UI", 9),
+                                 wraplength=round(288 * widgets.SCALE))
+        catch_sum_lbl.pack(fill="x", padx=8, pady=(4, 3))
+        self._sidebar_wrap_labels.append(catch_sum_lbl)
         catch_btns = tk.Frame(catch_card, bg=C.FIELD)
-        catch_btns.pack(fill="x", padx=6, pady=(0, 4))
+        catch_btns.pack(fill="x", padx=6, pady=(0, 3))
         Pill(catch_btns, lambda: self.manual_add_catch(prefix="异色", shiny=False), "+ 异色",
              compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
         Pill(catch_btns, lambda: self.manual_add_catch(prefix="星彩", shiny=False), "+ 星彩",
@@ -106,14 +119,17 @@ class SweepPanelMixin:
              compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
         Pill(catch_btns, self.undo_last_catch, "撤销", compact=True, background=C.FIELD).pack(side="right")
         catch_view_row = tk.Frame(catch_card, bg=C.FIELD)
-        catch_view_row.pack(fill="x", padx=6, pady=(0, 6))
-        self.catch_screenshot_btn = Pill(catch_view_row, self.toggle_catch_screenshot, "● 自动截图",
-                                         compact=True, background=C.FIELD)
+        catch_view_row.pack(fill="x", padx=7, pady=(0, 4))
+        self.catch_screenshot_btn = ToggleSwitch(catch_view_row, self.toggle_catch_screenshot, "自动截图",
+                                                 background=C.FIELD, compact=True)
         self.catch_screenshot_btn.pack(side="left")
-        self.catch_gallery_btn = Pill(catch_view_row, self.open_catch_gallery, "📷 查看截图",
-                                      compact=True, background=C.FIELD)
-        self.catch_gallery_btn.pack(side="left", padx=(4, 0))
-        Pill(catch_view_row, self.open_catch_folder, "截图目录",
+        self.camera_photo = ImageTk.PhotoImage(
+            camera_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root
+        )
+        self.catch_gallery_btn = Pill(catch_view_row, self.open_catch_gallery, "查看截图",
+                                      compact=True, background=C.FIELD, icon_image=self.camera_photo)
+        self.catch_gallery_btn.pack(side="left", padx=(6, 0))
+        Pill(catch_view_row, self.open_catch_folder, "目录",
              compact=True, background=C.FIELD).pack(side="right")
         self.special_spots_row = tk.Frame(catch_card, bg=C.FIELD)
         self.special_spots_var = tk.StringVar(value="")
@@ -123,17 +139,55 @@ class SweepPanelMixin:
              compact=True, background=C.FIELD).pack(side="right")
 
         sweep_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
-        sweep_card.pack(fill="x", pady=(0, 6))
+        sweep_card.pack(fill="x", pady=(0, 4))
         self.sweep_summary = tk.StringVar()
-        tk.Label(sweep_card, textvariable=self.sweep_summary, bg=C.FIELD, fg=C.TEXT, anchor="w",
-                 justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=6)
+        self.sweep_header_var = tk.StringVar()
+        self.sweep_kibo_var = tk.StringVar()
+        self.sweep_boss_var = tk.StringVar()
+        self.sweep_egg_var = tk.StringVar()
+        head_row = tk.Frame(sweep_card, bg=C.FIELD)
+        head_row.pack(fill="x", padx=8, pady=(4, 3))
+        tk.Label(head_row, textvariable=self.sweep_header_var, bg=C.FIELD, fg=C.TEXT, anchor="w",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Label(head_row, textvariable=self.sweep_egg_var, bg=C.FIELD, fg=C.MUTED, anchor="e",
+                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+
+        # 两列并排双进度条（奇波覆盖 | 地区首领），兼顾直观与纵向空间
+        bars_grid = tk.Frame(sweep_card, bg=C.FIELD)
+        bars_grid.pack(fill="x", padx=8, pady=(0, 5))
+        bars_grid.columnconfigure(0, weight=1, uniform="bars")
+        bars_grid.columnconfigure(1, weight=1, uniform="bars")
+
+        kibo_col = tk.Frame(bars_grid, bg=C.FIELD)
+        kibo_col.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        kibo_row = tk.Frame(kibo_col, bg=C.FIELD)
+        kibo_row.pack(fill="x")
+        tk.Label(kibo_row, text="奇波", bg=C.FIELD, fg=C.MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+        tk.Label(kibo_row, textvariable=self.sweep_kibo_var, bg=C.FIELD, fg=C.TEXT,
+                 font=("Microsoft YaHei UI", 8, "bold")).pack(side="right")
+        self.sweep_kibo_bar = FluentProgressBar(kibo_col, background=C.FIELD)
+        self.sweep_kibo_bar.pack(fill="x", pady=(2, 0))
+
+        boss_col = tk.Frame(bars_grid, bg=C.FIELD)
+        boss_col.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        boss_row = tk.Frame(boss_col, bg=C.FIELD)
+        boss_row.pack(fill="x")
+        tk.Label(boss_row, text="首领", bg=C.FIELD, fg=C.MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+        tk.Label(boss_row, textvariable=self.sweep_boss_var, bg=C.FIELD, fg=C.TEXT,
+                 font=("Microsoft YaHei UI", 8, "bold")).pack(side="right")
+        self.sweep_boss_bar = FluentProgressBar(boss_col, background=C.FIELD)
+        self.sweep_boss_bar.pack(fill="x", pady=(2, 0))
 
         ttk.Label(self.sweep_tab, text="未覆盖奇波与首领（点击跳转）", style="Muted.TLabel").pack(
-            anchor="w", pady=(0, 4))
+            anchor="w", pady=(0, 3))
         self.sweep_list = self.make_list(self.sweep_tab)
 
     def sweep_key(self, event):
-        if not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox)) and not event.state & 4:
+        if (self.hotkey_capture is None
+                and not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox))
+                and not event.state & (0x4 | 0x20000)):
             self.toggle_sweep()
 
     def get_sweep_stats(self, region=None):
@@ -148,7 +202,11 @@ class SweepPanelMixin:
         return st
 
     def update_sweep_button(self):
-        self.sweep_button.update_label("◎ 扫图中" if self.sweep.enabled else "◎ 扫图", self.sweep.enabled)
+        icon_px = round(16 * widgets.SCALE)
+        color = C.ON_TEXT if self.sweep.enabled else C.TEXT
+        self.sweep_photo = ImageTk.PhotoImage(sweep_icon(icon_px, color), master=self.root)
+        self.sweep_button.icon_image = self.sweep_photo
+        self.sweep_button.update_label("扫图中" if self.sweep.enabled else "扫图", self.sweep.enabled)
 
     def _sync_worker_sweep_flag(self):
         flag = getattr(self.worker, "sweep_active", None)
@@ -166,7 +224,7 @@ class SweepPanelMixin:
 
     def _admin_status_info(self):
         if self.is_admin:
-            return "✓ 已以管理员运行（自动按键可用）", C.ON
+            return "✓ 已以管理员运行（自动按键可用）", C.SUCCESS
         if self.elevated_mismatch or self.autoswitch.send_failed or self.autosprint.send_failed:
             return "如需使用，请以管理员身份运行", C.DANGER_TEXT
         if self.sweep.auto_switch or self.sweep.auto_sprint:
@@ -205,30 +263,32 @@ class SweepPanelMixin:
             parts.append(f"切人 {cfg['auto_switch_hotkey']}")
         if cfg.get("auto_sprint_hotkey"):
             parts.append(f"冲刺 {cfg['auto_sprint_hotkey']}")
+        if getattr(self.sweep, "pause_switch_on_hold", False):
+            parts.append("按住空格/Ctrl 暂停")
         return " · ".join(parts)
 
     def refresh_sweep_ui(self, force_list=False):
         self.update_sweep_button()
         self.sweep_toggle_btn.kind = "normal" if self.sweep.enabled else "primary"
         self.sweep_toggle_btn.update_label("暂停扫图" if self.sweep.enabled else "开启扫图", self.sweep.enabled)
-        self.sweep_vis_btn.update_label("● 覆盖显示" if self.sweep.visible else "○ 覆盖隐藏", self.sweep.visible)
-        self.auto_switch_btn.update_label(
-            "● 自动切人" if self.sweep.auto_switch else "○ 自动切人", self.sweep.auto_switch
-        )
+        self.sweep_vis_btn.update_label("覆盖显示" if self.sweep.visible else "覆盖隐藏", self.sweep.visible)
+        if hasattr(self, "sweep_undo_clear_btn"):
+            if self.sweep.can_undo_clear(self.region):
+                if not self.sweep_undo_clear_btn.winfo_manager():
+                    self.sweep_undo_clear_btn.pack(side="right", padx=(0, 4))
+            elif self.sweep_undo_clear_btn.winfo_manager():
+                self.sweep_undo_clear_btn.pack_forget()
+        self.auto_switch_btn.set_state(self.sweep.auto_switch)
         self.switch_interval_text.set(f"{self.sweep.switch_interval:.1f}s")
-        self.auto_sprint_btn.update_label(
-            "● 自动冲刺" if self.sweep.auto_sprint else "○ 自动冲刺", self.sweep.auto_sprint
-        )
+        hold_on = getattr(self.sweep, "pause_switch_on_hold", False)
+        if hasattr(self, "pause_switch_btn"):
+            self.pause_switch_btn.set_state(hold_on)
+        self.auto_sprint_btn.set_state(self.sweep.auto_sprint)
         if hasattr(self, "keep_swept_pins_btn"):
-            keep = self.sweep.keep_swept_pins
-            self.keep_swept_pins_btn.update_label(
-                ("● " if keep else "○ ") + "保留已扫过区域奇波标记", keep
-            )
+            self.keep_swept_pins_btn.set_state(self.sweep.keep_swept_pins)
         catch_on = self.sweep.catch_screenshot
         if hasattr(self, "catch_screenshot_btn"):
-            self.catch_screenshot_btn.update_label(
-                ("● " if catch_on else "○ ") + "自动截图", catch_on
-            )
+            self.catch_screenshot_btn.set_state(catch_on)
         self.update_sweep_cd_label()
         self.update_mount_label()
         admin_text, admin_fg = self._admin_status_info()
@@ -245,7 +305,7 @@ class SweepPanelMixin:
         if hasattr(self, "catch_gallery_btn"):
             img_count = sum(1 for c in self.sweep.catches if c.get("image"))
             self.catch_gallery_btn.update_label(
-                f"📷 查看截图({img_count})" if img_count else "📷 查看截图"
+                f"查看截图({img_count})" if img_count else "查看截图"
             )
         if hasattr(self, "special_spots_row"):
             reg_spots = sum(1 for s in self.sweep.special_spots if s.get("region") == self.region)
@@ -261,6 +321,14 @@ class SweepPanelMixin:
         bc, bt = st["boss"]
         ec, et = st["egg"]
         pct = lambda c, t: f"{c * 100 / t:.0f}%" if t else "0%"
+        self.sweep_header_var.set(f"{REGIONS[self.region]}（{self.sweep.day}）")
+        self.sweep_kibo_var.set(f"{kc}/{kt} ({pct(kc, kt)})")
+        self.sweep_boss_var.set(f"{bc}/{bt} ({pct(bc, bt)})")
+        self.sweep_egg_var.set(f"奇波蛋 {ec}/{et}")
+        if hasattr(self, "sweep_kibo_bar"):
+            self.sweep_kibo_bar.set_progress(kc, kt)
+        if hasattr(self, "sweep_boss_bar"):
+            self.sweep_boss_bar.set_progress(bc, bt)
         self.sweep_summary.set(
             f"{REGIONS[self.region]}（{self.sweep.day}）\n"
             f"奇波覆盖：{kc} / {kt} ({pct(kc, kt)})\n"
@@ -285,37 +353,53 @@ class SweepPanelMixin:
         if not hasattr(self, "mount_state_text"):
             return
         if not self.sweep.enabled:
-            text = "未开启"
+            text, fg, rad_txt = "未开启", C.MUTED, "半径 100m/35m"
+        elif getattr(self, "star_bond_active", False):
+            text, fg, rad_txt = "星结中·暂停切人", C.ACCENT_TEXT, "星结中·暂停切人"
         elif self.mount_state.mounted and self.mount_state.dash_ready:
-            text = "骑乘·冲刺就绪"
+            text, fg, rad_txt = "骑乘·冲刺就绪", C.ACCENT_TEXT, "骑乘 100m"
         elif self.mount_state.mounted:
-            text = "骑乘·冷却中"
+            text, fg, rad_txt = "骑乘·冷却中", C.TEXT, "骑乘 100m"
         else:
-            text = "未骑乘"
+            text, fg, rad_txt = "未骑乘", C.MUTED, "步行 35m"
         if text != self.mount_state_text.get():
             self.mount_state_text.set(text)
+        if hasattr(self, "mount_state_lbl") and self.mount_state_lbl.winfo_exists():
+            self.mount_state_lbl.configure(fg=fg)
+        if hasattr(self, "sweep_radius_var") and rad_txt != self.sweep_radius_var.get():
+            self.sweep_radius_var.set(rad_txt)
 
     def update_sweep_cd_label(self, now=None):
         if not hasattr(self, "sweep_cd_text"):
             return
         if not self.sweep.enabled:
-            text = "未开启"
+            text = "扫图未开启"
         else:
             rem = self.sweep.scan_remaining(now)
-            text = "就绪" if rem is None or rem <= 0.05 else f"扫描冷却 {rem:.1f}s"
+            text = "扫描就绪" if rem is None or rem <= 0.05 else f"冷却 {rem:.1f}s"
         if text != self.sweep_cd_text.get():
             self.sweep_cd_text.set(text)
 
+    def _sweep_list_origin(self):
+        """确定未覆盖列表排序与测距原点：当前定位 > 同区域最近定位 > 区域固定中心。"""
+        if self.fix is not None and self.fix.region == self.region:
+            return (self.fix.x, self.fix.y), "fix"
+        last = getattr(self, "last_located_fix", None)
+        if last is not None and last[0] == self.region:
+            return (last[1], last[2]), "last"
+        return (SIZE / 2, SIZE / 2), "default"
+
     def refresh_sweep_list(self, force=False):
         if self.current_tab != "sweep" or self.mode != "expanded":
+            return
+        if not force and getattr(self, "drag_origin", None) is not None:
             return
         now = perf_counter()
         if not force and (now - self.last_sweep_list < .5 or not self.sweep_tab.winfo_viewable()):
             return
         self.last_sweep_list = now
-        located = self.fix is not None and self.fix.region == self.region
-        origin = (self.fix.x, self.fix.y) if located else self.center
-        inputs = (self.region, self.pois.get(self.region), self.sweep.version, located)
+        origin, origin_mode = self._sweep_list_origin()
+        inputs = (self.region, self.pois.get(self.region), self.sweep.version, origin_mode)
         previous = self.sweep_list_view
         if not force and previous and inputs == previous[0] and math.dist(origin, previous[1]) <= 8:
             return
@@ -340,6 +424,7 @@ class SweepPanelMixin:
         self.sweep.set_enabled(not self.sweep.enabled)
         if not self.sweep.enabled:
             self.mount_state = MountState()
+            self.star_bond_active = False
         self._sync_worker_sweep_flag()
         if self.sweep.enabled and self.fix and self.fix.region == self.region and self.chip.text == "已定位":
             self.sweep.record(self.fix.region, self.fix.x, self.fix.y, radius_m=self.current_sweep_radius())
@@ -374,6 +459,16 @@ class SweepPanelMixin:
                 if self.elevated_mismatch
                 else "提醒：如需使用自动按键，请以管理员身份运行（可点击「一键重启」）"
             )
+
+    def toggle_pause_switch(self):
+        self.sweep.set_pause_switch_on_hold(not self.sweep.pause_switch_on_hold)
+        self.autoswitch.configure(hold_keys=self.sweep.switch_hold_keys())
+        self.on_sweep_changed(force_list=False)
+        self.status.set(
+            "已开启：按住空格/Ctrl 时暂停自动切人（松开约 0.35 秒恢复）"
+            if self.sweep.pause_switch_on_hold
+            else "已关闭：按住空格/Ctrl 时不暂停自动切人"
+        )
 
     def toggle_auto_sprint(self):
         self.sweep.set_auto_sprint(not self.sweep.auto_sprint)
@@ -445,12 +540,23 @@ class SweepPanelMixin:
         target = region or self.region
         if self.sweep.clear(target):
             self.on_sweep_changed(force_list=True)
+            self.status.set(f"已清空「{REGIONS.get(target, target)}」今日扫图记录，可点击「撤销清空」恢复")
         else:
             self.refresh_sweep_ui(force_list=True)
 
+    def undo_clear_sweep_region(self, region=None):
+        target = region or self.region
+        if self.sweep.undo_clear(target):
+            self.on_sweep_changed(force_list=True)
+            self.status.set(f"已恢复「{REGIONS.get(target, target)}」今日扫图记录")
+
     def on_sweep_changed(self, force_list=False):
         self._sync_worker_sweep_flag()
-        self.autoswitch.configure(keys=self.sweep.switch_keys, interval=self.sweep.switch_interval)
+        self.autoswitch.configure(
+            keys=self.sweep.switch_keys,
+            interval=self.sweep.switch_interval,
+            hold_keys=self.sweep.switch_hold_keys(),
+        )
         self.store.data["sweep"] = self.sweep.to_data()
         self.schedule_save()
         self.sweep_stats_cache.clear()
@@ -468,13 +574,27 @@ class SweepPanelMixin:
                 self.on_sweep_changed(force_list=True)
         game_hwnd = self.overlay_snapshot[0]
         game_fg = bool(game_hwnd and is_window_foreground(game_hwnd))
+        dismount_watcher = getattr(self, "dismount_watcher", None)
+        if dismount_watcher is not None and self.sweep.enabled:
+            if dismount_watcher.poll(game_foreground=game_fg, mounted=self.mount_state.mounted):
+                self.mount_state = MountState(False, False)
+                self._dismount_guard_until = now + 0.8
+                self.update_mount_label()
+                self.hud_chrome_key = None
+                if self.mode == "compact":
+                    self.request_draw()
+                if hasattr(self.worker, "notify_manual_dismount"):
+                    self.worker.notify_manual_dismount()
+                logging.info("检测到按下 T 键，已立即解除骑乘状态")
         located_now = bool(self.fix is not None and self.chip.text in ("已定位", "跟踪中(弱)"))
         switch_active = bool(self.sweep.enabled and self.sweep.auto_switch)
         sprint_active = bool(self.sweep.enabled and self.sweep.auto_sprint)
+        star_bond_now = bool(getattr(self, "star_bond_active", False))
         auto_pressed, manual_pressed = self.autoswitch.step(
             now, active=switch_active,
             game_foreground=game_fg, located=True,
             mounted=self.mount_state.mounted,
+            star_bond=star_bond_now,
         )
         if auto_pressed:
             self.autosprint.pause_for(0.25, now)
@@ -482,6 +602,7 @@ class SweepPanelMixin:
             now, active=sprint_active,
             game_foreground=game_fg, located=True,
             mounted=self.mount_state.mounted, dash_ready=self.mount_state.dash_ready,
+            star_bond=star_bond_now,
         )
         if sprint_pressed:
             self.autoswitch.pause_for(0.25, now)
@@ -489,9 +610,11 @@ class SweepPanelMixin:
             block_reason = self.autoswitch.last_block_reason
             prev_reason = getattr(self, "_last_switch_block", None)
             if block_reason != prev_reason:
-                if block_reason in ("not_foreground", "modifier", "paused", "send_failed") and self.mount_state.mounted:
+                if block_reason == "star_bond":
+                    logging.info("检测到星结界面，已自动暂停切人")
+                elif block_reason in ("not_foreground", "modifier", "paused", "send_failed") and self.mount_state.mounted:
                     logging.info("自动切人暂停: reason=%s (mounted=True, game_fg=%s)", block_reason, game_fg)
-                elif block_reason is None and prev_reason in ("not_foreground", "modifier", "paused", "send_failed", "not_mounted"):
+                elif block_reason is None and prev_reason in ("star_bond", "not_foreground", "modifier", "paused", "send_failed", "not_mounted"):
                     logging.info("自动切人恢复就绪 (interval=%.1fs)", self.autoswitch.interval)
                 self._last_switch_block = block_reason
         else:

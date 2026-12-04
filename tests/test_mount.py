@@ -3,8 +3,9 @@ import unittest
 import cv2
 import numpy as np
 
-from bsm.mount import (MountMonitor, MountObservation, MountState,
-                       detect_mount_state, inspect_mount_state, mount_roi)
+from bsm.mount import (MOBILE_MAIN_BUTTON, MOBILE_SKILL_BUTTONS, MountMonitor, MountObservation,
+                       MountState, detect_mobile_mount_state, detect_mount_state,
+                       inspect_mobile_mount_state, inspect_mount_state, mount_roi)
 
 
 def _draw_circle_slot(img, dx_h, cy_h, *, dark_bg=40, ring_v=None, icon=None,
@@ -82,6 +83,62 @@ def _make_unmounted_canvas(w=1280, h=720, bg=(95, 130, 80)):
     _draw_keycap(img, 0.152, "E")
     _draw_keycap(img, 0.225, "Q")
     _draw_keycap(img, 0.308, "Shift")
+    return img
+
+
+def _make_two_button_flying_canvas(w=2560, h=1440, dash_ready=True, dim_cooldown=False,
+                                   bg=(85, 115, 70)):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
+    _draw_circle_slot(img, 0.160, 0.922, dark_bg=45, ring_v=None, icon="bright", alpha=0.8)
+    if dash_ready:
+        _draw_circle_slot(img, 0.082, 0.922, dark_bg=40, ring_v=None, icon="wing", alpha=0.8)
+    elif dim_cooldown:
+        # Issue #1 translucent dim cooldown: lighter translucent disc + dim glyph
+        _draw_circle_slot(img, 0.082, 0.922, dark_bg=120, ring_v=None, icon=None, alpha=0.65)
+        cx = int(round(w - 0.082 * h))
+        cy = int(round(h - (1.0 - 0.922) * h))
+        cv2.ellipse(img, (cx, cy), (max(5, int(0.017 * h)), max(3, int(0.008 * h))), -20, 0, 360,
+                    (138, 138, 138), -1)
+    else:
+        _draw_circle_slot(img, 0.082, 0.922, dark_bg=40, ring_v=None, icon="digit", alpha=0.8)
+    _draw_keycap(img, 0.160, "Space")
+    _draw_keycap(img, 0.082, "Shift")
+    return img
+
+
+def _make_upstream_three_button_ground_canvas(w=2560, h=1440, dash_ready=True, bg=(90, 120, 80)):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
+    _draw_circle_slot(img, 0.250, 0.925, dark_bg=45, ring_v=None, icon="bright")
+    _draw_circle_slot(img, 0.171, 0.925, dark_bg=38, ring_v=None, icon="wing" if dash_ready else "digit")
+    _draw_circle_slot(img, 0.075, 0.922, dark_bg=45, ring_v=None, icon="bright")
+    _draw_keycap(img, 0.250, "Space")
+    _draw_keycap(img, 0.171, "Shift")
+    _draw_keycap(img, 0.075, "E")
+    return img
+
+
+def _make_upstream_four_button_foot_canvas(w=2560, h=1440, bg=(90, 120, 80)):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
+    for dx, key in ((0.342, "Shift"), (0.256, "Q"), (0.165, "E"), (0.074, "R")):
+        _draw_circle_slot(img, dx, 0.925, dark_bg=115, ring_v=215, icon="bright")
+        _draw_keycap(img, dx, key)
+    return img
+
+
+def _make_mobile_cloud_canvas(w=1920, h=1080, mounted=True, show_hud=True):
+    img = np.full((h, w, 3), (70, 95, 65), dtype=np.uint8)
+    if not show_hud:
+        return img
+    mx = int(round(w - MOBILE_MAIN_BUTTON[0] * h))
+    my = int(round(MOBILE_MAIN_BUTTON[1] * h))
+    mr = int(round(MOBILE_MAIN_BUTTON[2] * h))
+    cv2.circle(img, (mx, my), mr, (240, 240, 240), 2)
+    if not mounted:
+        for dx, cy, r in MOBILE_SKILL_BUTTONS:
+            sx = int(round(w - dx * h))
+            sy = int(round(cy * h))
+            sr = int(round(r * h))
+            cv2.circle(img, (sx, sy), sr, (240, 240, 240), 1)
     return img
 
 
@@ -194,6 +251,56 @@ class MountTests(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(mon.update_observation(uncertain_obs), MountState(True, False))
         self.assertEqual(mon.update_observation(uncertain_obs), MountState(False, False))
+
+    def test_detects_issue1_two_button_flying_hud_and_dim_cooldown(self):
+        for w, h in ((1280, 720), (1920, 1080), (2560, 1440)):
+            for label, canvas, expected in (
+                ("ready", _make_two_button_flying_canvas(w, h, dash_ready=True), MountState(True, True)),
+                ("digit_cd", _make_two_button_flying_canvas(w, h, dash_ready=False), MountState(True, False)),
+                ("dim_cd", _make_two_button_flying_canvas(w, h, dash_ready=False, dim_cooldown=True), MountState(True, False)),
+            ):
+                with self.subTest(size=(w, h), case=label):
+                    obs = inspect_mount_state(canvas)
+                    self.assertEqual(obs.kind, "mounted")
+                    self.assertEqual(obs.state, expected)
+                    rx, ry, rw, rh = mount_roi(w, h)
+                    crop = canvas[ry:ry + rh, rx:rx + rw]
+                    self.assertEqual(detect_mount_state(crop, (w, h)), expected)
+
+    def test_detects_upstream_three_button_mount_and_four_button_on_foot(self):
+        ground_ready = _make_upstream_three_button_ground_canvas(2560, 1440, dash_ready=True)
+        obs_ready = inspect_mount_state(ground_ready)
+        self.assertEqual(obs_ready.kind, "mounted")
+        self.assertEqual(obs_ready.state, MountState(True, True))
+
+        ground_cd = _make_upstream_three_button_ground_canvas(2560, 1440, dash_ready=False)
+        obs_cd = inspect_mount_state(ground_cd)
+        self.assertEqual(obs_cd.kind, "mounted")
+        self.assertEqual(obs_cd.state, MountState(True, False))
+
+        foot = _make_upstream_four_button_foot_canvas(2560, 1440)
+        obs_foot = inspect_mount_state(foot)
+        self.assertEqual(obs_foot.kind, "on_foot")
+        self.assertEqual(obs_foot.state, MountState(False, False))
+
+    def test_rejects_wide_bottom_banner_and_handles_mobile_cloud_hud(self):
+        # Wide white subtitle/banner at bottom must not trigger mount detection
+        banner = np.full((1080, 1920, 3), (50, 60, 70), dtype=np.uint8)
+        cv2.rectangle(banner, (1250, 1042), (1860, 1068), (245, 245, 245), -1)
+        self.assertFalse(detect_mount_state(banner).mounted)
+
+        # Mobile cloud UI: main button alone -> mounted; main + 2 skill buttons -> on_foot; none -> no_hud
+        mob_mount = _make_mobile_cloud_canvas(1280, 720, mounted=True, show_hud=True)
+        self.assertEqual(inspect_mobile_mount_state(mob_mount).kind, "mounted")
+        self.assertEqual(detect_mobile_mount_state(mob_mount), MountState(True, False))
+
+        mob_foot = _make_mobile_cloud_canvas(1280, 720, mounted=False, show_hud=True)
+        self.assertEqual(inspect_mobile_mount_state(mob_foot).kind, "on_foot")
+        self.assertEqual(detect_mobile_mount_state(mob_foot), MountState(False, False))
+
+        mob_none = _make_mobile_cloud_canvas(1280, 720, show_hud=False)
+        self.assertEqual(inspect_mobile_mount_state(mob_none).kind, "no_hud")
+        self.assertIsNone(detect_mobile_mount_state(mob_none))
 
 
 if __name__ == "__main__":

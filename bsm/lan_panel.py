@@ -5,6 +5,7 @@ from queue import Empty
 from time import time
 import tkinter as tk
 from tkinter import ttk
+from urllib.parse import urlsplit
 
 from PIL import ImageTk
 
@@ -21,25 +22,25 @@ class LanPanelMixin:
     """手机局域网同步浮层、二维码渲染、状态发布与远程控制轮询。"""
 
     def build_lan_panel(self):
-        panel = self.lan_panel = tk.Frame(self.root, bg=C.PANEL, highlightthickness=1,
-                                          highlightbackground=C.BORDER, padx=10, pady=8)
-        head = tk.Frame(panel, bg=C.PANEL)
+        panel = self.lan_panel = tk.Frame(self.root, bg=C.FIELD, highlightthickness=1,
+                                          highlightbackground=C.BORDER_STRONG, padx=12, pady=10)
+        head = tk.Frame(panel, bg=C.FIELD)
         head.pack(fill="x", pady=(0, 6))
-        tk.Label(head, text="手机局域网同步", bg=C.PANEL, fg=C.TEXT,
+        tk.Label(head, text="手机局域网同步", bg=C.FIELD, fg=C.TEXT,
                  font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
-        Pill(head, self.hide_lan_panel, "✕", compact=True, background=C.PANEL).pack(side="right")
+        Pill(head, self.hide_lan_panel, "×", compact=True, background=C.FIELD, subtle=True).pack(side="right")
 
-        action_row = tk.Frame(panel, bg=C.PANEL)
+        action_row = tk.Frame(panel, bg=C.FIELD)
         action_row.pack(fill="x", pady=(0, 2))
         self.lan_toggle_button = Pill(action_row, self.toggle_lan, "开启手机同步",
-                                      kind="primary", compact=True, background=C.PANEL)
+                                      kind="primary", compact=True, background=C.FIELD)
         self.lan_toggle_button.pack(side="left")
         self.lan_status = tk.StringVar()
-        tk.Label(action_row, textvariable=self.lan_status, bg=C.PANEL, fg=C.MUTED,
+        tk.Label(action_row, textvariable=self.lan_status, bg=C.FIELD, fg=C.MUTED,
                  font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
-        self.lan_links = tk.Frame(panel, bg=C.PANEL)
+        self.lan_links = tk.Frame(panel, bg=C.FIELD)
         self.lan_links.pack(fill="x", pady=(4, 0))
-        tk.Label(panel, text="同一 Wi-Fi 手机扫码查看进度并控制扫图", bg=C.PANEL, fg=C.MUTED,
+        tk.Label(panel, text="同一 Wi-Fi 手机扫码查看进度并控制扫图", bg=C.FIELD, fg=C.MUTED,
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left").pack(anchor="w", pady=(4, 0))
 
     def toggle_lan_panel(self):
@@ -97,6 +98,10 @@ class LanPanelMixin:
         self.lan.stop(wait=False)
         self.drain_lan_actions(128)
         self.lan_stopping, self.lan = self.lan, None
+        self.lan_qr_url = None
+        self._lan_qr_row = None
+        self._lan_qr_buttons = {}
+        self._lan_auto_restarts = 0
         self.lan_status.set("")
         for child in self.lan_links.winfo_children():
             child.destroy()
@@ -140,33 +145,59 @@ class LanPanelMixin:
     def show_lan_links(self, urls):
         for child in self.lan_links.winfo_children():
             child.destroy()
+        self._lan_qr_row = None
+        self._lan_qr_buttons = {}
+        urls = tuple(urls)
+        active = self.lan_qr_url if getattr(self, "lan_qr_url", None) in urls else (urls[0] if urls else None)
+        self.lan_qr_url = active
+        multi = len(urls) > 1
         for url in urls:
-            row = tk.Frame(self.lan_links, bg=C.PANEL)
+            row = tk.Frame(self.lan_links, bg=C.FIELD)
             row.pack(fill="x", pady=2)
             variable = tk.StringVar(value=url)
             entry = ttk.Entry(row, textvariable=variable, state="readonly")
             entry.variable = variable
             entry.pack(side="left", fill="x", expand=True)
+            if multi:
+                entry.bind("<Button-1>", lambda _e, link=url: self.select_lan_qr(link), add="+")
+                qr_btn = Pill(row, lambda link=url: self.select_lan_qr(link), "二维码",
+                              compact=True, background=C.FIELD)
+                qr_btn.update_label("二维码", url == active)
+                qr_btn.pack(side="left", padx=(4, 0))
+                self._lan_qr_buttons[url] = qr_btn
             Pill(row, lambda link=url: self.copy_lan_url(link), "复制",
-                 compact=True, background=C.PANEL).pack(side="left", padx=(4, 0))
+                 compact=True, background=C.FIELD).pack(side="left", padx=(4, 0))
         if not urls and self.lan:
-            tk.Label(self.lan_links, text="未找到局域网地址", bg=C.PANEL, fg=C.MUTED,
+            tk.Label(self.lan_links, text="未找到局域网地址", bg=C.FIELD, fg=C.MUTED,
                      font=("Microsoft YaHei UI", 8)).pack(anchor="w")
-        if urls:
-            self.draw_qr(urls[0])
+        if active:
+            self.draw_qr(active, multi=multi)
         if self.lan_panel.winfo_manager():
             self.show_lan_panel()
 
-    def draw_qr(self, url):
+    def select_lan_qr(self, url):
+        if url == getattr(self, "lan_qr_url", None):
+            return
+        self.lan_qr_url = url
+        for link, btn in getattr(self, "_lan_qr_buttons", {}).items():
+            btn.update_label("二维码", link == url)
+        self.draw_qr(url, multi=len(getattr(self, "_lan_qr_buttons", {})) > 1)
+        if self.lan_panel.winfo_manager():
+            self.show_lan_panel()
+
+    def draw_qr(self, url, *, multi=False):
         """把链接画成二维码（白底黑块，无论深浅主题都便于扫码）。"""
-        from .qr import encode
+        from .qr import cached_matrix
         try:
-            matrix = encode(url)
+            matrix = cached_matrix(url)
         except ValueError:
             return
+        old = getattr(self, "_lan_qr_row", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
         cell, quiet = 3, 3
         size = (len(matrix) + quiet * 2) * cell
-        row = tk.Frame(self.lan_links, bg=C.PANEL)
+        row = self._lan_qr_row = tk.Frame(self.lan_links, bg=C.FIELD)
         row.pack(fill="x", pady=(4, 0))
         canvas = tk.Canvas(row, width=size, height=size, bg="white", highlightthickness=0)
         canvas.pack(side="left")
@@ -175,7 +206,10 @@ class LanPanelMixin:
                 if dark:
                     x, y = (c + quiet) * cell, (r + quiet) * cell
                     canvas.create_rectangle(x, y, x + cell, y + cell, fill="#000000", width=0)
-        tk.Label(row, text="手机相机或微信\n扫一扫打开", bg=C.PANEL, fg=C.MUTED,
+        host = urlsplit(url).hostname or ""
+        caption = (f"当前：{host}\n手机扫一扫打开\n连不上可点其他「二维码」"
+                   if multi and host else "手机相机或微信\n扫一扫打开")
+        tk.Label(row, text=caption, bg=C.FIELD, fg=C.MUTED,
                  font=("Microsoft YaHei UI", 8), justify="left").pack(side="left", padx=8)
 
     def poll_lan(self, now):
@@ -190,6 +224,7 @@ class LanPanelMixin:
                 self.update_lan_button()
                 self.lan_status.set("启动失败")
             else:
+                self._lan_auto_restarts = 0
                 self.lan_toggle_button.kind = "normal"
                 self.lan_toggle_button.update_label("关闭手机同步", True)
                 self.update_lan_button()
@@ -202,6 +237,20 @@ class LanPanelMixin:
                 self.lan_status.set("已开启")
                 self.show_lan_links(self.lan_urls)
         if self.lan is None:
+            return
+        if getattr(self.lan, "failed", False):
+            logging.warning("手机同步监听中断，准备恢复")
+            self.lan_stopping, self.lan = self.lan, None
+            restarts = getattr(self, "_lan_auto_restarts", 0)
+            if restarts < 3:
+                self._lan_auto_restarts = restarts + 1
+                self.lan_status.set("监听中断，正在重连…")
+                self.start_lan()
+            else:
+                self.lan_toggle_button.kind = "primary"
+                self.lan_toggle_button.update_label("开启手机同步")
+                self.update_lan_button()
+                self.lan_status.set("监听已中断，请重新开启")
             return
 
         self.drain_lan_actions(32)
@@ -232,12 +281,16 @@ class LanPanelMixin:
             self.lan_sweep_dirty = False
         if now - self.lan_published >= .2:
             fix = self.fix
+            mstate = getattr(self, "mount_state", None)
             state = dict(region=self.region, region_name=REGIONS[self.region],
                          x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
                          heading=float(self.heading) if self.heading is not None else None,
                          score=float(fix.score) if fix else None, state=self.chip.text,
                          fix=fix is not None, trail=[(float(x), float(y)) for x, y in self.trail],
                          m_per_px=METERS_PER_PIXEL[self.region], map_ready=self.region in self.maps,
+                         sweep_enabled=bool(self.sweep.enabled),
+                         mounted=bool(self.sweep.enabled and mstate and mstate.mounted),
+                         dash_ready=bool(self.sweep.enabled and mstate and mstate.dash_ready),
                          tiles=self.lan.tile_revision, icons=self.lan.icon_revision)
             if state != self.lan_state:
                 self.lan_state = state

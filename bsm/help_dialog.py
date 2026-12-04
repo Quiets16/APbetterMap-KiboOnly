@@ -8,10 +8,10 @@ from PIL import Image, ImageTk
 from .capture import ancestor
 from .mapdata import RESOURCES
 from .routes import ROUTE_AUTHOR, ROUTE_VIDEO_TITLE, ROUTE_VIDEO_URL
-from .theme import C, dark_title, recolor
+from .theme import C, apply_window_chrome, dark_title, recolor
 from .version import VERSION
 from . import widgets
-from .widgets import Pill
+from .widgets import FluentScrollbar, Pill
 
 REPO_URL = "https://github.com/Quiets16/APbetterMap-KiboOnly"
 UPSTREAM_URL = "https://github.com/KaCarl19/APbetterMap"
@@ -22,8 +22,8 @@ GUIDE_IMAGE_REL = ("assets", "refresh_guide.jpg")
 USAGE_SECTIONS = (
     (
         "1. 自动定位与扫图覆盖",
-        "游戏需设置为窗口或无边框全屏并保持左上角小地图可见（支持国服/海外服自动识别；网页云玩或串流可在「设置 → 目标窗口」手动绑定窗口）。地图保留奇波、地区首领、奇波蛋与传送点位。"
-        "按 S 或点击顶栏「◎ 扫图」开启今日扫图：骑乘状态覆盖半径 100 米、步行状态 35 米；每 15 秒自动触发一次覆盖扫描，"
+        "游戏需设置为窗口或无边框全屏并保持左上角小地图可见（支持国服/海外服自动识别；点击底部状态栏左侧「未找到游戏 / 选择窗口」或在「设置 → 目标窗口」可搜索并绑定云玩/串流窗口）。地图保留奇波、地区首领、奇波蛋与传送点位。"
+        "按 S 或点击顶栏「扫图」开启今日扫图：骑乘状态覆盖半径 100 米、步行状态 35 米；每 15 秒自动触发一次覆盖扫描，"
         "按 1 / 2 / 3 切人或上下坐骑会立即重置冷却并触发扫描；记录每日北京时间 04:00 自动重置。"
         "拖动或滚轮缩放后可按 F 或点击定位图标回到当前位置；侧栏按距离列出未覆盖奇波与首领，点击可居中定位。",
     ),
@@ -31,7 +31,9 @@ USAGE_SECTIONS = (
         "2. 自动切人与自动冲刺",
         "在侧栏「扫图」卡片内可开启「自动切人」（间隔 1.0–15.0 秒可调，默认 2.8 秒，循环发送 1/2/3）"
         "与「自动冲刺」（检测到坐骑冲刺冷却完毕自动点按 Shift）。二者均仅在游戏前台且处于骑乘状态时触发（不依赖小地图定位），"
-        "自动切人仅在按住 Alt / Win 时暂停（按住 Shift 跑图或 Ctrl 飞行下降均不中断），自动冲刺在按住 Shift / Alt / Win 时暂停；"
+        "处于星结界面（无小地图且存在星结按钮与星结卡列）时自动暂停并禁止切人/冲刺；"
+        "游戏内按下 T 解除骑乘时会立即停止触发，无需等待读屏刷新；默认开启「按住空格/Ctrl 暂停切人」（按住期间仍正常计时，松开约 0.35 秒后若已满间隔直接切人，可随时关闭），"
+        "Alt / Win 始终安全暂停，自动冲刺在按住 Shift / Alt / Win 时暂停；"
         "可在「设置 → 快捷键」自定义全局开关热键（需含 Ctrl 或 Alt）。"
         "卡片内会显示当前管理员状态，若游戏以管理员权限运行，可直接点击「一键重启」以管理员身份重新启动本工具。",
     ),
@@ -40,14 +42,14 @@ USAGE_SECTIONS = (
         "定位成功后，程序会自动持续监测小地图中出现的特殊奇波标记（支持多只同时出现）：处于边缘指引时按首次出现方向推算约 100 米坐标，"
         "进入小地图内部后自动校准为精确位置，并在主窗口、悬浮小窗与手机端以传送点同等大图标常驻突出显示（展开态右键标点可单个移除，每日 04:00 自动重置）。"
         "捕捉异色 / 星彩 / 闪光（三星彩色天赋）奇波结算界面时，程序通过 Windows 中文 OCR 与图像特征自动识别并保存截图至 data/catches/；"
-        "支持「📷 查看截图」图库预览及一键地图定位，也可手动点击「+ 异色」「+ 星彩」「+ 闪光」或「撤销」。",
+        "支持「查看截图」图库预览及一键地图定位，也可手动点击「+ 异色」「+ 星彩」「+ 闪光」或「撤销」。",
     ),
     (
         "4. 悬浮小窗与窗口操作",
-        "按 Ctrl+M（可在「设置 → 快捷键」修改）或点击顶栏「↗」切换至置顶穿透小窗；"
-        "小窗右上角按钮依次为缩小（−）、放大（+）、移动/调整大小（✥ / ✓，编辑态滚轮可调透明度，不超出屏幕边界）、展开（⤢）。"
-        "展开态支持拖动顶栏移动与八方向边缘调尺寸；在「设置」中可配置对截屏隐身、小窗快捷键提示、展开时置顶及"
-        "「保留已扫过区域奇波标记」（关闭时隐藏已扫区域奇波标点，传送点仍会保持显示）。",
+        "展开态采用 Windows 原生标题栏与边框，支持分屏贴靠与系统缩放，侧栏右边缘支持拖拽调宽并自动记忆；"
+        "按 Ctrl+M（可在「设置 → 快捷键」修改）或点击顶栏右上角小窗图标切换至置顶穿透小窗；"
+        "小窗顶部浮条实时显示区域、定位与扫图状态（未开启扫图显示「扫图未开启」，开启后同步显示骑乘与冲刺状态）；"
+        "小窗右上角矢量按钮依次为缩小、放大、四向移动/调整大小（编辑态滚轮可调透明度，不超出屏幕边界）、展开窗口。",
     ),
     (
         "5. 内置扫图路线指引",
@@ -90,12 +92,13 @@ class HelpDialogMixin:
             self.help_dialog.destroy()
         self.help_dialog = None
 
-    def _recolor_help_dialog(self, mapping):
+    def _recolor_help_dialog(self, _mapping=None):
         win = getattr(self, "help_dialog", None)
         if win is not None and win.winfo_exists():
-            recolor(win, mapping)
             try:
-                dark_title(ancestor(win.winfo_id(), 2) or win.winfo_id(), C.name == "dark")
+                hwnd = ancestor(win.winfo_id(), 2) or win.winfo_id()
+                dark_title(hwnd, C.name == "dark")
+                apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL)
             except Exception:  # noqa: BLE001 — 标题栏改色失败不影响窗口使用
                 pass
 
@@ -169,7 +172,9 @@ class HelpDialogMixin:
         win.configure(bg=C.PANEL)
         try:
             win.update_idletasks()
-            dark_title(ancestor(win.winfo_id(), 2) or win.winfo_id(), C.name == "dark")
+            hwnd = ancestor(win.winfo_id(), 2) or win.winfo_id()
+            dark_title(hwnd, C.name == "dark")
+            apply_window_chrome(hwnd, C.name == "dark", caption_hex=C.PANEL)
         except Exception:  # noqa: BLE001 — 标题栏改色失败不影响使用
             pass
         self.help_dialog = win
@@ -178,7 +183,7 @@ class HelpDialogMixin:
         self._help_photo_size = None
 
         canvas = self.help_canvas = tk.Canvas(win, bg=C.PANEL, highlightthickness=0)
-        scrollbar = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
+        scrollbar = FluentScrollbar(win, canvas.yview, background=C.PANEL)
         canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)

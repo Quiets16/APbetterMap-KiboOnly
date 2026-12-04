@@ -1,27 +1,168 @@
 """蓝原更好的地图 · 一网打尽（APbetterMap-KiboOnly）入口。"""
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
-from queue import Empty, SimpleQueue
+from queue import Empty
 import sys
 from tempfile import TemporaryFile
 from threading import Event, Lock, Thread
 from time import perf_counter, sleep
 
-import cv2
-import numpy as np
+APP_TITLE = "蓝原更好的地图 · 一网打尽"
+SINGLE_MUTEX_NAME = "Local\\APbetterMap-KiboOnly.single"
+WAKE_MESSAGE_NAME = "APbetterMap-KiboOnly.WakeMainWindow"
+POLL_EVENT_LIMIT = 64
+DISMOUNT_SUPPRESS_SECONDS = 1.2
+_RUNTIME_LOCK = Lock()
+_RUNTIME_SYMBOLS = None
+_LAZY_EXPORTS = frozenset({
+    "cv2", "np", "Capture", "CaptureHealth", "configure_process", "load", "setup_logging",
+    "estimate_heading", "analyze_catch_frame", "default_ocr_notice", "is_bottom_white_panel",
+    "detect_minimap_special_kibo", "MountMonitor", "MountState",
+    "detect_mount_state", "inspect_mobile_mount_state", "inspect_mount_state",
+    "StarBondMonitor", "StarBondObservation", "inspect_star_bond_button",
+    "inspect_star_bond_cards", "inspect_star_bond_state",
+    "FILES", "POIIndex",
+    "has_poi_file", "FOG_STATE", "Matcher", "SCALES", "Tracker",
+    "WIDE_SCALES", "ROOT", "MapData", "build_maps", "read_image",
+})
 
-from bsm.capture import Capture, configure_process
-from bsm.config import load, setup_logging
-from bsm.heading import estimate_heading
-from bsm.kibo_catch import analyze_catch_frame, is_bottom_white_panel
-from bsm.minimap_kibo import detect_minimap_special_kibo
-from bsm.mount import MountMonitor, MountState, detect_mount_state, inspect_mount_state
-from bsm.poi import FILES, POIIndex, has_poi_file
-from bsm.locator import FOG_STATE, Matcher, SCALES, Tracker, WIDE_SCALES
-from bsm.mapdata import ROOT, MapData, build_maps, read_image
+
+class LiveEvents:
+    """原地合并高频遥测事件（防主线程卡顿后积压），同时保持离散状态事件完整有序。"""
+
+    telemetry = frozenset({"frame", "roi", "ocr_capability", "capture_hint"})
+
+    def __init__(self):
+        self.pending = OrderedDict()
+        self.lock = Lock()
+
+    def put(self, event):
+        with self.lock:
+            coalesces = event[0] in self.telemetry or event == ("status", "正在校准小地图")
+            key = event[0] if coalesces else object()
+            self.pending[key] = event
+            self.pending.move_to_end(key)
+
+    def get_nowait(self):
+        with self.lock:
+            if not self.pending:
+                raise Empty
+            return self.pending.popitem(last=False)[1]
+
+
+def _load_runtime_symbols():
+    global _RUNTIME_SYMBOLS
+    if _RUNTIME_SYMBOLS is not None:
+        return _RUNTIME_SYMBOLS
+    with _RUNTIME_LOCK:
+        if _RUNTIME_SYMBOLS is not None:
+            return _RUNTIME_SYMBOLS
+        import cv2 as _cv2
+        import numpy as _np
+        from bsm.capture import (
+            Capture as _Capture,
+            CaptureHealth as _CaptureHealth,
+            configure_process as _configure_process,
+        )
+        from bsm.config import load as _load, setup_logging as _setup_logging
+        from bsm.heading import estimate_heading as _estimate_heading
+        from bsm.kibo_catch import (
+            analyze_catch_frame as _analyze_catch_frame,
+            default_ocr_notice as _default_ocr_notice,
+            is_bottom_white_panel as _is_bottom_white_panel,
+        )
+        from bsm.locator import (
+            FOG_STATE as _FOG_STATE,
+            Matcher as _Matcher,
+            SCALES as _SCALES,
+            Tracker as _Tracker,
+            WIDE_SCALES as _WIDE_SCALES,
+        )
+        from bsm.mapdata import (
+            MapData as _MapData,
+            ROOT as _ROOT,
+            build_maps as _build_maps,
+            read_image as _read_image,
+        )
+        from bsm.minimap_kibo import detect_minimap_special_kibo as _detect_minimap_special_kibo
+        from bsm.mount import (
+            MountMonitor as _MountMonitor,
+            MountState as _MountState,
+            detect_mount_state as _detect_mount_state,
+            inspect_mobile_mount_state as _inspect_mobile_mount_state,
+            inspect_mount_state as _inspect_mount_state,
+        )
+        from bsm.star_bond import (
+            StarBondMonitor as _StarBondMonitor,
+            StarBondObservation as _StarBondObservation,
+            inspect_star_bond_button as _inspect_star_bond_button,
+            inspect_star_bond_cards as _inspect_star_bond_cards,
+            inspect_star_bond_state as _inspect_star_bond_state,
+        )
+        from bsm.poi import (
+            FILES as _FILES,
+            POIIndex as _POIIndex,
+            has_poi_file as _has_poi_file,
+        )
+
+        _RUNTIME_SYMBOLS = {
+            "cv2": _cv2,
+            "np": _np,
+            "Capture": _Capture,
+            "CaptureHealth": _CaptureHealth,
+            "configure_process": _configure_process,
+            "load": _load,
+            "setup_logging": _setup_logging,
+            "estimate_heading": _estimate_heading,
+            "analyze_catch_frame": _analyze_catch_frame,
+            "default_ocr_notice": _default_ocr_notice,
+            "is_bottom_white_panel": _is_bottom_white_panel,
+            "detect_minimap_special_kibo": _detect_minimap_special_kibo,
+            "MountMonitor": _MountMonitor,
+            "MountState": _MountState,
+            "detect_mount_state": _detect_mount_state,
+            "inspect_mobile_mount_state": _inspect_mobile_mount_state,
+            "inspect_mount_state": _inspect_mount_state,
+            "StarBondMonitor": _StarBondMonitor,
+            "StarBondObservation": _StarBondObservation,
+            "inspect_star_bond_button": _inspect_star_bond_button,
+            "inspect_star_bond_cards": _inspect_star_bond_cards,
+            "inspect_star_bond_state": _inspect_star_bond_state,
+            "FILES": _FILES,
+            "POIIndex": _POIIndex,
+            "has_poi_file": _has_poi_file,
+            "FOG_STATE": _FOG_STATE,
+            "Matcher": _Matcher,
+            "SCALES": _SCALES,
+            "Tracker": _Tracker,
+            "WIDE_SCALES": _WIDE_SCALES,
+            "ROOT": _ROOT,
+            "MapData": _MapData,
+            "build_maps": _build_maps,
+            "read_image": _read_image,
+        }
+        return _RUNTIME_SYMBOLS
+
+
+def _ensure_runtime_imports():
+    """延迟加载 OpenCV/NumPy 与定位识别依赖，让主窗口先秒开显示再在后台初始化引擎。"""
+    symbols = _load_runtime_symbols()
+    # 使用 setdefault 保留单测通过 patch.object(app, ...) 注入的替身，同时补回退栈删除的符号。
+    ns = globals()
+    for key, value in symbols.items():
+        ns.setdefault(key, value)
+
+
+def __getattr__(name):
+    if name in _LAZY_EXPORTS:
+        symbols = _load_runtime_symbols()
+        value = symbols[name]
+        globals().setdefault(name, value)
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def map_error_message(error):
@@ -30,15 +171,17 @@ def map_error_message(error):
 
 class LiveWorker:
     def __init__(self, hz, region):
-        self.events = SimpleQueue()
+        self.events = LiveEvents()
         self.stop = Event()
         self.sweep_active = Event()
         self.catch_active = Event()
         self.catch_active.set()
         self.map_retry = Event()
+        self._dismount_event = Event()
         self._target_lock = Lock()
         self._target_dirty = Event()
         self.manual_hwnd = None
+        self.preferred_window = None
         self.sampling_paused = set()
         self.sampling_errors = {"抓捕识别": deque(), "骑乘识别": deque(), "小地图特殊奇波": deque()}
         self.region = region
@@ -49,7 +192,31 @@ class LiveWorker:
         """设置手动目标窗口句柄（None 表示恢复自动识别游戏窗口）。"""
         with self._target_lock:
             self.manual_hwnd = int(hwnd) if hwnd else None
+            if self.manual_hwnd is None:
+                self.preferred_window = None
         self._target_dirty.set()
+
+    def set_preferred_window(self, pref):
+        """设置持久化的目标窗口偏好（None 表示恢复自动识别游戏窗口）。"""
+        with self._target_lock:
+            if isinstance(pref, dict):
+                copied = dict(pref)
+                picked = getattr(pref, "picked_hwnd", None)
+                if picked is not None:
+                    copied["picked_hwnd"] = int(picked)
+                self.preferred_window = copied
+            else:
+                self.preferred_window = None
+            self.manual_hwnd = None
+        self._target_dirty.set()
+
+    def notify_manual_dismount(self):
+        """玩家在游戏内按下 T 键解除骑乘：立即重置骑乘去抖并短暂抑制动画残影弹回。"""
+        self._dismount_event.set()
+
+    def _current_target_state(self):
+        with self._target_lock:
+            return self.manual_hwnd, (dict(self.preferred_window) if self.preferred_window else None)
 
     def _current_target_window(self):
         with self._target_lock:
@@ -81,7 +248,7 @@ class LiveWorker:
             return None
 
     def drain(self):
-        while True:
+        for _ in range(POLL_EVENT_LIMIT):
             try:
                 yield self.events.get_nowait()
             except Empty:
@@ -92,6 +259,7 @@ class LiveWorker:
 
     def load_maps(self):
         """逐个区域准备地图：先上次所在的区域，准备好一个就立刻显示，不必等三张都好。"""
+        _ensure_runtime_imports()
         from bsm.mapdata import REGIONS, cache_paths
         first = self.region or getattr(self, "prefer", None)
         order = sorted(REGIONS, key=lambda region: region != first)
@@ -136,6 +304,11 @@ class LiveWorker:
 
     def run(self):
         try:
+            _ensure_runtime_imports()
+            cv2.setNumThreads(2)
+            if getattr(self, "lower_priority_on_start", False):
+                from bsm.capture import lower_process_priority
+                lower_process_priority()
             # Cache building already discovers usable regions independently,
             # including native maps and regions with partial tile coverage.
             maps = self.load_maps()
@@ -172,6 +345,7 @@ class LiveWorker:
             self.status("运行错误，请查看日志")
 
     def track(self, capture, matcher, executor):
+        _ensure_runtime_imports()
         tracker = Tracker(matcher, self.region)
         epoch = 0
         next_wide = 0.0
@@ -184,12 +358,29 @@ class LiveWorker:
         mount_monitor = MountMonitor()
         next_mount_check = 0.0
         last_mount_state = MountState()
+        dismount_suppress_until = 0.0
+        star_bond_monitor = StarBondMonitor()
+        next_star_bond_check = 0.0
+        last_star_bond = False
+        prev_minimap_visible = True
         next_kibo_check = 0.0
         kibo_tracking_active = False
         kibo_last_hit = -1e9
-        if hasattr(capture, "set_manual_hwnd"):
-            capture.set_manual_hwnd(self._current_target_window())
-            self._target_dirty.clear()
+        capture_health = CaptureHealth()
+        last_capture_hint = None
+        last_ocr_notice = None
+
+        def _apply_target_to_capture():
+            hwnd_val, pref_val = self._current_target_state()
+            if pref_val is not None and hasattr(capture, "set_preferred_window"):
+                capture.set_preferred_window(pref_val)
+            elif hasattr(capture, "set_manual_hwnd"):
+                if pref_val is None and hasattr(capture, "set_preferred_window") and hwnd_val is None:
+                    capture.set_preferred_window(None)
+                capture.set_manual_hwnd(hwnd_val)
+
+        _apply_target_to_capture()
+        self._target_dirty.clear()
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -198,12 +389,16 @@ class LiveWorker:
                 epoch += 1
             if self._target_dirty.is_set():
                 self._target_dirty.clear()
-                if hasattr(capture, "set_manual_hwnd"):
-                    capture.set_manual_hwnd(self._current_target_window())
+                _apply_target_to_capture()
                 tracker = Tracker(matcher, tracker.region)
                 epoch += 1
                 next_wide = 0.0
             start = perf_counter()
+            if self._dismount_event.is_set():
+                self._dismount_event.clear()
+                mount_monitor.reset()
+                last_mount_state = MountState()
+                dismount_suppress_until = start + DISMOUNT_SUPPRESS_SECONDS
             calibrating = False
 
             def show_calibration():
@@ -224,6 +419,16 @@ class LiveWorker:
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
             snapshot = capture.window_snapshot
+            fg_ok = getattr(capture, "is_foreground", False) is True and capture_state != "抓屏失败"
+            capture_hint = capture_health.update(
+                start, frame, capture_state,
+                getattr(capture, "fullscreen", False) is True,
+                fg_ok, snapshot[0],
+                dark_client=getattr(capture, "dark_client", False) is True,
+            )
+            if capture_hint != last_capture_hint:
+                last_capture_hint = capture_hint
+                self.events.put(("capture_hint", capture_hint))
             if (capture.circle != previous_circle
                     or getattr(capture, "client_key", None) != previous_key
                     or snapshot[0] != previous_window[0]):
@@ -326,6 +531,10 @@ class LiveWorker:
                         return analyze_catch_frame(full_frame), full_frame
 
                     checked = self.sample_optional("抓捕识别", _check_catch)
+                    ocr_notice = default_ocr_notice()
+                    if ocr_notice != last_ocr_notice:
+                        last_ocr_notice = ocr_notice
+                        self.events.put(("ocr_capability", ocr_notice))
                     catch_result, full_frame = checked if checked is not None else (None, None)
                     if catch_result is not None and catch_result.is_catch_screen:
                         catch_screen_active = True
@@ -340,22 +549,129 @@ class LiveWorker:
             elif catch_screen_active:
                 catch_screen_active = False
                 self.events.put(("catch_clear", None))
+            minimap_vis = bool(tracker.visible)
+            star_bond_eligible = (
+                self.sweep_active.is_set()
+                and not catch_screen_active
+                and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
+            )
+            if star_bond_eligible:
+                if minimap_vis:
+                    if last_star_bond or star_bond_monitor.active:
+                        star_bond_monitor.update(
+                            StarBondObservation(active=False, reason="minimap_visible"),
+                            minimap_visible=True,
+                        )
+                        if last_star_bond:
+                            logging.info("星结状态变化: True -> False (reason=minimap_visible)")
+                            last_star_bond = False
+                            self.events.put(("star_bond_state", False))
+                else:
+                    if prev_minimap_visible or start >= next_star_bond_check:
+                        next_star_bond_check = start + 0.18
+
+                        def _check_star_bond():
+                            obs = None
+                            is_cloud = (getattr(capture, "cloud", False) is True
+                                        and isinstance(getattr(capture, "viewport", None), tuple))
+                            if is_cloud and hasattr(capture, "grab_cloud_view"):
+                                view = capture.grab_cloud_view()
+                                if isinstance(view, np.ndarray):
+                                    obs = inspect_star_bond_state(
+                                        view, minimap_visible=False,
+                                        preferred_layout=star_bond_monitor.preferred_layout,
+                                    )
+                            if obs is None and hasattr(capture, "grab_star_bond_br_roi"):
+                                br_res = capture.grab_star_bond_br_roi()
+                                if (isinstance(br_res, tuple) and len(br_res) == 2
+                                        and isinstance(br_res[0], np.ndarray)):
+                                    br_frame, client_size = br_res
+                                    btn_hit, btn_strong, lay, btn_m = inspect_star_bond_button(
+                                        br_frame, client_size,
+                                        preferred_layout=star_bond_monitor.preferred_layout,
+                                    )
+                                    if not btn_hit:
+                                        obs = StarBondObservation(
+                                            active=False, button_hit=False, cards_hit=False,
+                                            reason="no_button", layout=lay, metrics=btn_m,
+                                        )
+                                    else:
+                                        left_res = (capture.grab_star_bond_left_roi()
+                                                    if hasattr(capture, "grab_star_bond_left_roi") else None)
+                                        if (isinstance(left_res, tuple) and len(left_res) == 3
+                                                and isinstance(left_res[0], np.ndarray)):
+                                            left_frame, l_size, l_origin = left_res
+                                            card_n, has_glow, card_lay, card_m = inspect_star_bond_cards(
+                                                left_frame, l_size, roi_origin=l_origin, preferred_layout=lay,
+                                            )
+                                            cards_hit = bool(
+                                                card_n >= 2 or (card_n == 1 and has_glow and btn_strong)
+                                            )
+                                            obs = StarBondObservation(
+                                                active=cards_hit, button_hit=True, cards_hit=cards_hit,
+                                                reason=("star_bond_full" if card_n >= 2
+                                                        else "star_bond_single_card" if cards_hit
+                                                        else "no_cards"),
+                                                layout=card_lay, metrics={**btn_m, **card_m},
+                                            )
+                            if obs is None:
+                                return None
+                            return star_bond_monitor.update(obs, minimap_visible=False)
+
+                        sb_active = self.sample_optional("星结识别", _check_star_bond, now=start)
+                        if sb_active is not None and sb_active != last_star_bond:
+                            obs = star_bond_monitor.last_observation
+                            m = obs.metrics
+                            logging.info(
+                                "星结状态变化: %s -> %s (reason=%s, layout=%s, btn=%s, cards=%s, "
+                                "paired=%s, conf=%s, r1=%s, r2=%s)",
+                                last_star_bond, sb_active, obs.reason, obs.layout,
+                                obs.button_hit, obs.cards_hit, m.get("paired_n", "-"),
+                                m.get("confidence", "-"), m.get("r1", "-"), m.get("r2", "-"),
+                            )
+                            last_star_bond = sb_active
+                            self.events.put(("star_bond_state", sb_active))
+            elif last_star_bond or star_bond_monitor.active:
+                if last_star_bond:
+                    logging.info("星结状态重置: True -> False")
+                star_bond_monitor.reset()
+                last_star_bond = False
+                self.events.put(("star_bond_state", False))
+            prev_minimap_visible = minimap_vis
             mount_eligible = (
                 self.sweep_active.is_set()
                 and not catch_screen_active
                 and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
             )
-            if mount_eligible:
+            if mount_eligible and not last_star_bond:
                 if start >= next_mount_check:
                     next_mount_check = start + 0.25
 
                     def _check_mount():
-                        roi_frame, client_size = capture.grab_mount_roi()
-                        if roi_frame is None:
-                            return None
-                        obs = inspect_mount_state(
-                            roi_frame, client_size, preferred_layout=mount_monitor.preferred_layout
-                        )
+                        nonlocal dismount_suppress_until
+                        obs = None
+                        is_cloud = (getattr(capture, "cloud", False) is True
+                                    and isinstance(getattr(capture, "viewport", None), tuple))
+                        if is_cloud and hasattr(capture, "grab_cloud_view"):
+                            view = capture.grab_cloud_view()
+                            if view is not None:
+                                obs = inspect_mobile_mount_state(view)
+                                if obs.kind == "no_hud":
+                                    obs = inspect_mount_state(
+                                        view, preferred_layout=mount_monitor.preferred_layout
+                                    )
+                        if obs is None:
+                            roi_frame, client_size = capture.grab_mount_roi()
+                            if roi_frame is None:
+                                return None
+                            obs = inspect_mount_state(
+                                roi_frame, client_size, preferred_layout=mount_monitor.preferred_layout
+                            )
+                        if start < dismount_suppress_until:
+                            if obs.kind == "on_foot":
+                                dismount_suppress_until = 0.0
+                            elif obs.kind == "mounted":
+                                return MountState(False, False)
                         return mount_monitor.update_observation(obs)
 
                     mstate = self.sample_optional("骑乘识别", _check_mount, now=start)
@@ -365,14 +681,15 @@ class LiveWorker:
                             m = obs.metrics
                             logging.info(
                                 "骑乘状态变化: %s -> %s (kind=%s, reason=%s, layout=%s, "
-                                "s2_v=%s, bg_v=%s, dc=%s, rx=%s, k2=%s, k3=%s, k4=%s)",
+                                "s2_v=%s, bg_v=%s, dc=%s, rx=%s, k2=%s, k3=%s, k4=%s, keycaps=%s)",
                                 last_mount_state.mounted, mstate.mounted, obs.kind, obs.reason, obs.layout,
                                 m.get("s2_v", "-"), m.get("bg_v", "-"), m.get("s2_dc", "-"),
                                 m.get("s2_rx", "-"), m.get("k2", "-"), m.get("k3", "-"), m.get("k4", "-"),
+                                m.get("keycaps", "-"),
                             )
                         last_mount_state = mstate
                         self.events.put(("mount_state", mstate))
-            elif last_mount_state != MountState():
+            elif not mount_eligible and last_mount_state != MountState():
                 if last_mount_state.mounted:
                     reason = (
                         "sweep_off" if not self.sweep_active.is_set()
@@ -387,7 +704,10 @@ class LiveWorker:
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
 
-def timed_search(matcher, frame, region, scales=SCALES, clean=None):
+def timed_search(matcher, frame, region, scales=None, clean=None):
+    _ensure_runtime_imports()
+    if scales is None:
+        scales = SCALES
     start = perf_counter()
     if clean is None:
         fix = matcher.global_search(frame, scales, region)
@@ -401,6 +721,7 @@ def timed_search(matcher, frame, region, scales=SCALES, clean=None):
 
 
 def replay(folder, matcher, region=None):
+    _ensure_runtime_imports()
     tracker = Tracker(matcher, region)
     paths = sorted(folder.glob("*.png"))
     if not paths:
@@ -423,6 +744,8 @@ def replay(folder, matcher, region=None):
 
 
 def selftest(folder):
+    _ensure_runtime_imports()
+    cv2.setNumThreads(2)
     maps = {region: MapData(region) for region in build_maps(status=print)}
     matcher = Matcher(maps)
     total = locked = 0
@@ -444,25 +767,112 @@ def make_lan(maps_getter):
     return LanServer(maps_getter)
 
 
-def bring_existing_window_to_front():
-    """已经开着一个时：把它的窗口调到最前面（用户主动双击启动，属于正常激活）；
-    如果窗口所在的显示器已断开（窗口在所有屏幕之外），先挪回主屏幕。"""
+def _acquire_single_instance(wait_single=False):
+    """创建命名互斥锁进行单实例检测（使用 use_last_error=True 避免 GetLastError 竞态）。"""
+    if sys.platform != "win32":
+        return None, False
     import ctypes
     from ctypes import wintypes as w
-    from bsm import capture as cap
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_mutex = kernel.CreateMutexW
+    create_mutex.restype = w.HANDLE
+    create_mutex.argtypes = (w.LPVOID, w.BOOL, w.LPCWSTR)
+    close_handle = kernel.CloseHandle
+    close_handle.restype = w.BOOL
+    close_handle.argtypes = (w.HANDLE,)
+
+    def _try_once():
+        handle = create_mutex(None, False, SINGLE_MUTEX_NAME)
+        err = ctypes.get_last_error()
+        # 183 = ERROR_ALREADY_EXISTS；5 = ERROR_ACCESS_DENIED（已有管理员实例持有互斥锁）
+        already = (err == 183) or (not handle and err == 5)
+        return handle, already
+
+    handle, already = _try_once()
+    if already and wait_single:
+        for _ in range(35):
+            if handle:
+                close_handle(handle)
+            sleep(0.15)
+            handle, already = _try_once()
+            if not already:
+                break
+    return handle, already
+
+
+def bring_existing_window_to_front(wait_seconds=3.0):
+    """已经开着一个时：唤醒并把它的窗口调到最前面（支持最小化、小窗穿透态、管理员实例及启动中交接）；
+    如果窗口所在的显示器已断开（窗口在所有屏幕之外），先挪回主屏幕。"""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes as w
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
     except OSError:
         pass
-    hwnd = cap.user.FindWindowW(None, "蓝原更好的地图 · 一网打尽")
+    user = ctypes.WinDLL("user32", use_last_error=True)
+
+    def _bind(name, restype, *argtypes):
+        fn = getattr(user, name)
+        fn.restype = restype
+        fn.argtypes = argtypes
+        return fn
+
+    find_window = _bind("FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
+    is_iconic = _bind("IsIconic", w.BOOL, w.HWND)
+    show_window = _bind("ShowWindow", w.BOOL, w.HWND, ctypes.c_int)
+    set_foreground = _bind("SetForegroundWindow", w.BOOL, w.HWND)
+    monitor_from_window = _bind("MonitorFromWindow", w.HMONITOR, w.HWND, w.DWORD)
+    set_window_pos = _bind("SetWindowPos", w.BOOL, w.HWND, w.HWND, *([ctypes.c_int] * 4), w.UINT)
+    get_window_pid = _bind("GetWindowThreadProcessId", w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
+    allow_set_fg = _bind("AllowSetForegroundWindow", w.BOOL, w.DWORD)
+    register_msg = _bind("RegisterWindowMessageW", w.UINT, w.LPCWSTR)
+    post_message = _bind("PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+    hwnd = find_window(None, APP_TITLE)
+    if not hwnd and wait_seconds > 0:
+        deadline = perf_counter() + float(wait_seconds)
+        while not hwnd and perf_counter() < deadline:
+            sleep(0.05)
+            hwnd = find_window(None, APP_TITLE)
     if not hwnd:
+        return False
+    pid = w.DWORD()
+    get_window_pid(hwnd, ctypes.byref(pid))
+    if pid.value:
+        allow_set_fg(pid.value)
+    wake_msg = register_msg(WAKE_MESSAGE_NAME)
+    if wake_msg:
+        post_message(hwnd, wake_msg, 0, 0)
+    if is_iconic(hwnd):
+        show_window(hwnd, 9)  # SW_RESTORE
+    if not monitor_from_window(hwnd, 0):  # MONITOR_DEFAULTTONULL：不在任何显示器上
+        set_window_pos(hwnd, None, 80, 80, 0, 0, 0x0001 | 0x0004)  # NOSIZE | NOZORDER
+    show_window(hwnd, 5)  # SW_SHOW
+    set_foreground(hwnd)
+    return True
+
+
+def _show_fatal_error(error):
+    """无控制台打包模式下若启动异常，弹出原生错误提示框，避免静默退出表现为“点击无反应”。"""
+    if sys.platform != "win32" or sys.stderr is not None:
         return
-    if cap.iconic(hwnd):
-        cap.show_window(hwnd, 9)  # SW_RESTORE
-    if not cap.monitor_from_window(w.HWND(hwnd), 0):  # MONITOR_DEFAULTTONULL：不在任何显示器上
-        cap.set_window_pos(w.HWND(hwnd), None, 80, 80, 0, 0, 0x0001 | 0x0004)  # NOSIZE | NOZORDER
-    cap.show_window(hwnd, 5)  # SW_SHOW
-    cap.set_foreground(hwnd)
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        msg_box = user.MessageBoxW
+        msg_box.restype = ctypes.c_int
+        msg_box.argtypes = (w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT)
+        msg_box(
+            None,
+            f"程序启动失败：{error}\n\n请查看软件目录下 logs/bsm.log 获取详细信息。",
+            APP_TITLE,
+            0x00000010,  # MB_OK | MB_ICONERROR
+        )
+    except OSError:
+        pass
 
 
 def main():
@@ -470,51 +880,55 @@ def main():
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
     parser.add_argument("--wait-single", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    cv2.setNumThreads(2)
     if args.selftest:
         selftest(args.selftest)
         return
-    import ctypes
-    # 单实例：已经开着就直接退出（不弹窗、不抢焦点）；管理员重启交接时短等旧实例释放互斥锁
-    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\APbetterMap-KiboOnly.single")
-    if ctypes.windll.kernel32.GetLastError() == 183 and args.wait_single:
-        for _ in range(35):
-            if _mutex:
-                ctypes.windll.kernel32.CloseHandle(_mutex)
-            sleep(0.15)
-            _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\APbetterMap-KiboOnly.single")
-            if ctypes.windll.kernel32.GetLastError() != 183:
-                break
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    # 最先做单实例检测（不加载 OpenCV/Tk/PIL，重复双击可在百毫秒内直接唤起已有窗口）
+    _mutex, already_running = _acquire_single_instance(wait_single=args.wait_single)
+    if already_running:
+        if _mutex and sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes as w
+            close_handle = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+            close_handle.argtypes = (w.HANDLE,)
+            close_handle(w.HANDLE(_mutex))
         bring_existing_window_to_front()
         return
-    configure_process()
-    startup_error = None
+
+    hotkey = switch_hotkey = sprint_hotkey = None
     try:
-        with TemporaryFile(dir=ROOT):
-            pass
-        setup_logging(console=sys.stderr is not None)
-    except OSError as error:
-        startup_error = map_error_message(f"软件目录或日志目录无法写入（{error}）")
-    import tkinter as tk
-    from bsm.ui import MapWindow
-    settings = load()
-    settings.pop("calibration", None)
-    from bsm.hotkey import GlobalHotkey
-    hotkey = GlobalHotkey(binding_id=1)
-    switch_hotkey = GlobalHotkey(binding_id=2)
-    sprint_hotkey = GlobalHotkey(binding_id=3)
-    try:
-        from bsm.capture import foreground
-        previous = foreground()  # 启动前的前台窗口（通常是游戏），稍后还给它
+        from bsm.capture import enable_dpi_awareness, foreground
+        from bsm.config import load as load_config, setup_logging as init_logging
+        from bsm.mapdata import RESOURCES, ROOT as APP_ROOT
+
+        enable_dpi_awareness()
+        startup_error = None
+        try:
+            with TemporaryFile(dir=APP_ROOT):
+                pass
+            init_logging(console=sys.stderr is not None)
+        except OSError as error:
+            startup_error = map_error_message(f"软件目录或日志目录无法写入（{error}）")
+
+        previous = foreground()  # 启动前的前台窗口（仅当为游戏窗口时避免抢焦点）
         try:  # 让任务栏显示本软件自己的图标，而不是 Python 的
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("APbetterMap-KiboOnly")
         except (AttributeError, OSError):
             pass
+
+        import tkinter as tk
+        from bsm.hotkey import FALLBACK_OVERLAY_KEYS, GlobalHotkey
+        from bsm.ui import MapWindow
+
+        settings = load_config()
+        settings.pop("calibration", None)
+        hotkey = GlobalHotkey(binding_id=1)
+        switch_hotkey = GlobalHotkey(binding_id=2)
+        sprint_hotkey = GlobalHotkey(binding_id=3)
+
         root = tk.Tk()
         root.withdraw()
-        from bsm.mapdata import RESOURCES
         icon = RESOURCES / "assets" / "app.ico"
         if icon.exists():
             try:
@@ -523,25 +937,55 @@ def main():
                 logging.warning("无法设置窗口图标", exc_info=True)
         worker = LiveWorker(float(settings["hz"]), None)
         worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
-        if startup_error:
-            worker.events.put(("loading", startup_error))
-            worker.status(startup_error)
-        Thread(target=worker.run, daemon=True, name="地图定位").start()
+        worker.lower_priority_on_start = True
         window = MapWindow(root, settings, worker, make_lan, hotkey, switch_hotkey, sprint_hotkey)
         window.show(previous)
-        if not hotkey.start(window.overlay.settings["hotkey"]):
-            window.overlay_key_notice.set("快捷键被占用")
+        if startup_error:
+            window.show_loading(startup_error)
+            window.status.set(startup_error)
+        else:
+            window.show_loading("正在初始化地图引擎…")
+        # 先把主窗口完整绘制到屏幕，再启动后台线程加载 OpenCV 与地图缓存，避免首帧被阻塞
+        root.update()
+        Thread(target=worker.run, daemon=True, name="地图定位").start()
+        saved_hk = window.overlay.settings["hotkey"]
+        if not hotkey.start(saved_hk):
+            used = {window.overlay.settings.get("auto_switch_hotkey", ""),
+                    window.overlay.settings.get("auto_sprint_hotkey", "")}
+            recovered = None
+            for cand in FALLBACK_OVERLAY_KEYS:
+                if cand != saved_hk and cand not in used and hotkey.start(cand):
+                    recovered = cand
+                    break
+            if recovered:
+                window.overlay.settings["hotkey"] = recovered
+                for btn in window.hotkey_control("hotkey")[0]:
+                    btn.update_label(recovered, False)
+                if hasattr(window, "compact_button"):
+                    window.compact_button.tip = f"收起为穿透小窗 ({recovered})"
+                window.schedule_save()
+                window.overlay_key_notice.set(f"原快捷键 {saved_hk} 被占用，已自动切换为 {recovered}")
+                window.status.set(f"原快捷键 {saved_hk} 被其他程序占用，已自动切换为 {recovered}")
+            else:
+                window.overlay_key_notice.set("快捷键被占用")
         for key, binding in (("auto_switch_hotkey", switch_hotkey), ("auto_sprint_hotkey", sprint_hotkey)):
             combo = window.overlay.settings.get(key, "")
             if combo and not binding.start(combo):
                 window.overlay_key_notice.set("快捷键被占用")
         root.mainloop()
-    except Exception:
+    except Exception as error:
         logging.exception("蓝原更好的地图 · 一网打尽启动失败")
+        _show_fatal_error(error)
     finally:
-        hotkey.stop()
-        switch_hotkey.stop()
-        sprint_hotkey.stop()
+        for binding in (hotkey, switch_hotkey, sprint_hotkey):
+            if binding is not None:
+                binding.stop()
+        if _mutex and sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes as w
+            close_handle = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+            close_handle.argtypes = (w.HANDLE,)
+            close_handle(w.HANDLE(_mutex))
 
 
 if __name__ == "__main__":

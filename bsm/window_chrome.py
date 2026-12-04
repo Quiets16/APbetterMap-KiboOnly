@@ -1,11 +1,25 @@
-"""无边框展开态窗口位置校验、标题栏拖拽与八方向边缘调尺寸。"""
+"""展开态窗口位置校验与默认尺寸自适应（窗口标题栏与八方向缩放由 Windows 原生框体承接）。"""
 import ctypes
 from ctypes import wintypes as w
 import re
-import tkinter as tk
+import sys
 
 from . import capture, widgets
-from .overlay import resize_rect_edges
+
+_SWP_SHOWWINDOW = 0x0040
+_SWP_FRAMECHANGED = 0x0020
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+
+
+def _parse_geometry(geometry):
+    match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", str(geometry).strip())
+    if not match:
+        return None
+    width, height = int(match[1]), int(match[2])
+    x = int(match[3].replace("+-", "-").lstrip("+"))
+    y = int(match[4].replace("+-", "-").lstrip("+"))
+    return width, height, x, y
 
 
 def geometry_on_screen(geometry):
@@ -26,153 +40,94 @@ def geometry_on_screen(geometry):
 
 
 class WindowChromeMixin:
-    """展开态无边框窗口的拖动、默认尺寸自适应与八方向调尺寸。"""
+    """展开态原生窗口居中定位与内容自适应尺寸计算。"""
+
+    def _ideal_expanded_size(self):
+        self.root.update_idletasks()
+        scale = widgets.SCALE
+        bar_h = max((widget.winfo_reqheight() for widget in self._toolbar_widgets), default=28) + round(14 * scale)
+        chrome_h = (max(self.topbar.winfo_reqheight(), bar_h)
+                    + self.top_sep.winfo_reqheight()
+                    + max(self.status_bar.winfo_reqheight(), round(32 * scale))
+                    + max(self.tab_bar.winfo_reqheight(), round(32 * scale))
+                    + round(28 * scale))
+        settings_h = self.settings_body.winfo_reqheight() + round(10 * scale)
+        sweep_min_h = sum(
+            child.winfo_reqheight()
+            for child in self.sweep_tab.winfo_children()
+            if child is not getattr(self, "sweep_list", None)
+        ) + round(widgets.ROW_HEIGHT * 5.2) + round(44 * scale)
+        need_h = chrome_h + max(settings_h, sweep_min_h)
+        sidebar_px = round(getattr(self, "sidebar_width", 324) * scale)
+        need_w = max(round(980 * min(scale, 1.25)), sidebar_px + max(round(620 * scale), round(need_h * 0.78)))
+        return need_w, need_h
+
+    def _compute_centered_geometry(self, min_w=None, min_h=None):
+        need_w, need_h = self._ideal_expanded_size()
+        if min_w is not None:
+            need_w = max(need_w, int(min_w))
+        if min_h is not None:
+            need_h = max(need_h, int(min_h))
+        bounds = self.overlay.screen_bounds(work_area=True) if hasattr(self, "overlay") else None
+        if bounds is not None:
+            wx, wy, ww, wh = bounds
+        else:
+            wx, wy = 0, 0
+            ww = max(640, self.root.winfo_screenwidth())
+            wh = max(480, self.root.winfo_screenheight() - 48)
+        frame_w = round(16 * widgets.SCALE)
+        frame_h = round(42 * widgets.SCALE)  # 为 Windows 原生标题栏与底边留白
+        max_w = max(640, ww - frame_w - 24)
+        max_h = max(480, wh - frame_h - 24)
+        width = min(max_w, max(960, need_w))
+        height = min(max_h, max(720, need_h))
+        x = wx + max(0, (ww - (width + frame_w)) // 2)
+        y = wy + max(0, (wh - (height + frame_h)) // 2)
+        return f"{width}x{height}+{x}+{y}", (width, height)
 
     def _fit_default_geometry(self):
-        self.root.update_idletasks()
-        bar_h = max((widget.winfo_reqheight() for widget in self._toolbar_widgets), default=30) + round(12 * widgets.SCALE)
-        need_h = (max(self.topbar.winfo_reqheight(), bar_h)
-                  + self.top_sep.winfo_reqheight()
-                  + self.status_bar.winfo_reqheight()
-                  + self.tab_bar.winfo_reqheight()
-                  + self.settings_body.winfo_reqheight()
-                  + round(32 * widgets.SCALE))
-        need_w = max(980, round(960 * min(widgets.SCALE, 1.3)))
-        sw = max(640, self.root.winfo_screenwidth() - 60)
-        sh = max(480, self.root.winfo_screenheight() - 60)
-        width = min(sw, max(980, need_w))
-        height = min(sh, max(760, need_h))
-        x = max(0, min(80, sw - width))
-        y = max(0, min(60, sh - height))
-        self.expanded_geometry = f"{width}x{height}+{x}+{y}"
+        geom, _ = self._compute_centered_geometry()
+        self.expanded_geometry = geom
         self.root.geometry(self.expanded_geometry)
 
-    def _start_window_drag(self, event):
-        if self.mode == "expanded":
-            self._win_drag = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())
+    def _center_expanded_geometry(self):
+        """展开主窗时置于屏幕中央，并保证窗口大小能完整展示侧栏全部信息。"""
+        geom, _ = self._compute_centered_geometry()
+        self.expanded_geometry = geom
+        return geom
 
-    def _drag_window(self, event):
-        if not self._win_drag or self.mode != "expanded":
+    def _apply_centered_expanded_geometry(self):
+        """将展开主窗应用到工作区正中（规避 Win32 原地改样式后 Tkinter 忽略 +x+y 坐标的已知问题）。"""
+        geom = self._center_expanded_geometry()
+        self.root.geometry(geom)
+        parsed = _parse_geometry(geom)
+        if parsed is None or sys.platform != "win32":
             return
-        x0, y0, wx, wy = self._win_drag
-        nx, ny = wx + (event.x_root - x0), wy + (event.y_root - y0)
-        width, height = self.root.winfo_width(), self.root.winfo_height()
-        self.expanded_geometry = f"{width}x{height}+{nx}+{ny}"
-        self.root.geometry(f"+{nx}+{ny}")
-
-    def _end_window_drag(self, _):
-        self._win_drag = None
-
-    def _install_edge_resize(self):
-        tag = "WinEdge"
-        self.root.bind_class(tag, "<Motion>", self._edge_motion)
-        self.root.bind_class(tag, "<ButtonPress-1>", self._edge_press)
-        self.root.bind_class(tag, "<B1-Motion>", self._edge_drag)
-        self.root.bind_class(tag, "<ButtonRelease-1>", self._edge_release)
-
-        def attach(widget):
-            tags = widget.bindtags()
-            if tag not in tags:
-                widget.bindtags((tag, *tags))
-            for child in widget.winfo_children():
-                attach(child)
-
-        attach(self.root)
-
-    def _edge_dirs(self, x_root, y_root, widget=None):
-        if self.mode != "expanded":
-            return (False, False, False, False)
-        if widget is getattr(self, "resize_grip", None):
-            return (False, True, False, True)
-        ww, wh = self.root.winfo_width(), self.root.winfo_height()
-        if ww <= 1 or wh <= 1:
-            return (False, False, False, False)
-        rx = x_root - self.root.winfo_rootx()
-        ry = y_root - self.root.winfo_rooty()
-        m = max(5, round(5 * widgets.SCALE))
-        tm = max(4, round(4 * widgets.SCALE))
-        cm = max(12, round(12 * widgets.SCALE))
-        if not (rx < m or rx >= ww - m or ry < tm or ry >= wh - m):
-            return (False, False, False, False)
-        on_tb = ry < tm or ry >= wh - m
-        on_lr = rx < m or rx >= ww - m
-        left = rx < (cm if on_tb else m)
-        right = (not left) and rx >= ww - (cm if on_tb else m)
-        top = ry < (cm if on_lr else tm)
-        bottom = (not top) and ry >= wh - (cm if on_lr else m)
-        return (left, right, top, bottom)
-
-    @staticmethod
-    def _edge_cursor(dirs):
-        left, right, top, bottom = dirs
-        if (left and top) or (right and bottom):
-            return "size_nw_se"
-        if (right and top) or (left and bottom):
-            return "size_ne_sw"
-        if left or right:
-            return "size_we"
-        if top or bottom:
-            return "size_ns"
-        return None
-
-    def _apply_edge_cursor(self, widget, cursor):
-        saved = self._edge_cursor_restore
-        if saved is not None:
-            old_w, old_c = saved
-            if old_w is widget and cursor is not None:
-                try:
-                    if widget.cget("cursor") != cursor:
-                        widget.configure(cursor=cursor)
-                except tk.TclError:
-                    pass
-                return
-            try:
-                old_w.configure(cursor=old_c)
-            except tk.TclError:
-                pass
-            self._edge_cursor_restore = None
-        if cursor is not None and widget is not None:
-            try:
-                orig = widget.cget("cursor")
-                self._edge_cursor_restore = (widget, orig)
-                if orig != cursor:
-                    widget.configure(cursor=cursor)
-            except tk.TclError:
-                self._edge_cursor_restore = None
-
-    def _edge_motion(self, event):
-        if self._win_resize is not None:
+        hwnd = getattr(getattr(self, "overlay", None), "hwnd", None)
+        if not hwnd:
             return
-        dirs = self._edge_dirs(event.x_root, event.y_root, event.widget)
-        self._apply_edge_cursor(event.widget, self._edge_cursor(dirs))
-
-    def _edge_press(self, event):
-        dirs = self._edge_dirs(event.x_root, event.y_root, event.widget)
-        if not any(dirs):
-            return
-        self._win_drag = None
-        self._win_resize = (
-            dirs, event.x_root, event.y_root,
-            self.root.winfo_x(), self.root.winfo_y(),
-            self.root.winfo_width(), self.root.winfo_height(),
-        )
-        self._apply_edge_cursor(event.widget, self._edge_cursor(dirs))
-        return "break"
-
-    def _edge_drag(self, event):
-        if not self._win_resize or self.mode != "expanded":
-            return
-        dirs, x0, y0, wx, wy, ww, wh = self._win_resize
-        nx, ny, nw, nh = resize_rect_edges(
-            (wx, wy, ww, wh), dirs, event.x_root - x0, event.y_root - y0,
-            min_size=self.root.minsize(), max_size=(10000, 10000), bounds=None,
-        )
-        self.expanded_geometry = f"{nw}x{nh}+{nx}+{ny}"
-        self.root.geometry(self.expanded_geometry)
-        return "break"
-
-    def _edge_release(self, event):
-        if self._win_resize is not None:
-            self._win_resize = None
-            self._edge_motion(event)
-            return "break"
+        width, height, x, y = parsed
+        try:
+            self.root.update_idletasks()
+            style = capture.get_window_long(hwnd, -16)
+            ex_style = capture.get_window_long(hwnd, -20)
+            rect = w.RECT(0, 0, width, height)
+            ctypes.windll.user32.AdjustWindowRectEx(ctypes.byref(rect), style, False, ex_style)
+            outer_w = max(width, rect.right - rect.left)
+            outer_h = max(height, rect.bottom - rect.top)
+            bounds = self.overlay.screen_bounds(work_area=True)
+            if bounds is not None:
+                wx, wy, ww, wh = bounds
+                outer_x = wx + max(0, (ww - outer_w) // 2)
+                outer_y = wy + max(0, (wh - outer_h) // 2)
+            else:
+                outer_x, outer_y = x, y
+            want_top = bool(self.overlay.settings.get("expanded_topmost", True))
+            insert_after = _HWND_TOPMOST if want_top else _HWND_NOTOPMOST
+            capture.set_window_pos(
+                hwnd, insert_after, outer_x, outer_y, outer_w, outer_h,
+                _SWP_FRAMECHANGED | _SWP_SHOWWINDOW,
+            )
+            self.expanded_geometry = f"{width}x{height}+{outer_x}+{outer_y}"
+        except (OSError, AttributeError, ValueError):
+            pass

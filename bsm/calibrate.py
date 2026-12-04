@@ -14,6 +14,16 @@ def prior_circle(width, height):
     return .1338*base, .1144*base, .0855*base
 
 
+# 云游戏（如 TapTap 云玩）串流的是手机版界面：小地图更靠右下、略大。
+# 比例按游戏画面高度，实测 TapTap 云玩 2404x1352 画面圆环 (250, 212, 144)。
+MOBILE_PRIOR = (.1849, .1568, .1065)
+
+
+def mobile_prior_circle(width, height):
+    base = min(height, width * 9/16)
+    return tuple(ratio * base for ratio in MOBILE_PRIOR)
+
+
 def prior_distance(circle, prior):
     return max(abs(value - expected) for value, expected in zip(circle, prior)) / prior[2]
 
@@ -101,13 +111,71 @@ def detect_minimap(client_bgr, client_size=None):
     return detection
 
 
-def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough=False):
+def game_viewport(frame):
+    """识别云玩/浏览器窗口内的 16:9 实际游戏画面矩形 (left, top, width, height)，自动去标题栏/地址栏/黑边。"""
+    if frame is None or frame.size == 0:
+        return None
+    height, width = frame.shape[:2]
+
+    def edges(lines):
+        stride = max(1, lines.shape[1] // 128)
+        low, high = np.percentile(lines[:, ::stride], (15, 85), axis=1)
+        content = np.max(high - low, axis=1) > 12
+        # 要求连续 5 行有纹理，忽略孤立压缩噪点。
+        starts = np.flatnonzero(np.convolve(content.astype(int), np.ones(5), "valid") == 5)
+        if not starts.size:
+            return [], []
+        gaps = np.flatnonzero(np.diff(starts) >= 12)
+        leading = [starts[0], *starts[gaps + 1]]
+        trailing = [starts[-1] + 5, *(starts[gaps] + 5)]
+        return ([int(i) for i in leading if i < .3 * len(lines)],
+                [int(i) for i in trailing if i > .7 * len(lines)])
+
+    if width < 640 or height < 360:
+        return None
+    tops, bottoms = edges(frame)
+    lefts, rights = edges(frame[height // 3:height * 2 // 3].swapaxes(0, 1))
+    candidates = []
+    for top in tops:
+        for bottom in bottoms:
+            h = bottom - top
+            if h < 360:
+                continue
+            for left in lefts:
+                for right in rights:
+                    w = right - left
+                    if w >= 640 and abs(w / h - 16 / 9) <= .09:
+                        candidates.append((left, top, w, h))
+    return min(candidates, key=lambda rect: (abs(rect[2] / rect[3] - 16 / 9),
+                                            -rect[2] * rect[3]), default=None)
+
+
+def calibrate_cloud_minimap(frame):
+    """云游戏小地图校准：先去标题栏/黑边找到游戏画面，依次按手机版先验、PC 先验与霍夫搜索定位。"""
+    viewport = game_viewport(frame)
+    if viewport is not None:
+        left, top, width, height = viewport
+        view = frame[top:top + height, left:left + width]
+        for prior, hough in ((mobile_prior_circle(width, height), False),
+                             (prior_circle(width, height), False), (None, True)):
+            detection, source = calibrate_minimap(view, prior=prior, use_hough=hough)
+            if detection is not None:
+                x, y, radius, score = detection
+                return (x + left, y + top, radius, score), source, viewport
+    detection, source = calibrate_minimap(frame, wide_search=True)
+    return detection, source, viewport
+
+
+def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough=False,
+                      wide_search=False, prior=None, use_hough=True):
     width, height = client_size or client_bgr.shape[1::-1]
     sw, sh = search_size(width, height)
+    if wide_search:
+        sw, sh = int(.55 * width), int(.60 * height)
     area = client_bgr[:sh, :sw]
     if min(area.shape[:2]) < 20:
         return None, None
-    prior = prior_circle(width, height)
+    prior = prior or prior_circle(width, height)
     gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.float32)
     offsets = np.array([(x, y, r) for x in (-1, 0, 1) for y in (-1, 0, 1)
                         for r in (-1, 0, 1)], dtype=np.float32)
@@ -127,11 +195,14 @@ def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough
         return (*cached, 0.), "cache"
     if detected is not None and not prefer_hough:
         return detected, "prior"
-    hough = _detect_hough(area, gray, height, prior)
+    if not use_hough:
+        return (detected, "prior") if detected else (None, None)
+    hough = (_detect_hough(area, gray, height, prior, wide_search=True) if wide_search
+             else _detect_hough(area, gray, height, prior))
     return (hough, "hough") if hough else (detected, "prior" if detected else None)
 
 
-def _detect_hough(area, full_gray, height, prior):
+def _detect_hough(area, full_gray, height, prior, *, wide_search=False):
     sh, sw = area.shape[:2]
     scale = min(1., 680 / height)
     small = cv2.resize(area, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else area
@@ -156,6 +227,12 @@ def _detect_hough(area, full_gray, height, prior):
     selected = np.unique(np.r_[np.arange(min(4, len(candidates))), np.argsort(score)[-3:], nearest])
     seeds = candidates[selected] / scale
     seeds[:, :2] += .5/scale - .5
+
+    def plausible_position(x, y, r):
+        if wide_search:
+            return .035*height <= r <= .16*height and r <= x < sw-r and r <= y < sh-r
+        return plausible(x, y, r, height)
+
     for step in (1.5/scale, .5/scale):
         offsets = np.array([(x, y, r) for x in range(-2, 3) for y in range(-2, 3)
                             for r in range(-2, 3)], dtype=np.float32) * step
@@ -165,11 +242,11 @@ def _detect_hough(area, full_gray, height, prior):
         seeds = nearby[indices]
     for index in sorted(indices, key=lambda i: (prior_distance(nearby[i], prior), -scores[i])):
         cx, cy, radius = map(float, nearby[index])
-        if not (plausible(cx, cy, radius, height) and radius <= cx < sw-radius
+        if not (plausible_position(cx, cy, radius) and radius <= cx < sw-radius
                 and radius <= cy < sh-radius and quadrants[index] >= 3 and scores[index] >= 6):
             continue
         registered = _register(full_gray, cx, cy, radius)
-        if (registered and plausible(*registered, height)
+        if (registered and plausible_position(*registered)
                 and minimap_visible(crop_roi(area, roi_bounds(*registered)))):
             return *registered, float(scores[index])
     return None

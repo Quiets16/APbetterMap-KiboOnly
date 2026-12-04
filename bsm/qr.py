@@ -3,6 +3,7 @@
 只用于把手机同步链接画成二维码，方便手机扫码打开。
 用法：matrix = encode("http://...")  ->  list[list[bool]]，True 为黑块（不含四周留白）。
 """
+from functools import lru_cache
 
 # ---- GF(256) 运算（本原多项式 0x11D）----
 _EXP = [0] * 512
@@ -249,6 +250,11 @@ def encode(text):
         if best is None or score < best[0]:
             best = (score, grid)
     return best[1]
+
+
+@lru_cache(maxsize=32)
+def cached_matrix(text):
+    return tuple(tuple(row) for row in encode(text))
 
 
 def _write_format_clean(grid, mask, version):

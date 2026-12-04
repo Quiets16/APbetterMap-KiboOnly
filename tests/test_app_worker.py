@@ -190,6 +190,167 @@ class WorkerTests(unittest.TestCase):
             self.assertIsNone(img)
             self.assertIsNone(size)
 
+    def test_live_events_coalesces_telemetry_and_preserves_discrete_order(self):
+        ev = app.LiveEvents()
+        ev.put(("frame", 1))
+        ev.put(("maps", {"xysg": "m"}))
+        ev.put(("frame", 2))
+        ev.put(("status", "正在校准小地图"))
+        ev.put(("status", "其他状态"))
+        ev.put(("status", "正在校准小地图"))
+        ev.put(("capture_hint", "hint1"))
+        ev.put(("capture_hint", "hint2"))
+        ev.put(("roi", (1, None, None)))
+        ev.put(("roi", (2, None, None)))
+        ev.put(("mount_state", MountState(True, True)))
+        ev.put(("mount_state", MountState(False, False)))
+
+        drained = []
+        while True:
+            try:
+                drained.append(ev.get_nowait())
+            except Exception:
+                break
+        # Telemetry slots keep only the latest value; discrete events preserve full sequence.
+        self.assertEqual([p for k, p in drained if k == "frame"], [2])
+        self.assertEqual([p for k, p in drained if k == "capture_hint"], ["hint2"])
+        self.assertEqual([p for k, p in drained if k == "roi"], [(2, None, None)])
+        self.assertEqual([p for k, p in drained if k == "status" and p == "正在校准小地图"], ["正在校准小地图"])
+        self.assertIn(("status", "其他状态"), drained)
+        self.assertEqual([p for k, p in drained if k == "mount_state"],
+                         [MountState(True, True), MountState(False, False)])
+
+    def test_notify_manual_dismount_suppresses_fading_hud_and_clears_early_on_foot(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.catch_active.clear()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, False, False, False, True]
+
+        capture = Mock(cloud=False, fullscreen=False, dark_client=False, is_foreground=True)
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        mount_roi = np.full((90, 260, 3), 80, dtype=np.uint8)
+        capture.grab.side_effect = [(roi_frame, None)] * 4
+        capture.grab_mount_roi.return_value = (mount_roi, (1280, 720))
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        tracker = Mock(visible=True, matchable=False, region="xysg")
+        tracker.step.side_effect = [(Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track")] * 4
+
+        obs_mounted = MountObservation(MountState(True, True), kind="mounted", reason="standard")
+        obs_foot = MountObservation(MountState(False, False), kind="on_foot", reason="foot_hud")
+        # Frame 1: mounted; then T pressed -> Frame 2 (still fading mounted) suppressed;
+        # Frame 3: on_foot clears suppression early; Frame 4: remounted accepted immediately!
+        inspect_seq = [obs_mounted, obs_mounted, obs_foot, obs_mounted]
+        step_idx = 0
+
+        def fake_inspect(*_args, **_kwargs):
+            nonlocal step_idx
+            res = inspect_seq[step_idx]
+            step_idx += 1
+            if step_idx == 1:
+                worker.notify_manual_dismount()
+            return res
+
+        times = []
+        for idx in range(4):
+            base = 1.0 + idx * 0.35
+            times.extend([base, base + 0.01, base + 0.02])
+
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "inspect_mount_state", side_effect=fake_inspect),
+              patch.object(app, "estimate_heading", return_value=0.0),
+              patch.object(app, "perf_counter", side_effect=times)):
+            worker.track(capture, Mock(), Mock())
+
+        mount_events = [payload for evt, payload in worker.drain() if evt == "mount_state"]
+        # First mount emits True; Frame 2 fading mount is suppressed; Frame 4 remount emits True again.
+        self.assertEqual(mount_events, [MountState(True, True), MountState(True, True)])
+
+    def test_capture_health_emits_hint_after_three_seconds_and_winocr_retries(self):
+        health = cap_mod.CaptureHealth()
+        dark_frame = np.zeros((64, 64, 3), dtype=np.uint8)
+        bright_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        self.assertIsNone(health.update(0.0, dark_frame, None, True, True, 10))
+        self.assertIsNone(health.update(2.5, dark_frame, None, True, True, 10))
+        hint = health.update(3.1, dark_frame, None, True, True, 10)
+        self.assertIsNotNone(hint)
+        self.assertIn("全屏", hint)
+        self.assertIsNone(health.update(3.5, bright_frame, None, True, True, 10))
+
+        from bsm import kibo_catch
+        ocr = kibo_catch.WinOcr()
+        ocr.disable("系统 OCR 未就绪")
+        self.assertTrue(ocr.unavailable)
+        self.assertIn("系统 OCR 未就绪", ocr.notice)
+        # Before 30s retry window elapses, initialize does not clear unavailable state.
+        with patch.object(kibo_catch, "monotonic", return_value=ocr._retry_at - 1.0):
+            ocr.initialize()
+            self.assertTrue(ocr.unavailable)
+
+    def test_star_bond_checks_only_when_minimap_hidden_and_clears_immediately_on_return(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.catch_active.clear()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, False, False, False, True]
+
+        capture = Mock(cloud=False, fullscreen=False, dark_client=False, is_foreground=True)
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        br_roi = np.full((120, 180, 3), 50, dtype=np.uint8)
+        left_roi = np.full((320, 100, 3), 50, dtype=np.uint8)
+        mount_roi = np.full((90, 260, 3), 80, dtype=np.uint8)
+        capture.grab.side_effect = [(roi_frame, None)] * 4
+        capture.grab_mount_roi.return_value = (mount_roi, (1280, 720))
+        capture.grab_star_bond_br_roi.return_value = (br_roi, (1280, 720))
+        capture.grab_star_bond_left_roi.return_value = (left_roi, (1280, 720), (0, 115))
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        # Frame 1: minimap visible -> no Star-Bond grab at all
+        # Frame 2: minimap hidden, BR button NOT hit -> early exit, left ROI not grabbed
+        # Frame 3: minimap hidden, BR button hit + left 5 cards hit -> star_bond_state=True
+        # Frame 4: minimap visible again -> star_bond_state=False immediately (0 grabs)
+        vis_seq = [True, False, False, True]
+        step_seq = [
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
+            (None, "小地图不可见", None),
+            (None, "小地图不可见", None),
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
+        ]
+        tracker = Mock(matchable=False, region="xysg")
+        tracker.visible = True
+        idx_box = [0]
+
+        def fake_step(*_args):
+            i = idx_box[0]
+            idx_box[0] += 1
+            tracker.visible = vis_seq[i]
+            return step_seq[i]
+
+        tracker.step.side_effect = fake_step
+        obs_mounted = MountObservation(MountState(True, True), kind="mounted", reason="standard")
+        times = []
+        for idx in range(4):
+            base = 1.0 + idx * 0.30
+            times.extend([base, base + 0.01, base + 0.02])
+
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "inspect_mount_state", return_value=obs_mounted),
+              patch.object(app, "inspect_star_bond_button",
+                           side_effect=[(False, False, "height", {}), (True, True, "height", {"confidence": 160.0})]),
+              patch.object(app, "inspect_star_bond_cards",
+                           return_value=(5, True, "height", {"paired_n": 5})) as cards_mock,
+              patch.object(app, "estimate_heading", return_value=0.0),
+              patch.object(app, "perf_counter", side_effect=times)):
+            worker.track(capture, Mock(), Mock())
+
+        # BR ROI grabbed only on Frames 2 & 3 (minimap hidden); Left ROI grabbed only on Frame 3 (button hit).
+        self.assertEqual(capture.grab_star_bond_br_roi.call_count, 2)
+        self.assertEqual(capture.grab_star_bond_left_roi.call_count, 1)
+        self.assertEqual(cards_mock.call_count, 1)
+        sb_events = [payload for evt, payload in worker.drain() if evt == "star_bond_state"]
+        self.assertEqual(sb_events, [True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

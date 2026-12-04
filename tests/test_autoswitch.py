@@ -4,8 +4,10 @@ import unittest
 from unittest.mock import patch
 
 from bsm import autoswitch
-from bsm.autoswitch import (INPUT, KEY_SCANCODES, KEY_VK, AutoSprint, AutoSwitcher,
-                            is_elevated_mismatch, is_process_admin, restart_as_admin)
+from bsm.autoswitch import (DEFAULT_HOLD_KEYS, DISMOUNT_KEY_VK, INPUT, KEY_SCANCODES, KEY_VK,
+                            AutoSprint, AutoSwitcher, DismountKeyWatcher,
+                            is_elevated_mismatch, is_process_admin, resolve_hold_keys,
+                            restart_as_admin)
 
 
 class AutoSwitchTests(unittest.TestCase):
@@ -44,29 +46,136 @@ class AutoSwitchTests(unittest.TestCase):
         self.assertEqual(switcher.step(10.0, active=True, game_foreground=True, located=True), (False, False))
         self.assertEqual(switcher.step(12.7, active=True, game_foreground=True, located=True), (False, False))
 
-        # Fires '1', then '2' (even while holding Shift), then '3' (even while holding Ctrl), then '1'.
+        # Fires '1', then '2' (even while holding Shift); Ctrl blocks by default (hold_key),
+        # and fires '3' once released after hold_resume_delay (0.35s).
         self.assertEqual(switcher.step(12.8, active=True, game_foreground=True, located=True), (True, False))
         keys_down.add(0x10)  # Shift does NOT block auto-switch
         self.assertEqual(switcher.step(15.6, active=True, game_foreground=True, located=True), (True, False))
         keys_down.clear()
-        keys_down.add(0x11)  # Ctrl (flying descend) does NOT block auto-switch
-        self.assertEqual(switcher.step(18.4, active=True, game_foreground=True, located=True), (True, False))
+        keys_down.add(0x11)  # Ctrl blocks by default in v1.2.1
+        self.assertEqual(switcher.step(18.4, active=True, game_foreground=True, located=True), (False, False))
+        self.assertEqual(switcher.last_block_reason, "hold_key")
         keys_down.clear()
-        self.assertEqual(switcher.step(21.2, active=True, game_foreground=True, located=True), (True, False))
+        self.assertEqual(switcher.step(18.75, active=True, game_foreground=True, located=True), (True, False))
+        self.assertEqual(switcher.step(21.55, active=True, game_foreground=True, located=True), (True, False))
         self.assertEqual(sent, ["1", "2", "3", "1"])
 
         # Alt / Win held blocks sending.
         for vk in (0x12, 0x5B, 0x5C):
             keys_down.add(vk)
-            self.assertEqual(switcher.step(24.0, active=True, game_foreground=True, located=True), (False, False))
+            self.assertEqual(switcher.step(24.35, active=True, game_foreground=True, located=True), (False, False))
             self.assertEqual(switcher.last_block_reason, "modifier")
             keys_down.clear()
 
         # Pause suppresses sending until expiry.
-        switcher.pause_for(3.0, now=24.0)
-        self.assertEqual(switcher.step(26.9, active=True, game_foreground=True, located=True), (False, False))
+        switcher.pause_for(3.0, now=24.35)
+        self.assertEqual(switcher.step(27.25, active=True, game_foreground=True, located=True), (False, False))
         self.assertEqual(switcher.last_block_reason, "paused")
-        self.assertEqual(switcher.step(27.0, active=True, game_foreground=True, located=True), (True, False))
+        self.assertEqual(switcher.step(27.35, active=True, game_foreground=True, located=True), (True, False))
+
+    def test_resolve_hold_keys_accepts_names_ints_and_deduplicates(self):
+        self.assertEqual(DEFAULT_HOLD_KEYS, ("space", "ctrl"))
+        self.assertEqual(resolve_hold_keys(None), (0x20, 0x11))
+        self.assertEqual(resolve_hold_keys([" Space ", "CTRL", "space", "invalid", True, 0x09, "tab"]), (0x20, 0x11, 0x09))
+        self.assertEqual(resolve_hold_keys("shift"), (0x10,))
+        self.assertEqual(resolve_hold_keys([]), ())
+
+    def test_hold_keeps_counting_and_switches_after_delay_when_due(self):
+        sent = []
+        keys_down = set()
+        switcher = AutoSwitcher(
+            keys=["1", "2", "3"],
+            interval=2.8,
+            sender=lambda k: sent.append(k) or True,
+            key_reader=lambda vk: vk in keys_down,
+        )
+
+        # Scenario 1: Holding Space right as mount starts arms next_press=12.8s instead of 0.0 -> 10.95s bug.
+        keys_down.add(0x20)
+        self.assertEqual(switcher.step(10.0, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.last_block_reason, "hold_key")
+        self.assertAlmostEqual(switcher.next_press, 12.8)
+        self.assertEqual(switcher.step(10.6, active=True, game_foreground=True, mounted=True), (False, False))
+        keys_down.clear()
+        self.assertEqual(switcher.step(10.95, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(12.79, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(12.80, active=True, game_foreground=True, mounted=True), (True, False))
+        self.assertEqual(sent, ["1"])
+
+        # Scenario 2: Mid-cycle short jump (13.3 -> 14.3) counts toward 2.8s interval and fires on time at 15.6s.
+        keys_down.add(0x20)
+        self.assertEqual(switcher.step(13.3, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(14.3, active=True, game_foreground=True, mounted=True), (False, False))
+        keys_down.clear()
+        self.assertAlmostEqual(switcher.next_press, 15.6)
+        self.assertEqual(switcher.step(15.59, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(15.60, active=True, game_foreground=True, mounted=True), (True, False))
+        self.assertEqual(sent, ["1", "2"])
+
+        # Scenario 3: Release close to deadline (18.2s) pushes next_press to 18.55s; switches right at 18.55s.
+        keys_down.add(0x20)
+        self.assertEqual(switcher.step(17.1, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(18.2, active=True, game_foreground=True, mounted=True), (False, False))
+        keys_down.clear()
+        self.assertAlmostEqual(switcher.next_press, 18.55)
+        self.assertEqual(switcher.step(18.40, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(18.54, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(18.55, active=True, game_foreground=True, mounted=True), (True, False))
+        self.assertEqual(sent, ["1", "2", "3"])
+
+        # Scenario 4: Long hold (> full 2.8s interval, 19.0 -> 24.0s) switches right after 0.35s delay (24.35s).
+        keys_down.add(0x11)
+        for t in (19.0, 21.5, 24.0):
+            self.assertEqual(switcher.step(t, active=True, game_foreground=True, mounted=True), (False, False))
+        keys_down.clear()
+        self.assertAlmostEqual(switcher.next_press, 24.35)
+        self.assertEqual(switcher.step(24.34, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(24.35, active=True, game_foreground=True, mounted=True), (True, False))
+        self.assertEqual(sent, ["1", "2", "3", "1"])
+
+        # Manual key press while holding Space still updates cycle index & resets timer.
+        keys_down.update((0x20, KEY_VK["2"]))
+        self.assertEqual(switcher.step(25.0, active=True, game_foreground=True, mounted=True), (False, True))
+        keys_down.clear()
+        self.assertEqual(switcher.step(27.8, active=True, game_foreground=True, mounted=True), (True, False))
+        self.assertEqual(sent, ["1", "2", "3", "1", "3"])
+
+        # Disabling hold keys via configure(hold_keys=()) allows switching while holding Space/Ctrl.
+        switcher.configure(hold_keys=())
+        keys_down.update((0x20, 0x11))
+        self.assertEqual(switcher.step(30.6, active=True, game_foreground=True, mounted=True), (True, False))
+        self.assertEqual(sent[-1], "1")
+
+    def test_dismount_key_watcher_rising_edge_and_modifiers(self):
+        keys_down = set()
+        watcher = DismountKeyWatcher(key_reader=lambda vk: vk in keys_down)
+
+        # Not foreground or not mounted resets state and does not trigger.
+        keys_down.add(DISMOUNT_KEY_VK)
+        self.assertFalse(watcher.poll(game_foreground=False, mounted=True))
+        self.assertFalse(watcher.poll(game_foreground=True, mounted=False))
+        keys_down.clear()
+
+        # Rising edge fires once; holding does not re-fire; release + re-press fires again.
+        self.assertFalse(watcher.poll(game_foreground=True, mounted=True))
+        keys_down.add(DISMOUNT_KEY_VK)
+        self.assertTrue(watcher.poll(game_foreground=True, mounted=True))
+        self.assertFalse(watcher.poll(game_foreground=True, mounted=True))
+        keys_down.clear()
+        self.assertFalse(watcher.poll(game_foreground=True, mounted=True))
+        keys_down.add(DISMOUNT_KEY_VK)
+        self.assertTrue(watcher.poll(game_foreground=True, mounted=True))
+        keys_down.clear()
+        self.assertFalse(watcher.poll(game_foreground=True, mounted=True))
+
+        # Modifier combos (Ctrl/Alt/Win + T) do not trigger dismount, while Shift + T (sprinting) does.
+        for mod in (0x11, 0x12, 0x5B, 0x5C):
+            keys_down.update((mod, DISMOUNT_KEY_VK))
+            self.assertFalse(watcher.poll(game_foreground=True, mounted=True))
+            keys_down.clear()
+            self.assertFalse(watcher.poll(game_foreground=True, mounted=True))
+        keys_down.update((0x10, DISMOUNT_KEY_VK))
+        self.assertTrue(watcher.poll(game_foreground=True, mounted=True))
 
     def test_manual_key_edge_syncs_index_and_resets_auto_timer(self):
         sent = []
@@ -174,6 +283,65 @@ class AutoSwitchTests(unittest.TestCase):
 
             with patch("ctypes.windll.shell32.ShellExecuteW", return_value=5):
                 self.assertFalse(restart_as_admin())
+
+    def test_star_bond_blocks_switch_and_sprint_and_ignores_card_selection_keys(self):
+        sent = []
+        sprints = []
+        keys_down = set()
+        switcher = AutoSwitcher(
+            keys=["1", "2", "3"],
+            interval=2.8,
+            sender=lambda k: sent.append(k) or True,
+            key_reader=lambda vk: vk in keys_down,
+        )
+        sprint = AutoSprint(
+            min_interval=1.2,
+            sender=lambda: sprints.append("shift") or True,
+            key_reader=lambda vk: vk in keys_down,
+        )
+
+        # 正常骑乘先进入计时状态
+        self.assertEqual(switcher.step(10.0, active=True, game_foreground=True, mounted=True), (False, False))
+        self.assertGreater(switcher.next_press, 10.0)
+
+        # 进入星结界面后即使到达切人时间点也绝对禁止切人与冲刺，并重置 next_press
+        self.assertEqual(
+            switcher.step(15.0, active=True, game_foreground=True, mounted=True, star_bond=True),
+            (False, False),
+        )
+        self.assertEqual(switcher.last_block_reason, "star_bond")
+        self.assertEqual(switcher.next_press, 0.0)
+        self.assertFalse(
+            sprint.step(15.0, active=True, game_foreground=True, mounted=True, dash_ready=True, star_bond=True)
+        )
+        self.assertEqual(sprint.last_block_reason, "star_bond")
+
+        # 星结界面内玩家手动按 2 切星结卡，不应计为手动切人，也不递增角色下标
+        prev_index = switcher.index
+        keys_down.add(KEY_VK["2"])
+        self.assertEqual(
+            switcher.step(16.0, active=True, game_foreground=True, mounted=True, star_bond=True),
+            (False, False),
+        )
+        self.assertEqual(switcher.index, prev_index)
+        # 退出星结时仍按住 2 键也不会触发假上升沿，并需等满完整一轮间隔才切人
+        self.assertEqual(
+            switcher.step(16.5, active=True, game_foreground=True, mounted=True, star_bond=False),
+            (False, False),
+        )
+        keys_down.clear()
+        self.assertEqual(sent, [])
+        self.assertEqual(sprints, [])
+        # 退出后满 2.8s 正常恢复切人与冲刺
+        self.assertEqual(
+            switcher.step(19.3, active=True, game_foreground=True, mounted=True, star_bond=False),
+            (True, False),
+        )
+        self.assertTrue(
+            sprint.step(19.3, active=True, game_foreground=True, mounted=True, dash_ready=True, star_bond=False)
+        )
+        self.assertEqual(sent, ["1"])
+        self.assertEqual(sprints, ["shift"])
 
 
 if __name__ == "__main__":

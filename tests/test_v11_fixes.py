@@ -190,6 +190,64 @@ class CaptureAndManualWindowTests(unittest.TestCase):
         padded = calibrate.pad_roi(np.zeros((0, 0, 3), dtype=np.uint8), padding)
         self.assertEqual(padded.shape, (35, 40, 3))
 
+    def test_channel_detection_cloud_pages_preferred_window_and_dpi_recalibration(self):
+        # TapTap / Chinese titles & channel exe matching; exclude browser / video pages.
+        self.assertTrue(capture._matches_local_game("AzurPromilia_TapTap", "UnityWndClass", "", 1920, 1080))
+        self.assertTrue(capture._matches_local_game("game_client", "UnrealWindow", "蓝色星原：旅谣", 1920, 1080))
+        self.assertFalse(capture._matches_local_game("chrome", "Chrome_WidgetWin_1", "蓝色星原：旅谣 - Chrome", 1920, 1080))
+        self.assertTrue(capture.cloud_page("云·蓝色星原：旅谣 - 网易云游戏"))
+        self.assertFalse(capture.cloud_page("蓝色星原云玩攻略 - 哔哩哔哩"))
+        self.assertFalse(capture.cloud_page("云·蓝色星原 - TapTap 论坛"))
+
+        # preferred_game_window matches exe + class and prefers picked_hwnd / title keyword
+        pref = capture.GameWindowPreference({"exe_stem": "chrome", "class": "Chrome_WidgetWin_1", "title": "云·蓝色星原"})
+        pref.picked_hwnd = 22
+        wins = [
+            (11, "chrome", "Chrome_WidgetWin_1", "Google", 1920, 1080),
+            (22, "chrome", "Chrome_WidgetWin_1", "云·蓝色星原 - Chrome", 1600, 900),
+            (33, "edge", "Chrome_WidgetWin_1", "云·蓝色星原", 1920, 1080),
+        ]
+        self.assertEqual(capture.preferred_game_window(wins, pref)[0], 22)
+
+        # DPI change triggers recalibration because client_key includes DPI.
+        fake_screen = Mock()
+        fake_screen.grab.return_value = np.zeros((290, 310, 4), dtype=np.uint8)
+        with (patch("mss.mss", return_value=fake_screen),
+              patch.object(capture, "find_game", return_value=17),
+              patch.object(capture, "window_client", return_value=(0, 0, 1920, 1080)),
+              patch.object(capture, "foreground", return_value=17, create=True),
+              patch.object(capture, "window_from_point", create=True),
+              patch.object(capture, "ancestor", return_value=17, create=True),
+              patch.object(capture, "load", return_value={"calibration": {"1920x1080": [144, 123, 92]}}),
+              patch.object(capture.Capture, "window_dpi", side_effect=[96, 144]),
+              patch.object(capture.Capture, "_calibrate") as cal):
+            cap = capture.Capture()
+            cap.grab(0.0)
+            self.assertEqual(cap.client_key[:3], (17, 1920, 1080))
+            self.assertEqual(cap.client_key[4], 96)
+            cal.assert_not_called()  # initial same-resolution grab hits calibration cache
+            cap.grab(1.0)
+            self.assertEqual(cap.client_key[:3], (17, 1920, 1080))
+            self.assertEqual(cap.client_key[4], 144)
+            # DPI change invalidates cached circle and triggers fresh calibration
+            cal.assert_called_once_with(0, 0, 1920, 1080, "1920x1080", recover=False)
+
+    def test_mapdata_read_build_tile_retries_transient_oserror(self):
+        img = np.full((256, 256, 3), 100, dtype=np.uint8)
+        calls = 0
+
+        def flaky(_path):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PermissionError("antivirus lock")
+            return img
+
+        with patch.object(mapdata, "read_image", side_effect=flaky):
+            out = mapdata.read_build_tile(Path("0_0.png"))
+        self.assertIsNotNone(out)
+        self.assertEqual(calls, 2)
+
 
 class LocatorFogAndContinuityTests(unittest.TestCase):
     def test_fog_frame_returns_fog_state_and_disables_matchable(self):
@@ -391,8 +449,8 @@ assert.equal(category({category:"unknown"}).color, "#586577");
 
 
 class SmallBoundaryAndUITests(unittest.TestCase):
-    def test_version_is_1_2(self):
-        self.assertEqual(version.VERSION, "1.2")
+    def test_version_is_1_3(self):
+        self.assertEqual(version.VERSION, "1.3")
 
     def test_scale_length_float_rounding_edge(self):
         # Previously raised ValueError: max() iterable argument is empty
