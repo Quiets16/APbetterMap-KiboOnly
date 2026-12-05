@@ -177,8 +177,15 @@ class UpdateMixin:
         win.title(f"发现新版本 {release.tag}")
         win.configure(bg=C.PANEL)
         win.transient(self.root)
-        win.geometry(f"{round(540 * widgets.SCALE)}x{round(430 * widgets.SCALE)}")
-        win.minsize(round(440 * widgets.SCALE), round(340 * widgets.SCALE))
+        try:
+            sw = max(640, self.root.winfo_screenwidth())
+            sh = max(520, self.root.winfo_screenheight())
+        except tk.TclError:
+            sw, sh = 1920, 1080
+        dw = min(round(560 * widgets.SCALE), sw - 60)
+        dh = min(round(460 * widgets.SCALE), sh - 80)
+        win.geometry(f"{dw}x{dh}")
+        win.minsize(min(round(480 * widgets.SCALE), dw), min(round(360 * widgets.SCALE), dh))
         if self.overlay.settings.get("expanded_topmost", True):
             win.wm_attributes("-topmost", True)
         win.protocol("WM_DELETE_WINDOW", self._close_update_dialog)
@@ -206,30 +213,19 @@ class UpdateMixin:
                 bg=C.PANEL, fg=C.MUTED, font=("Microsoft YaHei UI", 8),
             ).pack(side="right")
 
-        notes_wrap = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
-        notes_wrap.pack(fill="both", expand=True, pady=(0, 8))
-        notes_text = tk.Text(
-            notes_wrap, bg=C.FIELD, fg=C.TEXT, relief="flat", borderwidth=0,
-            highlightthickness=0, wrap="word", padx=10, pady=8,
-            font=("Microsoft YaHei UI", 9),
-        )
-        notes_scroll = FluentScrollbar(notes_wrap, notes_text.yview, background=C.FIELD)
-        notes_text.configure(yscrollcommand=notes_scroll.set)
-        notes_scroll.pack(side="right", fill="y")
-        notes_text.pack(side="left", fill="both", expand=True)
-        notes_text.insert("1.0", release.body or "该版本暂无详细更新日志，可前往发布页查看。")
-        notes_text.configure(state="disabled")
-
-        self._upd_progress_bar = FluentProgressBar(body, background=C.PANEL)
+        # 底部进度与下载操作区先用 side="bottom" 固定锚定，防止日志区在默认高度下把下载按钮挤出视野
+        footer = tk.Frame(body, bg=C.PANEL)
+        footer.pack(side="bottom", fill="x", pady=(6, 0))
+        self._upd_progress_bar = FluentProgressBar(footer, background=C.PANEL)
         self._upd_progress_bar.pack(fill="x", pady=(0, 4))
         self._upd_dl_status = tk.StringVar(value="可直接下载并一键解压覆盖（自动保留 data/ 与 config.json），或手动跳转下载")
         tk.Label(
-            body, textvariable=self._upd_dl_status, bg=C.PANEL, fg=C.MUTED,
+            footer, textvariable=self._upd_dl_status, bg=C.PANEL, fg=C.MUTED,
             anchor="w", justify="left", font=("Microsoft YaHei UI", 8),
-            wraplength=round(500 * widgets.SCALE),
+            wraplength=max(320, dw - 36),
         ).pack(fill="x", pady=(0, 8))
 
-        btn_row = tk.Frame(body, bg=C.PANEL)
+        btn_row = tk.Frame(footer, bg=C.PANEL)
         btn_row.pack(fill="x")
         self._upd_primary_btn = Pill(
             btn_row, self._on_update_primary_action, "下载更新",
@@ -250,6 +246,20 @@ class UpdateMixin:
         Pill(
             btn_row, self._ignore_current_release, "忽略此版本", compact=True,
         ).pack(side="right")
+
+        notes_wrap = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
+        notes_wrap.pack(fill="both", expand=True, pady=(0, 2))
+        notes_text = tk.Text(
+            notes_wrap, bg=C.FIELD, fg=C.TEXT, relief="flat", borderwidth=0,
+            highlightthickness=0, height=8, wrap="word", padx=10, pady=8,
+            font=("Microsoft YaHei UI", 9),
+        )
+        notes_scroll = FluentScrollbar(notes_wrap, notes_text.yview, background=C.FIELD)
+        notes_text.configure(yscrollcommand=notes_scroll.set)
+        notes_scroll.pack(side="right", fill="y")
+        notes_text.pack(side="left", fill="both", expand=True)
+        notes_text.insert("1.0", release.body or "该版本暂无详细更新日志，可前往发布页查看。")
+        notes_text.configure(state="disabled")
 
         self._sync_update_dialog_buttons()
 
