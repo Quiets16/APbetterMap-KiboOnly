@@ -230,7 +230,7 @@ class CanvasViewMixin:
         show_uncovered = self.sweep.visible and (self.sweep.enabled or has_mask) and zoom < .25
         hl_route = self.selected_route_segment if self.mode == "expanded" else None
         key = (data, width, height, zoom, self.region,
-               self.sweep.visible, self.sweep.version, C.name, show_uncovered,
+               self.sweep.visible, self.sweep.highlight_mask, self.sweep.version, C.name, show_uncovered,
                self.route_version, hl_route)
         cached = self.map_cache
         if cached and cached[0] == key:
@@ -244,7 +244,8 @@ class CanvasViewMixin:
         routes = active_segments(self.region, self.route_state())
         visible = viewport_image(data, center, zoom, width + margin * 2, height + margin * 2,
                                  sweep_mask=mask, theme_name=C.name, uncovered=uncovered,
-                                 routes=routes, highlight_route_id=hl_route)
+                                 routes=routes, highlight_route_id=hl_route,
+                                 sweep_highlight=self.sweep.highlight_mask)
         if visible:
             image, x, y = visible
             self.map_photo = ImageTk.PhotoImage(image, master=self.root)
@@ -356,7 +357,6 @@ class CanvasViewMixin:
             return
         reminder = self.overlay.shortcut_reminder(now)
         admin_warn = self.has_admin_auto_warning()
-        capture_hint = getattr(self, "capture_hint", None)
         handle_w = (self.overlay.handle.rect[2] if self.overlay.handle.rect
                     else round(HANDLE_WIDTH * widgets.SCALE))
         loc_text = self._hud_loc_text()
@@ -365,7 +365,10 @@ class CanvasViewMixin:
         mount_key = (bool(mstate.mounted), bool(mstate.dash_ready), star_bond) if (self.sweep.enabled and mstate) else None
         key = (width, height, self.region, loc_text, self.overlay.editing,
                self.overlay.overlap, self.sweep.enabled, mount_key, C.name,
-               self.overlay.settings["hotkey"], reminder, handle_w, admin_warn, capture_hint)
+               self.overlay.settings["hotkey"], self.overlay.settings.get("sweep_hotkey", ""),
+               self.overlay.settings.get("auto_switch_hotkey", ""),
+               self.overlay.settings.get("auto_sprint_hotkey", ""),
+               reminder, handle_w, admin_warn)
         if key == self.hud_chrome_key:
             for item in (self.hud_border, self.hud_status_bg,
                          *getattr(self, "hud_status_extras", ()),
@@ -452,8 +455,6 @@ class CanvasViewMixin:
             hint = "\n".join(filter(None, (hint, WARNING)))
         if admin_warn:
             hint = "\n".join(filter(None, (hint, "⚠ 游戏为管理员运行，请用管理员权限重启以启用自动按键")))
-        if capture_hint:
-            hint = "\n".join(filter(None, (hint, capture_hint)))
         r_text, transient = reminder
         if r_text:
             self.hud_keys_font.configure(size=8)

@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 
 from bsm.mount import (MOBILE_MAIN_BUTTON, MOBILE_SKILL_BUTTONS, MountMonitor, MountObservation,
-                       MountState, detect_mobile_mount_state, detect_mount_state,
+                       MountState, detect_mount_state,
                        inspect_mobile_mount_state, inspect_mount_state, mount_roi)
 
 
@@ -212,7 +212,13 @@ class MountTests(unittest.TestCase):
         self.assertEqual(obs_crop.layout, "base16x9")
 
     def test_mount_monitor_debounce_and_reset(self):
-        mon = MountMonitor(drop_frames=2)
+        mon = MountMonitor(drop_frames=2, enter_frames=2)
+        # Single stray mounted frame must NOT enter mounted state (anti-false-positive).
+        self.assertEqual(mon.update(MountState(True, True)), MountState(False, False))
+        # Interrupted by non-mount frame resets enter counter.
+        self.assertEqual(mon.update(MountState(False, False)), MountState(False, False))
+        self.assertEqual(mon.update(MountState(True, True)), MountState(False, False))
+        # Second consecutive mounted frame confirms mounted=True.
         self.assertEqual(mon.update(MountState(True, True)), MountState(True, True))
         # Single non-mount frame holds mounted=True (clears dash_ready for safety).
         self.assertEqual(mon.update(MountState(False, False)), MountState(True, False))
@@ -220,33 +226,40 @@ class MountTests(unittest.TestCase):
         self.assertEqual(mon.update(MountState(False, False)), MountState(False, False))
 
         mon.update(MountState(True, False))
+        mon.update(MountState(True, False))
+        self.assertEqual(mon.state, MountState(True, False))
         mon.reset()
         self.assertEqual(mon.state, MountState(False, False))
 
     def test_mount_monitor_three_tier_hysteresis(self):
-        mon = MountMonitor(on_foot_drop_frames=2, no_hud_drop_frames=3, uncertain_drop_frames=6)
+        mon = MountMonitor(enter_frames=2, on_foot_drop_frames=2, no_hud_drop_frames=3, uncertain_drop_frames=6)
         mounted_obs = MountObservation(MountState(True, True), kind="mounted", layout="base16x9")
         on_foot_obs = MountObservation(MountState(False, False), kind="on_foot", layout="base16x9")
         no_hud_obs = MountObservation(MountState(False, False), kind="no_hud")
         uncertain_obs = MountObservation(MountState(False, False), kind="uncertain", reason="s2_disc")
 
-        # 1) on_foot drops fast in 2 frames
+        # 0) Single mounted frame stays unmounted and does not pollute preferred_layout.
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(False, False))
+        self.assertIsNone(mon.preferred_layout)
+        # 1) Second consecutive mounted frame enters mounted; on_foot drops fast in 2 frames.
         self.assertEqual(mon.update_observation(mounted_obs), MountState(True, True))
         self.assertEqual(mon.preferred_layout, "base16x9")
         self.assertEqual(mon.update_observation(on_foot_obs), MountState(True, False))
         self.assertEqual(mon.update_observation(on_foot_obs), MountState(False, False))
 
         # 2) no_hud (menu/catch screen) drops in 3 frames
-        mon.update_observation(mounted_obs)
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(False, False))
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(True, True))
         self.assertEqual(mon.update_observation(no_hud_obs), MountState(True, False))
         self.assertEqual(mon.update_observation(no_hud_obs), MountState(True, False))
         self.assertEqual(mon.update_observation(no_hud_obs), MountState(False, False))
 
         # 3) uncertain (glare/VFX) holds for 5 frames and drops on 6th
-        mon.update_observation(mounted_obs)
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(False, False))
+        self.assertEqual(mon.update_observation(mounted_obs), MountState(True, True))
         for _ in range(5):
             self.assertEqual(mon.update_observation(uncertain_obs), MountState(True, False))
-        # Recovery before 6th frame resets absence counter
+        # Recovery before 6th frame resets absence counter immediately (already mounted).
         self.assertEqual(mon.update_observation(mounted_obs), MountState(True, True))
         for _ in range(5):
             self.assertEqual(mon.update_observation(uncertain_obs), MountState(True, False))
@@ -292,15 +305,65 @@ class MountTests(unittest.TestCase):
         # Mobile cloud UI: main button alone -> mounted; main + 2 skill buttons -> on_foot; none -> no_hud
         mob_mount = _make_mobile_cloud_canvas(1280, 720, mounted=True, show_hud=True)
         self.assertEqual(inspect_mobile_mount_state(mob_mount).kind, "mounted")
-        self.assertEqual(detect_mobile_mount_state(mob_mount), MountState(True, False))
 
         mob_foot = _make_mobile_cloud_canvas(1280, 720, mounted=False, show_hud=True)
         self.assertEqual(inspect_mobile_mount_state(mob_foot).kind, "on_foot")
-        self.assertEqual(detect_mobile_mount_state(mob_foot), MountState(False, False))
 
         mob_none = _make_mobile_cloud_canvas(1280, 720, show_hud=False)
         self.assertEqual(inspect_mobile_mount_state(mob_none).kind, "no_hud")
-        self.assertIsNone(detect_mobile_mount_state(mob_none))
+
+    def test_keycap_foot_row_vetoes_fixed_slot_and_blocks_16x10_flip(self):
+        from bsm.mount import _select_pc_observation
+        obs_a = MountObservation(MountState(True, True), kind="mounted", reason="standard", layout="base16x9")
+        obs_b = MountObservation(MountState(False, False), kind="on_foot", reason="keycap_foot_row", layout="base16x9")
+        selected = _select_pc_observation(obs_a, obs_b)
+        self.assertEqual(selected.kind, "on_foot")
+        self.assertEqual(selected.reason, "keycap_foot_row")
+
+        # 16:10 (2560x1600) walking HUD aligned to height: even if fixed slots miss on height,
+        # keycap_foot_row must lock on_foot and never flip to base16x9 mounted.
+        w, h = 2560, 1600
+        foot_16x10 = np.full((h, w, 3), (210, 215, 220), dtype=np.uint8)
+        for dx, key in ((0.307, "Shift"), (0.230, "Q"), (0.148, "E"), (0.067, "R")):
+            _draw_circle_slot(foot_16x10, dx, 0.925, dark_bg=130, ring_v=None, icon="bright")
+            _draw_keycap(foot_16x10, dx, key, shadow=True)
+        obs = inspect_mount_state(foot_16x10, preferred_layout="height")
+        self.assertEqual(obs.kind, "on_foot")
+        self.assertFalse(obs.state.mounted)
+
+    def test_rejects_overwide_glare_edge_triple_and_nodisc_pair(self):
+        # 1) Over-wide glare bar (>0.055) under s2 must NOT qualify as Shift keycap for standard mount.
+        w, h = 1920, 1080
+        glare = np.full((h, w, 3), (120, 130, 110), dtype=np.uint8)
+        _draw_circle_slot(glare, 0.152, 0.925, dark_bg=40, ring_v=None, icon="wing")
+        cx_s2 = int(round(w - 0.152 * h))
+        y_k = int(round(h - 0.025 * h))
+        cv2.rectangle(glare, (cx_s2 - int(0.034 * h), y_k - 6), (cx_s2 + int(0.034 * h), y_k + 6), (250, 250, 250), -1)
+        obs_glare = inspect_mount_state(glare)
+        self.assertFalse(obs_glare.state.mounted)
+
+        # 2) Flush right-edge 3-blob row (dx=0.014 like non-HUD UI) must NOT match keycap_triple.
+        edge_ui = np.full((h, w, 3), (85, 115, 70), dtype=np.uint8)
+        _draw_circle_slot(edge_ui, 0.144, 0.925, dark_bg=45, ring_v=None, icon="bright")
+        _draw_circle_slot(edge_ui, 0.074, 0.925, dark_bg=40, ring_v=None, icon="wing")
+        _draw_keycap(edge_ui, 0.144, "Space")
+        _draw_keycap(edge_ui, 0.074, "Shift")
+        # Single narrow white glyph at dx=0.014 from right edge
+        x_edge = int(round(w - 0.014 * h))
+        cv2.rectangle(edge_ui, (x_edge - 4, y_k - 10), (x_edge + 4, y_k + 2), (250, 250, 250), -1)
+        obs_edge = inspect_mount_state(edge_ui)
+        self.assertNotEqual(obs_edge.reason, "keycap_triple")
+
+        # 3) Two wide labels over textured bright terrain with NO genuine dark discs must NOT match keycap_pair.
+        nodisc = np.full((h, w, 3), (175, 180, 170), dtype=np.uint8)
+        # Mild bright speckle above labels (triggers rim/inner p95 variance without dark discs)
+        for dx in (0.147, 0.074):
+            cx = int(round(w - dx * h))
+            cy = int(round(h - 0.075 * h))
+            cv2.circle(nodisc, (cx, cy), 4, (240, 240, 240), -1)
+            _draw_keycap(nodisc, dx, "Shift", shadow=True)
+        obs_nodisc = inspect_mount_state(nodisc)
+        self.assertFalse(obs_nodisc.state.mounted)
 
 
 if __name__ == "__main__":

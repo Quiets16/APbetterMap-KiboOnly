@@ -341,7 +341,8 @@ class LanServer:
         snapshot = {
             "enabled": bool(payload.get("enabled", False)),
             "visible": bool(payload.get("visible", True)),
-            "keep_swept_pins": bool(payload.get("keep_swept_pins", True)),
+            "highlight_mask": bool(payload.get("highlight_mask", False)),
+            "keep_swept_pins": bool(payload.get("keep_swept_pins", False)),
             "auto_switch": bool(payload.get("auto_switch", False)),
             "switch_interval": float(payload.get("switch_interval", 2.8)),
             "auto_sprint": bool(payload.get("auto_sprint", False)),
@@ -491,7 +492,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with self.lan.lock:
                 data = dict(self.lan.sweep_data.get(region, {
-                    "enabled": False, "visible": True, "keep_swept_pins": True,
+                    "enabled": False, "visible": True, "highlight_mask": False, "keep_swept_pins": False,
                     "auto_switch": False, "switch_interval": 2.8, "auto_sprint": False, "radius_m": 100.0,
                     "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
                     "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},

@@ -265,6 +265,7 @@ class LanPanelMixin:
                 self.lan.publish_sweep(region, {
                     "enabled": self.sweep.enabled,
                     "visible": self.sweep.visible,
+                    "highlight_mask": self.sweep.highlight_mask,
                     "keep_swept_pins": self.sweep.keep_swept_pins,
                     "auto_switch": self.sweep.auto_switch,
                     "switch_interval": self.sweep.switch_interval,

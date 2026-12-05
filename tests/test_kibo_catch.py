@@ -9,7 +9,10 @@ from bsm.kibo_catch import (
     _enhance_dark_text,
     _enhance_white_text,
     analyze_catch_frame,
+    compute_frame_quality,
     detect_rainbow_talent,
+    is_bottom_white_panel,
+    is_whiteout_transition,
 )
 
 
@@ -31,7 +34,6 @@ def _make_catch_canvas(w=1280, h=720, rainbow=False, gold_only=False, bg=(170, 1
         r = int(0.026 * h)
         cv2.circle(img, (cx, cy), r + 3, (255, 255, 255), -1)
         if rainbow:
-            # Multi-hue 3-star rainbow arcs around the talent badge.
             colors = [
                 (90, 110, 255),   # coral/red
                 (100, 210, 255),  # orange/yellow
@@ -48,13 +50,28 @@ def _make_catch_canvas(w=1280, h=720, rainbow=False, gold_only=False, bg=(170, 1
 
 
 class KiboCatchTests(unittest.TestCase):
-    def test_rejects_dark_and_non_catch_screens(self):
+    def test_rejects_dark_whiteout_teleport_and_detail_screens(self):
         dark = np.full((720, 1280, 3), 30, dtype=np.uint8)
         self.assertFalse(analyze_catch_frame(dark, ocr_fn=lambda _: "异色小夜蝠").is_catch_screen)
 
-        bright_without_keywords = np.full((720, 1280, 3), 230, dtype=np.uint8)
-        self.assertFalse(analyze_catch_frame(bright_without_keywords, ocr_fn=lambda _: "").is_catch_screen)
+        # 传送白屏过场：纯白/高亮过曝，即便中央带绿像素+右侧彩色块也必须拦截
+        whiteout = _make_catch_canvas(rainbow=True, bg=(248, 248, 250))
+        self.assertTrue(is_whiteout_transition(whiteout))
+        res_tp = analyze_catch_frame(whiteout, ocr_fn=lambda _: "")
+        self.assertFalse(res_tp.is_catch_screen)
+        self.assertEqual(res_tp.reject_reason, "whiteout_transition")
 
+        # 底部近乎纯白空屏在面板预检直接拦截
+        pure_white_panel = np.full((180, 760, 3), 252, dtype=np.uint8)
+        self.assertFalse(is_bottom_white_panel(pure_white_panel))
+
+        # 无结算文字时仅靠绿色胶囊+闪光不再放行（彻底阻断过场动画/场景误触发）
+        no_text_rainbow = _make_catch_canvas(rainbow=True)
+        res_no_text = analyze_catch_frame(no_text_rainbow, ocr_fn=lambda _: "")
+        self.assertFalse(res_no_text.is_catch_screen)
+        self.assertEqual(res_no_text.reject_reason, "no_catch_anchor")
+
+        # 奇波小屋 / 奇波详情页（底部或页眉黑名单）必须拦截
         kibo_house_rainbow = _make_catch_canvas(rainbow=True)
         self.assertFalse(analyze_catch_frame(
             kibo_house_rainbow,
@@ -64,14 +81,38 @@ class KiboCatchTests(unittest.TestCase):
             kibo_house_rainbow,
             ocr_fn=lambda crop: "奇波小屋 放生" if crop.shape[1] > 600 else "",
         ).is_catch_screen)
+        res_detail_bot = analyze_catch_frame(
+            kibo_house_rainbow,
+            ocr_fn=lambda crop: "放生 资质 属性 技能" if crop.shape[1] > 600 else "60 异色小夜蝠",
+        )
+        self.assertFalse(res_detail_bot.is_catch_screen)
+        self.assertEqual(res_detail_bot.reject_reason, "bot_blacklist")
 
-    def test_detects_normal_variant_star_and_rainbow_talent(self):
-        def fake_ocr(tl_text, bot_text="一键放生 选择小屋"):
-            return lambda crop: bot_text if crop.shape[1] > 600 else tl_text
+        def detail_header_ocr(crop):
+            if crop.shape[1] > 600:
+                return "点击空白区域关闭 查看详情"
+            if crop.shape[0] <= 70:  # 页眉 ROI (0..9%)
+                return "奇波详情"
+            return "60 星彩小夜蝠"
+
+        res_detail_hdr = analyze_catch_frame(kibo_house_rainbow, ocr_fn=detail_header_ocr)
+        self.assertFalse(res_detail_hdr.is_catch_screen)
+        self.assertEqual(res_detail_hdr.reject_reason, "header_blacklist")
+
+    def test_detects_normal_variant_star_and_view_detail_button_not_blacklisted(self):
+        def fake_ocr(tl_text, bot_text="一键放生 查看详情 选择小屋"):
+            def _ocr(crop):
+                if crop.shape[1] > 600:
+                    return bot_text
+                if crop.shape[0] <= 70:
+                    return ""
+                return tl_text
+            return _ocr
 
         normal_img = _make_catch_canvas(gold_only=True)
         res_norm = analyze_catch_frame(normal_img, ocr_fn=fake_ocr("60 小夜蝠"))
         self.assertTrue(res_norm.is_catch_screen)
+        self.assertTrue(res_norm.strong_anchor)
         self.assertFalse(res_norm.is_special)
 
         variant_img = _make_catch_canvas(gold_only=True)
@@ -93,33 +134,95 @@ class KiboCatchTests(unittest.TestCase):
         self.assertTrue(detect_rainbow_talent(rainbow_only))
         self.assertFalse(detect_rainbow_talent(_make_catch_canvas(gold_only=True)))
 
-    def test_catch_monitor_deduplicates_and_upgrades_shiny(self):
-        monitor = CatchMonitor(cooldown_seconds=5.0)
-        first = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=False)
-        action = monitor.evaluate(first, now=10.0)
+        # 宽大横条彩虹背景特效（非圆形徽章）不应被连通块兜底误判为闪光
+        wide_fx = _make_catch_canvas(gold_only=False)
+        h, w = wide_fx.shape[:2]
+        x1 = int(w / 2 + 0.12 * h)
+        y1 = int(0.22 * h)
+        stripe_w = int(0.32 * h)
+        stripe_h = int(0.06 * h)
+        for idx, col in enumerate(((80, 90, 250), (80, 220, 250), (250, 210, 80), (240, 110, 240))):
+            sx = x1 + idx * (stripe_w // 4)
+            cv2.rectangle(wide_fx, (sx, y1), (sx + stripe_w // 4, y1 + stripe_h), col, -1)
+        self.assertFalse(detect_rainbow_talent(wide_fx))
+
+    def test_catch_monitor_waits_for_stable_best_frame_and_upgrades(self):
+        monitor = CatchMonitor(cooldown_seconds=5.0, stable_diff_threshold=3.0, settle_frames=2, max_buffer_seconds=0.9)
+        shot_blur = np.full((40, 60, 3), 10, dtype=np.uint8)
+        shot_mid = np.full((40, 60, 3), 20, dtype=np.uint8)
+        shot_crisp = np.full((40, 60, 3), 30, dtype=np.uint8)
+        shot_shiny = np.full((40, 60, 3), 40, dtype=np.uint8)
+
+        # 动画淡入第 1 帧（frame_diff=None）：暂存不立刻落盘
+        f1 = CatchFrame(True, True, prefix="异色", name="异色", shiny=False, strong_anchor=True, frame_diff=None, sharpness=8.0)
+        self.assertIsNone(monitor.evaluate(f1, now=10.0, shot=shot_blur))
+
+        # 动画未稳第 2 帧（frame_diff=9.5 > 3.0）：继续暂存并刷新更完整名称
+        f2 = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=False, strong_anchor=True, frame_diff=9.5, sharpness=14.0)
+        self.assertIsNone(monitor.evaluate(f2, now=10.15, shot=shot_mid))
+
+        # 静止第 1 帧（frame_diff=1.8）：streak=1，继续等待第 2 帧确认静止
+        f3 = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=False, strong_anchor=True, frame_diff=1.8, sharpness=22.0)
+        self.assertIsNone(monitor.evaluate(f3, now=10.30, shot=shot_mid))
+
+        # 静止第 2 帧（frame_diff=0.8，锐度最高）：落盘最佳清晰帧 shot_crisp！
+        f4 = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=False, strong_anchor=True, frame_diff=0.8, sharpness=26.0)
+        action = monitor.evaluate(f4, now=10.45, shot=shot_crisp)
+        self.assertIsNotNone(action)
         self.assertEqual(action[0], "new")
+        self.assertEqual(action[1], f4)
+        self.assertIs(action[2], shot_crisp)
+        self.assertEqual(monitor.last_commit_reason, "settled")
         monitor.bind_id("c1")
 
-        # Same frame repeated -> no duplicate.
-        self.assertIsNone(monitor.evaluate(first, now=10.8))
+        # 相同静止帧不再重复触发
+        self.assertIsNone(monitor.evaluate(f4, now=10.60, shot=shot_crisp))
 
-        # Rainbow talent finishes animating in -> upgrades c1 instead of adding c2.
-        upgraded = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=True)
-        up_action = monitor.evaluate(upgraded, now=11.6)
-        self.assertEqual(up_action, ("upgrade", "c1", upgraded))
+        # 后续延迟显露三星彩色天赋 -> 升级 c1 并替换截图
+        f5 = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=True, strong_anchor=True, frame_diff=0.7, sharpness=26.0)
+        up = monitor.evaluate(f5, now=10.75, shot=shot_shiny)
+        self.assertEqual(up, ("upgrade", "c1", f5, shot_shiny))
 
-        # Two absent frames reset session so a later catch records cleanly.
-        self.assertIsNone(monitor.evaluate(CatchFrame(False), now=12.5))
-        self.assertIsNone(monitor.evaluate(CatchFrame(False), now=13.3))
-        second = CatchFrame(True, True, prefix="星彩", name="星彩咩咩", shiny=True)
-        self.assertEqual(monitor.evaluate(second, now=16.0)[0], "new")
+    def test_catch_monitor_flushes_best_buffered_frame_on_fast_skip_exit(self):
+        monitor = CatchMonitor(cooldown_seconds=5.0, stable_diff_threshold=3.0, settle_frames=2, max_buffer_seconds=0.9)
+        shot_fast = np.full((40, 60, 3), 55, dtype=np.uint8)
 
-    def test_detects_rainbow_across_resolutions_on_purple_bg_and_enhances_text(self):
+        # 玩家在首帧命中强锚点后秒点跳过，界面直接退出 -> flush_on_exit 立即保底提交
+        f1 = CatchFrame(True, True, prefix="星彩", name="星彩咩咩", shiny=True, strong_anchor=True, frame_diff=None, sharpness=15.0)
+        self.assertIsNone(monitor.evaluate(f1, now=20.0, shot=shot_fast))
+        flushed = monitor.flush_on_exit(now=20.15)
+        self.assertIsNotNone(flushed)
+        self.assertEqual(flushed[0], "new")
+        self.assertEqual(flushed[1], f1)
+        self.assertIs(flushed[2], shot_fast)
+        self.assertEqual(monitor.last_commit_reason, "early_exit")
+
+        # 再次调用 flush_on_exit 不应重复产出
+        self.assertIsNone(monitor.flush_on_exit(now=20.30))
+
+        # 仅单帧弱锚点（无强锚点）早退时不误触发，防止瞬间闪屏误报
+        f_weak = CatchFrame(True, True, prefix="异色", name="异色怪", shiny=False, strong_anchor=False, frame_diff=None)
+        self.assertIsNone(monitor.evaluate(f_weak, now=30.0, shot=shot_fast))
+        self.assertIsNone(monitor.flush_on_exit(now=30.15))
+
+    def test_frame_quality_metrics_and_text_enhancers(self):
+        img1 = _make_catch_canvas(w=1280, h=720, rainbow=True, bg=(185, 130, 160))
+        img2 = img1.copy()
+        img3 = _make_catch_canvas(w=1280, h=720, rainbow=True, bg=(120, 120, 120))
+        t1, d1, s1 = compute_frame_quality(img1, None)
+        self.assertIsNotNone(t1)
+        self.assertIsNone(d1)
+        self.assertGreater(s1, 0.0)
+        t2, d2, _ = compute_frame_quality(img2, t1)
+        self.assertAlmostEqual(d2, 0.0, places=3)
+        _, d3, _ = compute_frame_quality(img3, t2)
+        self.assertGreater(d3, 10.0)
+
         for w, h in ((1280, 720), (1920, 1080), (2560, 1440)):
             purple_rainbow = _make_catch_canvas(w=w, h=h, rainbow=True, bg=(185, 130, 160))
             self.assertTrue(detect_rainbow_talent(purple_rainbow), msg=f"failed rainbow at {w}x{h}")
             purple_gold = _make_catch_canvas(w=w, h=h, gold_only=True, bg=(185, 130, 160))
-            self.assertFalse(detect_rainbow_talent(purple_gold), msg=f"false positive gold at {w}x{h}")
+            self.assertFalse(detect_rainbow_talent(purple_gold), msg=f"failed gold at {w}x{h}")
 
         tl_crop = np.full((48, 320, 3), (130, 185, 150), dtype=np.uint8)
         cv2.putText(tl_crop, "51/60", (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2)

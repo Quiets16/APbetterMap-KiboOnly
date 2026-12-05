@@ -1,4 +1,5 @@
 """特殊奇波结算截图图库弹窗与原图缓存预览。"""
+import logging
 import os
 import tkinter as tk
 
@@ -67,6 +68,7 @@ class CatchGalleryMixin:
             if hasattr(os, "startfile"):
                 os.startfile(str(catches_dir))
         except OSError:
+            logging.warning("打开特殊奇波截图目录失败: %s", catches_dir, exc_info=True)
             self.status.set(f"截图目录：{catches_dir}")
 
     def _close_catch_gallery(self):
@@ -172,6 +174,7 @@ class CatchGalleryMixin:
         try:
             mtime = path.stat().st_mtime_ns
         except OSError:
+            logging.warning("读取特殊奇波截图文件信息失败: %s", path, exc_info=True)
             return None
         cached = getattr(self, "_gallery_source", None)
         if cached is not None and cached[0] == path and cached[1] == mtime:
@@ -233,4 +236,4 @@ class CatchGalleryMixin:
             try:
                 os.startfile(str(item["path"]))
             except OSError:
-                pass
+                logging.warning("调用系统查看器打开截图失败: %s", item["path"], exc_info=True)

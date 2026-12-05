@@ -10,7 +10,7 @@ import shutil
 import tempfile
 
 from . import fsutil
-from .hotkey import DEFAULT_OVERLAY_KEY, parse_hotkey
+from .hotkey import DEFAULT_LOCATE_KEY, DEFAULT_OVERLAY_KEY, DEFAULT_SWEEP_KEY, parse_hotkey
 from .mapdata import ROOT, SIZE
 from .routes import clean_route_state, route_defaults
 
@@ -31,6 +31,8 @@ def overlay_defaults():
         "exclude_capture": True, "hotkey_footer": True,
         "expanded_topmost": True,
         "hotkey": DEFAULT_OVERLAY_KEY,
+        "sweep_hotkey": DEFAULT_SWEEP_KEY,
+        "locate_hotkey": DEFAULT_LOCATE_KEY,
         "auto_switch_hotkey": "",
         "auto_sprint_hotkey": "",
     }
@@ -40,7 +42,8 @@ def sweep_defaults():
     return {
         "enabled": False,
         "visible": True,
-        "keep_swept_pins": True,
+        "highlight_mask": False,
+        "keep_swept_pins": False,
         "catch_screenshot": True,
         "auto_switch": False,
         "switch_interval": 2.8,
@@ -67,7 +70,8 @@ def defaults():
             "zooms": {"main": {}, "overlay": {}},
             "sweep": sweep_defaults(),
             "routes": route_defaults(),
-            "target_window": None}
+            "target_window": None,
+            "update": {"ignored_version": ""}}
 
 
 def _number(value):
@@ -79,7 +83,7 @@ def _clean_sweep(raw):
     result = sweep_defaults()
     if not isinstance(raw, dict):
         return result
-    for key in ("enabled", "visible", "keep_swept_pins", "catch_screenshot", "auto_switch",
+    for key in ("enabled", "visible", "highlight_mask", "keep_swept_pins", "catch_screenshot", "auto_switch",
                 "auto_sprint", "pause_switch_on_hold"):
         if isinstance(raw.get(key), bool):
             result[key] = raw[key]
@@ -240,11 +244,24 @@ def sanitize(raw):
         if combo:
             target["hotkey"] = combo
         used = {target["hotkey"]}
-        for key in ("auto_switch_hotkey", "auto_sprint_hotkey"):
-            combo = parse_hotkey(overlay.get(key))
-            if combo and combo not in used:
-                target[key] = combo
-                used.add(combo)
+        for key in ("sweep_hotkey", "locate_hotkey", "auto_switch_hotkey", "auto_sprint_hotkey"):
+            if key in overlay:
+                raw_combo = overlay.get(key)
+                if raw_combo == "":
+                    target[key] = ""
+                else:
+                    combo = parse_hotkey(raw_combo)
+                    if combo and combo not in used:
+                        target[key] = combo
+                        used.add(combo)
+                    else:
+                        target[key] = ""
+            else:
+                default_combo = target.get(key, "")
+                if default_combo and default_combo not in used:
+                    used.add(default_combo)
+                else:
+                    target[key] = ""
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):
         for view in ("main", "overlay"):
@@ -267,6 +284,11 @@ def sanitize(raw):
                 "class": cls.strip()[:120],
                 "title": title.strip()[:200],
             }
+    upd = raw.get("update")
+    if isinstance(upd, dict):
+        ignored = upd.get("ignored_version")
+        if isinstance(ignored, str):
+            data["update"]["ignored_version"] = ignored.strip()[:32]
     return data
 
 
@@ -326,7 +348,7 @@ class UserStore:
                 shutil.copyfile(self.path, staging)  # 不复制只读等属性
                 fsutil.replace(staging, self.backup)
             except (OSError, ValueError, RecursionError):
-                pass
+                logging.warning("保存用户数据备份失败，将继续写入主存档", exc_info=True)
             finally:
                 fsutil.discard(staging)
         self._write_primary()

@@ -401,7 +401,10 @@ class HudHandle:
             self.opacity = alpha
         if self.affinity != exclude_capture and self.set_affinity:
             self.affinity = exclude_capture
-            self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if exclude_capture else 0)
+            ok = bool(self.set_affinity(self.hwnd, 0x11 if exclude_capture else 0))
+            self.affinity_error = not ok
+            if not ok:
+                logging.warning("小窗工具条设置对截屏隐身失败 (want=%s, err=%s)", exclude_capture, c.get_last_error())
         if rect != self.rect or not self.shown or force_top:
             if (force_top or not self.shown) and self.get_style and self.set_style:
                 style = self.get_style(self.hwnd, -20)
@@ -618,7 +621,10 @@ class FloatingController:
         want = bool(self.settings.get("exclude_capture", True))
         if self.hwnd and self.set_affinity and self.affinity != want:
             self.affinity = want
-            self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if want else 0)
+            ok = bool(self.set_affinity(self.hwnd, 0x11 if want else 0))
+            self.affinity_error = not ok
+            if not ok:
+                logging.warning("主窗口设置对截屏隐身失败 (want=%s, err=%s)", want, c.get_last_error())
 
     def poll_handle_actions(self):
         for action in self.handle.drain_actions():

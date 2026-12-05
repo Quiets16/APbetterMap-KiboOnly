@@ -120,7 +120,7 @@ let moving = false, tap = null;
 let stream = null, retry = 500, reconnectTimer = null, connection = 0, lastEvent = 0;
 let activePage = true, expired = false, poiRequest = 0, poiVersion = -1;
 let poiTimer, sweepTimer, imageRetryTimer, clearTimer, frameId;
-let sweep = {enabled:false, visible:true, keep_swept_pins:true, auto_switch:false, switch_interval:2.8, auto_sprint:false,
+let sweep = {enabled:false, visible:true, highlight_mask:false, keep_swept_pins:false, auto_switch:false, switch_interval:2.8, auto_sprint:false,
   radius_m:100, day:"", strokes:[], stats:{kibo:[0,0], boss:[0,0], egg:[0,0]},
   catches:[], catch_summary:{total:0, shiny:0, star:0, variant:0},
   special_spots:[],
@@ -669,7 +669,8 @@ function drawSweep() {
   sweepCtx.clearRect(0, 0, width, height);
   const rDefault = sweep.radius_m || 100;
   const isLight = (root.dataset.theme || (systemTheme.matches ? "dark" : "light")) === "light";
-  const color = isLight ? "#18a878" : "#3fd8a4";
+  const isHighlight = Boolean(sweep.highlight_mask);
+  const color = isHighlight ? (isLight ? "#c626d7" : "#e048f5") : (isLight ? "#18a878" : "#3fd8a4");
   sweepCtx.fillStyle = color;
   sweepCtx.strokeStyle = color;
   sweepCtx.lineCap = "round";
@@ -693,7 +694,7 @@ function drawSweep() {
   ctx.save();
   try {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 0.25;
+    ctx.globalAlpha = isHighlight ? 0.36 : 0.25;
     ctx.drawImage(sweepCanvas, 0, 0);
   } finally {
     ctx.restore();

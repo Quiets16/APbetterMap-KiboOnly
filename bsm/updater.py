@@ -1,0 +1,305 @@
+"""GitHub Releases 更新检查、发布包校验下载与安全一键解压覆盖。"""
+from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+from . import fsutil
+from .net import DownloadCancelled, NetworkError, http_download_file, http_get_json
+from .version import VERSION
+
+REPO_SLUG = "Quiets16/APbetterMap-KiboOnly"
+GITHUB_RELEASE_API = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+GITHUB_RELEASES_URL = f"https://github.com/{REPO_SLUG}/releases"
+CLOUD_DRIVE_URL = "https://yun.139.com/shareweb/#/w/i/2yA8S68giTw2r"
+DEFAULT_EXE_NAME = "APbetterMap-KiboOnly.exe"
+PROTECTED_TOP_ENTRIES = ("data", "config.json", "logs", "updates")
+
+_VERSION_NUMS = re.compile(r"\d+")
+
+
+class UpdateError(RuntimeError):
+    """更新检查、校验或覆盖流程错误。"""
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    tag: str
+    version: str
+    name: str
+    body: str
+    html_url: str
+    asset_name: str = ""
+    download_url: str = ""
+    asset_size: int = 0
+    published_at: str = ""
+
+
+def parse_version(text):
+    """将版本号（如 v1.3 / 1.2.1 / v1.4.0-rc1）解析为可比较的整数元组。"""
+    raw = str(text or "").strip().lstrip("vV")
+    nums = [int(part) for part in _VERSION_NUMS.findall(raw.split("-", 1)[0])]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(remote_tag, local_version=VERSION):
+    """语义化比较远程版本是否高于本地版本（自动对齐长度，例如 1.3 == 1.3.0，1.3.1 > 1.3）。"""
+    r = list(parse_version(remote_tag))
+    l = list(parse_version(local_version))
+    width = max(len(r), len(l))
+    r.extend([0] * (width - len(r)))
+    l.extend([0] * (width - len(l)))
+    return tuple(r) > tuple(l)
+
+
+def parse_release_payload(payload):
+    """将 GitHub Releases API JSON 解析为 ReleaseInfo。"""
+    if not isinstance(payload, dict):
+        raise UpdateError("更新信息格式无效")
+    tag = str(payload.get("tag_name") or "").strip()
+    if not tag:
+        raise UpdateError("未在发布信息中找到版本号")
+    name = str(payload.get("name") or tag).strip()
+    body = str(payload.get("body") or "").strip()
+    html_url = str(payload.get("html_url") or GITHUB_RELEASES_URL).strip()
+    published_at = str(payload.get("published_at") or "").strip()
+    assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
+
+    picked = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        aname = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not aname.lower().endswith(".zip") or not url:
+            continue
+        if "win64" in aname.lower():
+            picked = asset
+            break
+        if picked is None:
+            picked = asset
+
+    return ReleaseInfo(
+        tag=tag,
+        version=tag.lstrip("vV"),
+        name=name,
+        body=body,
+        html_url=html_url,
+        asset_name=str(picked.get("name") or "") if picked else "",
+        download_url=str(picked.get("browser_download_url") or "") if picked else "",
+        asset_size=int(picked.get("size") or 0) if picked else 0,
+        published_at=published_at,
+    )
+
+
+def check_latest_release(*, fetcher=None, timeout=10.0):
+    """查询 GitHub 最新 Release；网络/解析失败抛出 NetworkError/UpdateError。"""
+    headers = {"Accept": "application/vnd.github+json"}
+    if fetcher is not None:
+        payload = fetcher(GITHUB_RELEASE_API, headers=headers, timeout=timeout)
+    else:
+        payload = http_get_json(GITHUB_RELEASE_API, headers=headers, timeout=timeout)
+    release = parse_release_payload(payload)
+    logging.info("检查更新成功: current=%s latest=%s asset=%s",
+                 VERSION, release.tag, release.asset_name or "-")
+    return release
+
+
+def _clean_zip_entry(name):
+    """校验 ZIP 成员路径，阻止绝对路径、盘符和 .. 路径穿越。"""
+    norm = str(name or "").replace("\\", "/")
+    if not norm or norm.startswith("/") or ":" in norm.split("/", 1)[0]:
+        raise UpdateError(f"更新包包含非法路径: {name}")
+    parts = PurePosixPath(norm).parts
+    if any(part in ("..", "") for part in parts):
+        raise UpdateError(f"更新包存在路径穿越风险: {name}")
+    return parts
+
+
+def validate_update_zip(zip_path, exe_name=DEFAULT_EXE_NAME):
+    """校验下载的更新压缩包完整性与目录布局，返回需要剥离的单层顶层目录前缀（如 'APbetterMap-KiboOnly' 或 ''）。"""
+    path = Path(zip_path)
+    if not path.is_file():
+        raise UpdateError(f"更新压缩包不存在: {path}")
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if not infos:
+                raise UpdateError("更新压缩包为空")
+            file_parts = []
+            for info in infos:
+                parts = _clean_zip_entry(info.filename)
+                if not info.is_dir():
+                    file_parts.append(parts)
+            if not file_parts:
+                raise UpdateError("更新压缩包中没有有效文件")
+    except zipfile.BadZipFile as error:
+        raise UpdateError("更新压缩包已损坏，请重新下载") from error
+
+    exe_lower = exe_name.lower()
+    if any(len(parts) == 1 and parts[0].lower() == exe_lower for parts in file_parts):
+        return ""
+    top_dirs = {parts[0] for parts in file_parts}
+    if len(top_dirs) == 1:
+        prefix = next(iter(top_dirs))
+        if any(len(parts) == 2 and parts[1].lower() == exe_lower for parts in file_parts):
+            return prefix
+    raise UpdateError(f"更新压缩包内未找到主程序 {exe_name}")
+
+
+def download_release_zip(release, target_dir, *, progress_cb=None, cancel_event=None, downloader=None):
+    """下载并校验发布压缩包，返回最终保存路径。"""
+    if not release.download_url:
+        raise UpdateError("该版本未提供可直接下载的压缩包，请前往发布页手动下载")
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", release.asset_name or f"APbetterMap-KiboOnly-{release.tag}.zip")
+    if not safe_name.lower().endswith(".zip"):
+        safe_name += ".zip"
+    final_path = target_dir / safe_name
+    tmp_path = target_dir / f"{safe_name}.{os.getpid()}.tmp"
+    logging.info("开始下载更新包: %s -> %s", release.download_url, final_path)
+    try:
+        if downloader is not None:
+            downloader(
+                release.download_url, tmp_path,
+                progress_cb=progress_cb, cancel_event=cancel_event,
+            )
+        else:
+            http_download_file(
+                release.download_url, tmp_path,
+                progress_cb=progress_cb, cancel_event=cancel_event,
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelled("用户取消下载")
+        validate_update_zip(tmp_path)
+        fsutil.replace(tmp_path, final_path)
+        logging.info("更新包下载并校验完成: %s (%d bytes)", final_path, final_path.stat().st_size)
+        return final_path
+    except Exception:
+        fsutil.discard(tmp_path)
+        raise
+
+
+def extract_update_staging(zip_path, staging_dir, exe_name=DEFAULT_EXE_NAME):
+    """将更新包安全解压至 staging_dir，并自动剥离单层顶层目录使主程序位于 staging_dir 根下。"""
+    prefix = validate_update_zip(zip_path, exe_name=exe_name)
+    staging = Path(staging_dir)
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    resolved_staging = staging.resolve()
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            parts = _clean_zip_entry(info.filename)
+            rel_parts = parts[1:] if (prefix and parts[0] == prefix) else parts
+            if not rel_parts or info.is_dir():
+                continue
+            dest = (resolved_staging.joinpath(*rel_parts)).resolve()
+            if resolved_staging not in dest.parents and dest != resolved_staging:
+                raise UpdateError(f"更新包解压路径越界: {info.filename}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+    if not (resolved_staging / exe_name).is_file():
+        raise UpdateError(f"解压后缺少主程序 {exe_name}")
+    return resolved_staging
+
+
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_overwrite_script(staging_dir, app_root, current_pid, exe_name=DEFAULT_EXE_NAME):
+    """生成用于等待主进程退出、保留用户数据安全覆盖并重启新版的 PowerShell 5.1 脚本。"""
+    protected_list = ", ".join(_ps_quote(name) for name in PROTECTED_TOP_ENTRIES)
+    return f"""$ErrorActionPreference = 'Stop'
+$targetPid = {int(current_pid)}
+$staging = {_ps_quote(Path(staging_dir).resolve())}
+$appRoot = {_ps_quote(Path(app_root).resolve())}
+$exeName = {_ps_quote(exe_name)}
+$protected = @({protected_list})
+
+for ($i = 0; $i -lt 80; $i++) {{
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Sleep -Milliseconds 300
+
+$newInternal = Join-Path $staging '_internal'
+$curInternal = Join-Path $appRoot '_internal'
+$bakInternal = Join-Path $appRoot '_internal.old'
+$swappedInternal = $false
+
+try {{
+    if (Test-Path $newInternal) {{
+        if (Test-Path $bakInternal) {{ Remove-Item -LiteralPath $bakInternal -Recurse -Force }}
+        if (Test-Path $curInternal) {{ Move-Item -LiteralPath $curInternal -Destination $bakInternal -Force }}
+        Move-Item -LiteralPath $newInternal -Destination $curInternal -Force
+        $swappedInternal = $true
+    }}
+    Get-ChildItem -LiteralPath $staging -Force | ForEach-Object {{
+        if ($_.Name -eq '_internal' -or $protected -contains $_.Name) {{ return }}
+        $dest = Join-Path $appRoot $_.Name
+        Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
+    }}
+    if (Test-Path $bakInternal) {{ Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue }}
+}} catch {{
+    if ($swappedInternal -and (Test-Path $bakInternal)) {{
+        if (Test-Path $curInternal) {{ Remove-Item -LiteralPath $curInternal -Recurse -Force -ErrorAction SilentlyContinue }}
+        Move-Item -LiteralPath $bakInternal -Destination $curInternal -Force -ErrorAction SilentlyContinue
+    }}
+    exit 1
+}}
+
+Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+$exePath = Join-Path $appRoot $exeName
+if (Test-Path $exePath) {{
+    Start-Process -FilePath $exePath -ArgumentList '--wait-single' -WorkingDirectory $appRoot
+}}
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"""
+
+
+def launch_overwrite_updater(zip_path, app_root, current_pid=None, *,
+                             exe_name=DEFAULT_EXE_NAME, frozen=None):
+    """解压更新包并启动独立后台替换脚本（仅打包态允许执行，绝不覆盖源码仓库）。"""
+    is_frozen = getattr(sys, "frozen", False) if frozen is None else bool(frozen)
+    if not is_frozen:
+        raise UpdateError("当前为源码运行模式，不支持一键自覆盖更新，请直接手动查看或覆盖发布包。")
+    if sys.platform != "win32":
+        raise UpdateError("一键解压覆盖更新仅支持 Windows 系统")
+
+    root = Path(app_root).resolve()
+    updates_dir = root / "updates"
+    staging = extract_update_staging(zip_path, updates_dir / "staging", exe_name=exe_name)
+    pid = os.getpid() if current_pid is None else int(current_pid)
+    script_path = updates_dir / "apply_update.ps1"
+    # Windows PowerShell 5.1 需要 UTF-8 BOM 才能正确解析含中文路径的脚本
+    script_path.write_text(
+        build_overwrite_script(staging, root, pid, exe_name=exe_name),
+        encoding="utf-8-sig",
+    )
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    subprocess.Popen(
+        [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden", "-File", str(script_path),
+        ],
+        cwd=str(updates_dir),
+        creationflags=flags,
+        close_fds=True,
+    )
+    logging.info("已启动一键解压覆盖更新脚本: script=%s zip=%s", script_path, zip_path)
+    return script_path

@@ -1,6 +1,6 @@
 """蓝原更好的地图 · 一网打尽（APbetterMap-KiboOnly）入口。"""
 import argparse
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
@@ -10,7 +10,10 @@ from tempfile import TemporaryFile
 from threading import Event, Lock, Thread
 from time import perf_counter, sleep
 
-APP_TITLE = "蓝原更好的地图 · 一网打尽"
+from bsm.version import VERSION
+
+APP_NAME = "蓝原更好的地图 · 一网打尽"
+APP_TITLE = f"{APP_NAME} v{VERSION}"
 SINGLE_MUTEX_NAME = "Local\\APbetterMap-KiboOnly.single"
 WAKE_MESSAGE_NAME = "APbetterMap-KiboOnly.WakeMainWindow"
 POLL_EVENT_LIMIT = 64
@@ -18,8 +21,9 @@ DISMOUNT_SUPPRESS_SECONDS = 1.2
 _RUNTIME_LOCK = Lock()
 _RUNTIME_SYMBOLS = None
 _LAZY_EXPORTS = frozenset({
-    "cv2", "np", "Capture", "CaptureHealth", "configure_process", "load", "setup_logging",
-    "estimate_heading", "analyze_catch_frame", "default_ocr_notice", "is_bottom_white_panel",
+    "cv2", "np", "Capture", "configure_process", "load", "setup_logging",
+    "estimate_heading", "analyze_catch_frame", "compute_frame_quality",
+    "default_ocr_notice", "is_bottom_white_panel",
     "detect_minimap_special_kibo", "MountMonitor", "MountState",
     "detect_mount_state", "inspect_mobile_mount_state", "inspect_mount_state",
     "StarBondMonitor", "StarBondObservation", "inspect_star_bond_button",
@@ -33,7 +37,7 @@ _LAZY_EXPORTS = frozenset({
 class LiveEvents:
     """原地合并高频遥测事件（防主线程卡顿后积压），同时保持离散状态事件完整有序。"""
 
-    telemetry = frozenset({"frame", "roi", "ocr_capability", "capture_hint"})
+    telemetry = frozenset({"frame", "roi", "ocr_capability"})
 
     def __init__(self):
         self.pending = OrderedDict()
@@ -64,13 +68,13 @@ def _load_runtime_symbols():
         import numpy as _np
         from bsm.capture import (
             Capture as _Capture,
-            CaptureHealth as _CaptureHealth,
             configure_process as _configure_process,
         )
         from bsm.config import load as _load, setup_logging as _setup_logging
         from bsm.heading import estimate_heading as _estimate_heading
         from bsm.kibo_catch import (
             analyze_catch_frame as _analyze_catch_frame,
+            compute_frame_quality as _compute_frame_quality,
             default_ocr_notice as _default_ocr_notice,
             is_bottom_white_panel as _is_bottom_white_panel,
         )
@@ -112,12 +116,12 @@ def _load_runtime_symbols():
             "cv2": _cv2,
             "np": _np,
             "Capture": _Capture,
-            "CaptureHealth": _CaptureHealth,
             "configure_process": _configure_process,
             "load": _load,
             "setup_logging": _setup_logging,
             "estimate_heading": _estimate_heading,
             "analyze_catch_frame": _analyze_catch_frame,
+            "compute_frame_quality": _compute_frame_quality,
             "default_ocr_notice": _default_ocr_notice,
             "is_bottom_white_panel": _is_bottom_white_panel,
             "detect_minimap_special_kibo": _detect_minimap_special_kibo,
@@ -183,7 +187,9 @@ class LiveWorker:
         self.manual_hwnd = None
         self.preferred_window = None
         self.sampling_paused = set()
-        self.sampling_errors = {"抓捕识别": deque(), "骑乘识别": deque(), "小地图特殊奇波": deque()}
+        self.sampling_errors = defaultdict(deque)
+        for _feat in ("抓捕识别", "骑乘识别", "小地图特殊奇波", "星结识别"):
+            self.sampling_errors[_feat] = deque()
         self.region = region
         self.map_error = None
         self.period = 1 / min(15, max(1, hz))
@@ -355,6 +361,9 @@ class LiveWorker:
         previous_window = (None, None, None)
         next_catch_check = 0.0
         catch_screen_active = False
+        catch_fast_until = 0.0
+        prev_catch_thumb = None
+        last_catch_reject = ("", -1e9)
         mount_monitor = MountMonitor()
         next_mount_check = 0.0
         last_mount_state = MountState()
@@ -366,8 +375,6 @@ class LiveWorker:
         next_kibo_check = 0.0
         kibo_tracking_active = False
         kibo_last_hit = -1e9
-        capture_health = CaptureHealth()
-        last_capture_hint = None
         last_ocr_notice = None
 
         def _apply_target_to_capture():
@@ -419,16 +426,6 @@ class LiveWorker:
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
             snapshot = capture.window_snapshot
-            fg_ok = getattr(capture, "is_foreground", False) is True and capture_state != "抓屏失败"
-            capture_hint = capture_health.update(
-                start, frame, capture_state,
-                getattr(capture, "fullscreen", False) is True,
-                fg_ok, snapshot[0],
-                dark_client=getattr(capture, "dark_client", False) is True,
-            )
-            if capture_hint != last_capture_hint:
-                last_capture_hint = capture_hint
-                self.events.put(("capture_hint", capture_hint))
             if (capture.circle != previous_circle
                     or getattr(capture, "client_key", None) != previous_key
                     or snapshot[0] != previous_window[0]):
@@ -511,11 +508,15 @@ class LiveWorker:
             elif kibo_tracking_active:
                 kibo_tracking_active = False
                 self.events.put(("minimap_kibo_clear", None))
+            minimap_vis = bool(tracker.visible) and state != "小地图不可见"
             if self.sweep_active.is_set() and self.catch_active.is_set():
-                if (not located
+                if (not minimap_vis
+                        and not located
+                        and not last_star_bond
                         and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
                         and start >= next_catch_check):
-                    next_catch_check = start + 0.6
+                    in_fast_window = catch_screen_active or start < catch_fast_until
+                    next_catch_check = start + (0.15 if in_fast_window else 0.25)
 
                     def _check_catch():
                         should_grab_full = True
@@ -525,31 +526,58 @@ class LiveWorker:
                                 should_grab_full = is_bottom_white_panel(panel)
                             elif isinstance(capture, Capture):
                                 should_grab_full = False
-                        full_frame = capture.grab_client() if should_grab_full else None
+                        if not should_grab_full:
+                            return None, None, False, None
+                        full_frame = capture.grab_client()
                         if full_frame is None:
-                            return None, None
-                        return analyze_catch_frame(full_frame), full_frame
+                            return None, None, False, None
+                        thumb, fdiff, sharp = compute_frame_quality(full_frame, prev_catch_thumb)
+                        try:
+                            res = analyze_catch_frame(full_frame, frame_diff=fdiff, sharpness=sharp)
+                        except TypeError:
+                            res = analyze_catch_frame(full_frame)
+                        return res, full_frame, True, thumb
 
                     checked = self.sample_optional("抓捕识别", _check_catch)
                     ocr_notice = default_ocr_notice()
                     if ocr_notice != last_ocr_notice:
                         last_ocr_notice = ocr_notice
                         self.events.put(("ocr_capability", ocr_notice))
-                    catch_result, full_frame = checked if checked is not None else (None, None)
+                    if checked is not None:
+                        catch_result, full_frame, panel_hit, new_thumb = checked
+                    else:
+                        catch_result, full_frame, panel_hit, new_thumb = (None, None, False, None)
+                    if panel_hit:
+                        prev_catch_thumb = new_thumb
+                        catch_fast_until = start + 1.5
+                        next_catch_check = start + 0.15
+                    else:
+                        prev_catch_thumb = None
                     if catch_result is not None and catch_result.is_catch_screen:
                         catch_screen_active = True
                         shot = full_frame.copy() if catch_result.is_special else None
                         self.events.put(("catch_frame", (catch_result, shot)))
-                    elif catch_screen_active:
+                    else:
+                        if catch_result is not None and getattr(catch_result, "reject_reason", "") not in ("", "no_bottom_panel", "empty_frame", "ocr_unavailable"):
+                            reason = catch_result.reject_reason
+                            if reason != last_catch_reject[0] or start - last_catch_reject[1] >= 10.0:
+                                logging.info("自动截图拦截非结算界面: reason=%s", reason)
+                                last_catch_reject = (reason, start)
+                        if catch_screen_active:
+                            catch_screen_active = False
+                            self.events.put(("catch_clear", None))
+                elif (minimap_vis or located or last_star_bond) and (catch_screen_active or prev_catch_thumb is not None):
+                    prev_catch_thumb = None
+                    catch_fast_until = 0.0
+                    if catch_screen_active:
                         catch_screen_active = False
                         self.events.put(("catch_clear", None))
-                elif located and catch_screen_active:
+            elif catch_screen_active or prev_catch_thumb is not None:
+                prev_catch_thumb = None
+                catch_fast_until = 0.0
+                if catch_screen_active:
                     catch_screen_active = False
                     self.events.put(("catch_clear", None))
-            elif catch_screen_active:
-                catch_screen_active = False
-                self.events.put(("catch_clear", None))
-            minimap_vis = bool(tracker.visible)
             star_bond_eligible = (
                 self.sweep_active.is_set()
                 and not catch_screen_active
@@ -720,48 +748,6 @@ def timed_search(matcher, frame, region, scales=None, clean=None):
     return fix, elapsed
 
 
-def replay(folder, matcher, region=None):
-    _ensure_runtime_imports()
-    tracker = Tracker(matcher, region)
-    paths = sorted(folder.glob("*.png"))
-    if not paths:
-        raise ValueError(f"目录中没有截图 {folder}")
-    for index, path in enumerate(paths):
-        now = int(path.stem)/5 if path.stem.isdecimal() else index/5
-        frame = read_image(path)
-        start = perf_counter()
-        fix, state, mode = tracker.step(frame, now)
-        tracking_ms = (perf_counter()-start)*1000 if mode else None
-        global_ms = None
-        if (not fix or tracker.provisional) and tracker.matchable and tracker.search_due(now):
-            scope = tracker.search_region
-            vote, global_ms = timed_search(matcher, frame, scope, clean=tracker.prepared_clean)
-            verified = tracker.verify_search(vote, frame, now, now, scope)
-            if verified:
-                fix = verified
-                state = "已定位"
-        yield path, now, fix, state, tracking_ms, global_ms
-
-
-def selftest(folder):
-    _ensure_runtime_imports()
-    cv2.setNumThreads(2)
-    maps = {region: MapData(region) for region in build_maps(status=print)}
-    matcher = Matcher(maps)
-    total = locked = 0
-    for path, now, fix, state, _, _ in replay(folder, matcher):
-        frame = read_image(path)
-        heading = estimate_heading(frame) if state != "小地图不可见" else None
-        total += state != "小地图不可见"
-        locked += state == "已定位"
-        coordinates = (f"{fix.region} {fix.x:.0f},{fix.y:.0f} "
-                       f"分数={fix.score:.3f}") if fix else "—"
-        angle = "—" if heading is None else f"{heading:.0f}°"
-        print(f"{path.name} {state} {coordinates} 朝向={angle}")
-    if total:
-        print(f"定位 {locked}/{total} ({locked/total:.1%})")
-
-
 def make_lan(maps_getter):
     from bsm.lan import LanServer
     return LanServer(maps_getter)
@@ -830,12 +816,35 @@ def bring_existing_window_to_front(wait_seconds=3.0):
     register_msg = _bind("RegisterWindowMessageW", w.UINT, w.LPCWSTR)
     post_message = _bind("PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 
-    hwnd = find_window(None, APP_TITLE)
+    enum_proc = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    enum_windows = _bind("EnumWindows", w.BOOL, enum_proc, w.LPARAM)
+    get_window_text = _bind("GetWindowTextW", ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
+
+    def _find_main_hwnd():
+        found = find_window(None, APP_TITLE)
+        if found:
+            return found
+        buf = ctypes.create_unicode_buffer(256)
+        matched = [0]
+
+        @enum_proc
+        def _visit(h, _):
+            if get_window_text(h, buf, len(buf)):
+                t = buf.value
+                if (t == APP_NAME or t.startswith(f"{APP_NAME} v")) and "小窗工具条" not in t and "使用说明" not in t:
+                    matched[0] = h
+                    return False
+            return True
+
+        enum_windows(_visit, 0)
+        return matched[0]
+
+    hwnd = _find_main_hwnd()
     if not hwnd and wait_seconds > 0:
         deadline = perf_counter() + float(wait_seconds)
         while not hwnd and perf_counter() < deadline:
             sleep(0.05)
-            hwnd = find_window(None, APP_TITLE)
+            hwnd = _find_main_hwnd()
     if not hwnd:
         return False
     pid = w.DWORD()
@@ -877,12 +886,8 @@ def _show_fatal_error(error):
 
 def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 · 一网打尽 APbetterMap-KiboOnly")
-    parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
     parser.add_argument("--wait-single", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.selftest:
-        selftest(args.selftest)
-        return
     # 最先做单实例检测（不加载 OpenCV/Tk/PIL，重复双击可在百毫秒内直接唤起已有窗口）
     _mutex, already_running = _acquire_single_instance(wait_single=args.wait_single)
     if already_running:
@@ -895,11 +900,17 @@ def main():
         bring_existing_window_to_front()
         return
 
-    hotkey = switch_hotkey = sprint_hotkey = None
+    hotkey = switch_hotkey = sprint_hotkey = sweep_hotkey = locate_hotkey = None
     try:
         from bsm.capture import enable_dpi_awareness, foreground
-        from bsm.config import load as load_config, setup_logging as init_logging
+        from bsm.config import (
+            install_exception_hooks,
+            load as load_config,
+            log_environment_summary,
+            setup_logging as init_logging,
+        )
         from bsm.mapdata import RESOURCES, ROOT as APP_ROOT
+        from bsm.version import VERSION
 
         enable_dpi_awareness()
         startup_error = None
@@ -907,6 +918,7 @@ def main():
             with TemporaryFile(dir=APP_ROOT):
                 pass
             init_logging(console=sys.stderr is not None)
+            install_exception_hooks()
         except OSError as error:
             startup_error = map_error_message(f"软件目录或日志目录无法写入（{error}）")
 
@@ -918,7 +930,7 @@ def main():
             pass
 
         import tkinter as tk
-        from bsm.hotkey import FALLBACK_OVERLAY_KEYS, GlobalHotkey
+        from bsm.hotkey import FALLBACK_OVERLAY_KEYS, GlobalHotkey, uses_foreground_scope
         from bsm.ui import MapWindow
 
         settings = load_config()
@@ -926,6 +938,8 @@ def main():
         hotkey = GlobalHotkey(binding_id=1)
         switch_hotkey = GlobalHotkey(binding_id=2)
         sprint_hotkey = GlobalHotkey(binding_id=3)
+        sweep_hotkey = GlobalHotkey(binding_id=4)
+        locate_hotkey = GlobalHotkey(binding_id=5)
 
         root = tk.Tk()
         root.withdraw()
@@ -938,7 +952,22 @@ def main():
         worker = LiveWorker(float(settings["hz"]), None)
         worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
         worker.lower_priority_on_start = True
-        window = MapWindow(root, settings, worker, make_lan, hotkey, switch_hotkey, sprint_hotkey)
+        window = MapWindow(
+            root, settings, worker, make_lan, hotkey,
+            switch_hotkey, sprint_hotkey, sweep_hotkey, locate_hotkey,
+        )
+        from bsm import widgets as _widgets
+        try:
+            screen_size = f"{root.winfo_screenwidth()}x{root.winfo_screenheight()}"
+        except tk.TclError:
+            screen_size = None
+        log_environment_summary(
+            VERSION, settings,
+            is_admin=getattr(window, "is_admin", False),
+            target_window=window.store.data.get("target_window"),
+            screen_size=screen_size,
+            dpi_scale=getattr(_widgets, "SCALE", None),
+        )
         window.show(previous)
         if startup_error:
             window.show_loading(startup_error)
@@ -950,8 +979,10 @@ def main():
         Thread(target=worker.run, daemon=True, name="地图定位").start()
         saved_hk = window.overlay.settings["hotkey"]
         if not hotkey.start(saved_hk):
-            used = {window.overlay.settings.get("auto_switch_hotkey", ""),
-                    window.overlay.settings.get("auto_sprint_hotkey", "")}
+            used = {
+                window.overlay.settings.get(k, "")
+                for k in ("sweep_hotkey", "locate_hotkey", "auto_switch_hotkey", "auto_sprint_hotkey")
+            }
             recovered = None
             for cand in FALLBACK_OVERLAY_KEYS:
                 if cand != saved_hk and cand not in used and hotkey.start(cand):
@@ -961,23 +992,31 @@ def main():
                 window.overlay.settings["hotkey"] = recovered
                 for btn in window.hotkey_control("hotkey")[0]:
                     btn.update_label(recovered, False)
-                if hasattr(window, "compact_button"):
-                    window.compact_button.tip = f"收起为穿透小窗 ({recovered})"
+                window._refresh_hotkey_tips()
                 window.schedule_save()
+                logging.warning("展开/小窗快捷键 %s 被占用，已自动回退为 %s", saved_hk, recovered)
                 window.overlay_key_notice.set(f"原快捷键 {saved_hk} 被占用，已自动切换为 {recovered}")
                 window.status.set(f"原快捷键 {saved_hk} 被其他程序占用，已自动切换为 {recovered}")
             else:
                 window.overlay_key_notice.set("快捷键被占用")
-        for key, binding in (("auto_switch_hotkey", switch_hotkey), ("auto_sprint_hotkey", sprint_hotkey)):
+        for key, binding in (
+            ("sweep_hotkey", sweep_hotkey),
+            ("locate_hotkey", locate_hotkey),
+            ("auto_switch_hotkey", switch_hotkey),
+            ("auto_sprint_hotkey", sprint_hotkey),
+        ):
             combo = window.overlay.settings.get(key, "")
-            if combo and not binding.start(combo):
+            if combo and not uses_foreground_scope(combo) and not binding.start(combo):
                 window.overlay_key_notice.set("快捷键被占用")
+        window._sync_foreground_hotkeys()
+        if not startup_error:
+            window.schedule_startup_update_check()
         root.mainloop()
     except Exception as error:
         logging.exception("蓝原更好的地图 · 一网打尽启动失败")
         _show_fatal_error(error)
     finally:
-        for binding in (hotkey, switch_hotkey, sprint_hotkey):
+        for binding in (hotkey, switch_hotkey, sprint_hotkey, sweep_hotkey, locate_hotkey):
             if binding is not None:
                 binding.stop()
         if _mutex and sys.platform == "win32":

@@ -121,7 +121,7 @@ class OverlayMathTests(unittest.TestCase):
         ctrl.mode = "compact"
         ctrl.handle.show_at = Mock()
         client = (0, 0, 2560, 1440)
-        hint = "Ctrl+M 展开/小窗"
+        hint = "Ctrl+M 展开/小窗 · Ctrl+S 扫图"
         with patch.object(ctrl, "screen_bounds", return_value=(0, 0, 2560, 1440)), \
              patch.object(capture, "window_client", return_value=client):
             ctrl.sync_compact_geometry(1, (1, client, None))
@@ -132,6 +132,14 @@ class OverlayMathTests(unittest.TestCase):
             self.assertEqual(ctrl.shortcut_reminder(7), ("", False))
             ctrl.sync_compact_geometry(8, (3, client, None))
             self.assertEqual(ctrl.shortcut_reminder(8), (hint, True))
+            # 当设置了自动切人 / 自动冲刺快捷键时，小窗底部提示也一并显示
+            ctrl.settings["hotkey_footer"] = True
+            ctrl.settings["auto_switch_hotkey"] = "Ctrl+Alt+Q"
+            ctrl.settings["auto_sprint_hotkey"] = "Ctrl+Alt+E"
+            self.assertEqual(
+                ctrl.shortcut_reminder(20),
+                ("Ctrl+M 展开/小窗 · Ctrl+S 扫图 · Ctrl+Alt+Q 切人 · Ctrl+Alt+E 冲刺", False),
+            )
 
         # No game running defaults to top-right corner at max 600x600 size and stays on screen
         with patch.object(ctrl, "screen_bounds", return_value=(0, 0, 1920, 1080)), \

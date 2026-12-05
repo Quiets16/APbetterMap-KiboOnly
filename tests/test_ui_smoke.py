@@ -193,10 +193,13 @@ class UISmokeTests(unittest.TestCase):
         self.assertIsNotNone(w.compact_button.icon_image)
         self.assertIs(w.lan_button.master, w.tools)
         self.assertIsNotNone(w.lan_button.icon_image)
-        self.assertIsNotNone(w.recenter_button.icon_image)
+        self.assertFalse(hasattr(w, "recenter_button"))
+        self.assertIsNotNone(w.follow_button.icon_image)
         self.assertIsNotNone(w.help_button.icon_image)
         self.assertIsNotNone(w.theme_button.icon_image)
         self.assertIs(w.chip.master, w.status_row)
+        self.assertTrue(hasattr(w, "check_update_button"))
+        self.assertTrue(hasattr(w, "feedback_button"))
         self.assertFalse(self.pills(w.settings_tab, "📱 开启手机同步"))
         self.assertFalse(self.pills(w.settings_tab, "☀ 切换到浅色"))
 
@@ -221,7 +224,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(w.sidebar_width, 260)
 
         toolbar = (w.sidebar_button, w.sweep_button, w.follow_button,
-                   w.recenter_button.master, w.tools, w.win_controls)
+                   w.zoom_in_button.master, w.tools, w.win_controls)
         for width in (320, 1176):
             self.root.geometry(f"{width}x650-30+80")
             self.root.update_idletasks()
@@ -237,9 +240,22 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(w.sidebar.winfo_manager())
         self.press(w.sidebar_button)
         self.assertEqual(w.sidebar.winfo_manager(), "pack")
+        # 合并后的定位/跟随智能合一状态机：居中跟随时点一次解除跟随，再点回到定位并恢复跟随
         self.press(w.follow_button)
         self.assertFalse(w.follow)
-        self.press(w.recenter_button)
+        self.assertEqual(w.follow_button.label, "定位")
+        self.press(w.follow_button)
+        self.assertTrue(w.follow)
+        self.assertEqual(w.follow_button.label, "跟随中")
+        # 定位丢失时保留最后定位坐标，不绘灰化角色标记；切区或拖走后点击合并按钮直接切回并居中
+        self.emit(("frame", (w.generation, None, "小地图不可见", 4, 5, None)))
+        self.assertEqual(w.canvas.itemcget(w.player, "state"), "hidden")
+        w.set_region("xysg")
+        w.center = (1000.0, 1000.0)
+        self.press(w.follow_button)
+        self.assertEqual(w.region, "xll")
+        self.assertAlmostEqual(w.center[0], 4000.0, delta=2.0)
+        self.assertAlmostEqual(w.center[1], 4000.0, delta=2.0)
         self.assertTrue(w.follow)
         self.assertLess(w.sweep_button.winfo_x(), w.follow_button.winfo_x())
         zoom = w.view_zoom()
@@ -329,10 +345,11 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(self.pills(w.routes_tab, "关闭"))
         self.select(w.tab_bar, "settings")
 
-        self.press(w.keep_swept_pins_btn)
         self.assertFalse(w.sweep.keep_swept_pins)
         self.press(w.keep_swept_pins_btn)
         self.assertTrue(w.sweep.keep_swept_pins)
+        self.press(w.keep_swept_pins_btn)
+        self.assertFalse(w.sweep.keep_swept_pins)
 
         btn = w.hotkey_control("hotkey")[0][0]
         self.press(btn)
@@ -421,20 +438,19 @@ class UISmokeTests(unittest.TestCase):
         self.assertTrue(self.worker.sweep_active.is_set())
         self.emit(("mount_state", MountState(True, True)))
         self.assertEqual(w.mount_state_text.get(), "骑乘·冲刺就绪")
-        self.assertEqual({p.id for p in w.visible_pins(REGION, (FIX.x, FIX.y), 1.0, 800, 800)},
-                         {"smoke", "k1"})
-        # 关闭「保留已扫过区域奇波标记」后，已覆盖的 POINT 与 KIBO_POINT 不再显示在地图标记中
-        w.toggle_keep_swept_pins()
+        # 默认关闭「保留已扫过区域奇波标记」：已覆盖的 POINT 与 KIBO_POINT 自动隐藏
         self.assertFalse(w.sweep.keep_swept_pins)
         self.assertEqual(w.visible_pins(REGION, (FIX.x, FIX.y), 1.0, 800, 800), [])
+        # 开启「保留已扫过区域奇波标记」后重新显示
         w.toggle_keep_swept_pins()
         self.assertTrue(w.sweep.keep_swept_pins)
         self.assertEqual({p.id for p in w.visible_pins(REGION, (FIX.x, FIX.y), 1.0, 800, 800)},
                          {"smoke", "k1"})
-        # 传送点即使关闭「保留已扫过区域奇波标记」也始终可见
+        # 关闭后传送点仍始终可见
         tp_point = Point("tp1", "测试传送点", "传送设施", FIX.x, FIX.y)
         self.emit(("pois", {REGION: POIIndex([POINT, KIBO_POINT, tp_point])}))
         w.toggle_keep_swept_pins()
+        self.assertFalse(w.sweep.keep_swept_pins)
         self.assertEqual([p.id for p in w.visible_pins(REGION, (FIX.x, FIX.y), 1.0, 800, 800)], ["tp1"])
         w.toggle_keep_swept_pins()
         self.load_point()
@@ -448,7 +464,10 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(w.sweep.auto_switch)
         self.assertFalse(w.sweep.auto_sprint)
 
-        self.emit(("catch_frame", (CatchFrame(True, True, prefix="星彩", name="星彩幼崽", shiny=True), None)))
+        # 结算页连发两帧静止或提前退出（秒点跳过）均能保底落盘
+        self.emit(("catch_frame", (CatchFrame(True, True, prefix="星彩", name="星彩幼崽", shiny=True,
+                                              strong_anchor=True, frame_diff=1.0), None)))
+        self.emit(("catch_clear", None))
         self.assertEqual(w.sweep.catch_summary()["total"], 1)
         self.click(w.sweep_tab, "+ 异色")
         self.assertEqual(w.sweep.catch_summary()["total"], 2)
@@ -538,8 +557,18 @@ class UISmokeTests(unittest.TestCase):
             self.assertEqual(qr.winfo_rgb(qr.cget("bg")), (65535,) * 3)
 
         # 顶栏「?」使用说明与刷新机制弹窗 + 作者主页与仓库链接跳转
-        self.assertEqual(w.root.title(), "蓝原更好的地图 · 一网打尽")
-        self.assertEqual(help_dialog.VERSION, "1.3")
+        self.assertEqual(w.root.title(), f"蓝原更好的地图 · 一网打尽 v{help_dialog.VERSION}")
+        self.assertEqual(help_dialog.VERSION, "1.3.1")
+        # 扫图已扫过范围高亮显示开关（默认关闭，扫图栏与设置页双向同步）
+        self.assertFalse(w.sweep.highlight_mask)
+        self.press(w.sweep_highlight_pill)
+        self.assertTrue(w.sweep.highlight_mask)
+        self.assertTrue(w.sweep_highlight_pill.on)
+        self.assertTrue(w.sweep_highlight_mask_btn.on)
+        self.press(w.sweep_highlight_mask_btn)
+        self.assertFalse(w.sweep.highlight_mask)
+        self.assertFalse(w.sweep_highlight_pill.on)
+        self.assertFalse(w.sweep_highlight_mask_btn.on)
         self.press(w.help_button)
         self.assertIsNotNone(w.help_dialog)
         self.assertTrue(w.help_dialog.winfo_exists())
@@ -726,7 +755,7 @@ class UISmokeTests(unittest.TestCase):
         self.emit(("mount_state", MountState(True, True)))
         self.assertEqual(w.mount_state, MountState(False, False))
 
-        # 4) Teleport > 250m breaks trail; HUD shows specific unlocated reason & capture_hint
+        # 4) Teleport > 250m breaks trail; HUD shows specific unlocated reason
         self.emit(("frame", (w.generation, Fix(REGION, FIX.x + 20, FIX.y, 1.7, .8, .2), "已定位", 4, 5, 90)))
         self.assertGreaterEqual(len(w.trail), 2)
         self.emit(("frame", (w.generation, Fix(REGION, FIX.x + 3000, FIX.y, 1.7, .8, .2), "已定位", 4, 5, 90)))
@@ -735,9 +764,6 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(w._hud_loc_text(), "未找到游戏")
         self.emit(("status", "正在校准小地图"))
         self.assertEqual(w._hud_loc_text(), "正在校准小地图")
-        self.emit(("capture_hint", "全屏画面过暗，请改用无边框窗口"))
-        self.assertEqual(w.capture_hint, "全屏画面过暗，请改用无边框窗口")
-        self.assertIn("全屏画面过暗", w.overlay_notice.get())
 
         # 5) Multi-URL LAN panel switches QR cleanly
         urls = ("http://192.168.1.10:8765/?k=abcdefghijkl", "http://10.0.0.2:8765/?k=abcdefghijkl")
@@ -968,3 +994,50 @@ class UISmokeTests(unittest.TestCase):
         self.assertAlmostEqual(w.center[0], 5120.0 - cw / 2.0, places=4)
         self.assertAlmostEqual(w.center[1], 5120.0 - ch / 2.0, places=4)
         w.release(SimpleNamespace(x=-5000, y=-5000))
+
+    def test_update_reminder_and_feedback_dialog_smoke(self):
+        from bsm.updater import ReleaseInfo
+        w = self.win
+        release = ReleaseInfo(
+            tag="v9.9", version="9.9", name="v9.9 测试版",
+            body="- 测试更新日志条目", html_url="https://github.com/Quiets16/APbetterMap-KiboOnly/releases/tag/v9.9",
+            asset_name="APbetterMap-KiboOnly-v9.9-win64.zip",
+            download_url="https://example.com/v9.9.zip", asset_size=12_345_678,
+        )
+        w._update_events.put(("check_ok", False, release))
+        w.poll_update_events()
+        self.assertEqual(w.update_badge_btn.winfo_manager(), "pack")
+        self.assertIn("v9.9", w.update_badge_btn.label)
+
+        w.open_update_dialog()
+        self.assertIsNotNone(w.update_dialog)
+        self.assertTrue(w.update_dialog.winfo_exists())
+        w._ignore_current_release()
+        self.assertEqual(w.store.data["update"]["ignored_version"], "v9.9")
+        self.assertFalse(w.update_badge_btn.winfo_manager())
+
+        # 打开问题反馈弹窗，附带测试文件并仅生成脱敏诊断包
+        with TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            sample_img = tmp_root / "shot.jpg"
+            sample_img.write_bytes(b"\xff\xd8\xff\xe0TEST")
+            w.open_feedback_dialog(preset_category="自动截图误判或漏截")
+            self.assertIsNotNone(w.feedback_dialog)
+            self.assertTrue(w.feedback_dialog.winfo_exists())
+            w.feedback_dialog.update_idletasks()
+            self.assertEqual(w._fb_submit_btn.winfo_manager(), "pack")
+            self.assertEqual(w._fb_export_btn.winfo_manager(), "pack")
+            self.assertGreater(w._fb_submit_btn.winfo_reqheight(), 10)
+            self.assertEqual(w._fb_submit_btn.master.master.pack_info()["side"], "bottom")
+            w._append_feedback_paths([sample_img])
+            self.assertEqual(len(w._fb_attachments), 1)
+            w._fb_desc_text.insert("1.0", "测试问题描述")
+            with (patch.object(w, "_root_dir", return_value=tmp_root),
+                  patch("bsm.feedback_dialog.reveal_in_explorer", return_value=True) as reveal_mock):
+                w._submit_feedback(open_github=False)
+            reveal_mock.assert_called_once()
+            reports = list((tmp_root / "logs").glob("report-*.zip"))
+            self.assertEqual(len(reports), 1)
+            w._close_feedback_dialog()
+            self.assertIsNone(w.feedback_dialog)
+

@@ -852,10 +852,6 @@ class PivotBar(tk.Canvas):
                         cx + ind_w / 2.0, self.h - 1, bar_h / 2.0, fill=C.ACCENT, outline="")
 
 
-class Segmented(PivotBar):
-    """兼容别名：沿用 Win11 Fluent PivotBar 视觉与接口。"""
-
-
 class StatusChip(_TooltipMixin, tk.Canvas):
     """底部状态栏左侧的定位/连接状态芯片：全状态可点击自主选择游戏或云玩窗口。"""
 

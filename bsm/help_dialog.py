@@ -6,6 +6,7 @@ import webbrowser
 from PIL import Image, ImageTk
 
 from .capture import ancestor
+from .feedback import AUTHOR_BILIBILI_URL, AUTHOR_EMAIL
 from .mapdata import RESOURCES
 from .routes import ROUTE_AUTHOR, ROUTE_VIDEO_TITLE, ROUTE_VIDEO_URL
 from .theme import C, apply_window_chrome, dark_title, recolor
@@ -23,9 +24,9 @@ USAGE_SECTIONS = (
     (
         "1. 自动定位与扫图覆盖",
         "游戏需设置为窗口或无边框全屏并保持左上角小地图可见（支持国服/海外服自动识别；点击底部状态栏左侧「未找到游戏 / 选择窗口」或在「设置 → 目标窗口」可搜索并绑定云玩/串流窗口）。地图保留奇波、地区首领、奇波蛋与传送点位。"
-        "按 S 或点击顶栏「扫图」开启今日扫图：骑乘状态覆盖半径 100 米、步行状态 35 米；每 15 秒自动触发一次覆盖扫描，"
+        "按 Ctrl+S（或主窗单键 S / 顶栏「扫图」）开启今日扫图：骑乘状态覆盖半径 100 米、步行状态 35 米；每 15 秒自动触发一次覆盖扫描，"
         "按 1 / 2 / 3 切人或上下坐骑会立即重置冷却并触发扫描；记录每日北京时间 04:00 自动重置。"
-        "拖动或滚轮缩放后可按 F 或点击定位图标回到当前位置；侧栏按距离列出未覆盖奇波与首领，点击可居中定位。",
+        "定位与跟随已合并为顶栏单个按钮：拖动/缩放或定位丢失后，按 Ctrl+F（或点顶栏「定位/跟随」）即可回到当前位置或本次运行最后一次定位坐标（Ctrl+S / Ctrl+F 等常用组合仅在游戏或本软件前台生效，不劫持其他软件快捷键，均可在「设置 → 快捷键」自定义）。",
     ),
     (
         "2. 自动切人与自动冲刺",
@@ -41,7 +42,7 @@ USAGE_SECTIONS = (
         "3. 特殊奇波自动定位、截图与记录",
         "定位成功后，程序会自动持续监测小地图中出现的特殊奇波标记（支持多只同时出现）：处于边缘指引时按首次出现方向推算约 100 米坐标，"
         "进入小地图内部后自动校准为精确位置，并在主窗口、悬浮小窗与手机端以传送点同等大图标常驻突出显示（展开态右键标点可单个移除，每日 04:00 自动重置）。"
-        "捕捉异色 / 星彩 / 闪光（三星彩色天赋）奇波结算界面时，程序通过 Windows 中文 OCR 与图像特征自动识别并保存截图至 data/catches/；"
+        "捕捉异色 / 星彩 / 闪光（三星彩色天赋）奇波结算界面时，程序通过严格结算门控（过滤传送白屏过场与奇波详情页）与高频择优捕获自动保存稳定清晰截图至 data/catches/（玩家快速点击跳过也会将最佳暂存帧落盘保底）；"
         "支持「查看截图」图库预览及一键地图定位，也可手动点击「+ 异色」「+ 星彩」「+ 闪光」或「撤销」。",
     ),
     (
@@ -63,9 +64,10 @@ USAGE_SECTIONS = (
         "并远程控制扫图开关、覆盖显隐与清空；点击「☀ / ☾」实时切换深色与浅色主题。",
     ),
     (
-        "7. 关于与免责提示",
+        "7. 更新检查、问题反馈与免责提示",
         f"本工具「蓝原更好的地图 · 一网打尽（APbetterMap-KiboOnly）v{VERSION}」基于开源项目 KaCarl19/APbetterMap 精简重构，"
         "仅保留大世界奇波扫图与特殊奇波刷取功能；如需宝箱、点位收集、自定义标记、画线等完整地图功能，请前往原仓库 KaCarl19/APbetterMap 下载。"
+        "程序启动后会自动检查新版本（亦可在「设置 → 版本与反馈」手动检查，支持内置下载与一键解压覆盖）；遇到问题可点击「问题反馈 / 导出日志」一键打包脱敏日志与截图，前往 GitHub Issue、B 站作者主页或邮箱反馈。"
         "本工具仅供个人学习与游戏辅助，禁止商业用途。开启「自动切人 / 自动冲刺」时会通过系统接口发送键盘按键"
         "（不读写内存、不注入进程），相关使用风险由使用者自行承担。",
     ),
@@ -221,6 +223,12 @@ class HelpDialogMixin:
         usage_head.pack(fill="x", padx=12, pady=(10, 6))
         tk.Label(usage_head, text=f"软件使用说明（v{VERSION}）", bg=C.FIELD, fg=C.TEXT, anchor="w",
                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        if hasattr(self, "open_feedback_dialog"):
+            Pill(usage_head, self.open_feedback_dialog, "问题反馈 / 导出日志",
+                 compact=True, background=C.FIELD).pack(side="right")
+        if hasattr(self, "check_for_updates"):
+            Pill(usage_head, lambda: self.check_for_updates(manual=True), "检查更新",
+                 compact=True, background=C.FIELD).pack(side="right", padx=(0, 6))
         repo_row = tk.Frame(usage_card, bg=C.FIELD)
         repo_row.pack(fill="x", padx=12, pady=(0, 4))
         tk.Label(repo_row, text="项目仓库：", bg=C.FIELD, fg=C.MUTED,
@@ -231,7 +239,15 @@ class HelpDialogMixin:
         )
         self.help_repo_link.pack(side="left")
         self.help_repo_link.bind("<Button-1>", lambda _: self._open_repo_url())
-        tk.Label(repo_row, text="  ·  完整地图原仓库：", bg=C.FIELD, fg=C.MUTED,
+        tk.Label(repo_row, text="  ·  作者 B 站：", bg=C.FIELD, fg=C.MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+        self.help_bili_link = tk.Label(
+            repo_row, text="作者主页 ↗", bg=C.FIELD, fg=C.ACCENT_TEXT,
+            cursor="hand2", font=("Microsoft YaHei UI", 8, "underline"),
+        )
+        self.help_bili_link.pack(side="left")
+        self.help_bili_link.bind("<Button-1>", lambda _: webbrowser.open(AUTHOR_BILIBILI_URL))
+        tk.Label(repo_row, text=f"  ·  邮箱：{AUTHOR_EMAIL}  ·  原仓库：", bg=C.FIELD, fg=C.MUTED,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
         self.help_upstream_link = tk.Label(
             repo_row, text="KaCarl19/APbetterMap ↗", bg=C.FIELD, fg=C.ACCENT_TEXT,

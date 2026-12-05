@@ -1,4 +1,4 @@
-"""抓捕结算画面识别：WinRT 中文 OCR 识别左上角「异色 / 星彩」前缀 + OpenCV 识别右侧三星彩色天赋（闪光）。"""
+"""抓捕结算画面识别：严格结算门控 + WinRT 中文 OCR + 严约束三星彩色天赋检测 + 暂存择优状态机。"""
 from dataclasses import dataclass
 import logging
 import re
@@ -7,9 +7,24 @@ from threading import Lock
 from time import monotonic
 
 PREFIX_PATTERN = re.compile(r"(异色|星彩)([\u4e00-\u9fff]{1,10})?")
-CATCH_KEYWORDS = ("放生", "小屋", "点击空白", "空白区域", "查看详情", "家园")
-NON_CATCH_BOT_KEYWORDS = ("奇波小屋", "奇波喂食", "整理", "总评", "拖拽", "喂食", "星识", "战斗信息", "基础信息", "潜能")
-NON_CATCH_HEADER_KEYWORDS = ("奇波小屋", "奇波喂食", "小屋", "喂食")
+# 强结算锚点：仅在捕捉结算底部栏出现的专属文案
+STRONG_CATCH_KEYWORDS = (
+    "点击空白", "空白区域", "一键放生", "查看详情",
+    "选择小屋", "送入小屋", "放入小屋", "前往小屋", "放入家园",
+)
+# 弱结算锚点：在其他管理页也可能出现，必须与绿色战力胶囊同时命中且无黑名单冲突
+WEAK_CATCH_KEYWORDS = ("放生", "小屋", "家园")
+CATCH_KEYWORDS = STRONG_CATCH_KEYWORDS + WEAK_CATCH_KEYWORDS
+NON_CATCH_BOT_KEYWORDS = (
+    "奇波小屋", "奇波喂食", "奇波详情", "整理", "总评", "拖拽", "喂食",
+    "星识", "战斗信息", "基础信息", "潜能", "资质", "属性", "技能",
+    "出战", "上阵", "编队", "培养", "升级", "图鉴", "亲密", "好感",
+    "加载中", "载入中", "小贴士", "正在传送",
+)
+NON_CATCH_HEADER_KEYWORDS = (
+    "奇波小屋", "奇波喂食", "奇波详情", "奇波图鉴", "奇波背包",
+    "图鉴", "背包", "队伍", "编队", "小屋", "喂食", "详情",
+)
 
 
 @dataclass(frozen=True)
@@ -19,6 +34,10 @@ class CatchFrame:
     prefix: str = ""
     name: str = ""
     shiny: bool = False
+    strong_anchor: bool = False
+    frame_diff: float | None = None
+    sharpness: float = 0.0
+    reject_reason: str = ""
 
 
 class WinOcr:
@@ -62,6 +81,7 @@ class WinOcr:
             self.notice = None
             return engine
         except Exception:  # noqa: BLE001
+            logging.warning("初始化 Windows OCR 失败", exc_info=True)
             self.disable("无法启动中文 OCR")
             return None
 
@@ -245,28 +265,64 @@ def detect_rainbow_talent(frame_bgr):
         if _is_rainbow_circle(roi[y1:y2, x1:x2], px - x1, py - y1, pr):
             return True
 
-    # 兜底：若 Hough 圆候选未命中（含微缩放偏移），检查高饱和高亮连通块
+    # 兜底：若 Hough 圆候选未命中，仅接受符合徽章几何尺寸与近圆形比例的高饱和高亮连通块
     hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     blob = ((hsv_roi[:, :, 1] > 45) & (hsv_roi[:, :, 2] > 180)).astype(np.uint8) * 255
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(blob)
     fallback_r = max(10, int(0.025 * h))
+    min_blob_area = max(20, int(0.0005 * h * h))
+    max_blob_area = max(120, int(rh * rw * 0.08))
     for i in range(1, num_labels):
-        if stats[i, cv2.CC_STAT_AREA] >= max(20, int(0.0005 * h * h)):
-            px, py = int(round(centroids[i][0])), int(round(centroids[i][1]))
-            x1, y1 = max(0, px - fallback_r), max(0, py - fallback_r)
-            x2, y2 = min(rw, px + fallback_r + 1), min(rh, py + fallback_r + 1)
-            if x2 > x1 and y2 > y1 and _is_rainbow_circle(roi[y1:y2, x1:x2], px - x1, py - y1, fallback_r):
-                return True
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if area < min_blob_area or area > max_blob_area or bw <= 0 or bh <= 0:
+            continue
+        aspect = bw / bh
+        if not (0.65 <= aspect <= 1.55):
+            continue
+        if area / float(bw * bh) < 0.35:
+            continue
+        px, py = int(round(centroids[i][0])), int(round(centroids[i][1]))
+        x1, y1 = max(0, px - fallback_r), max(0, py - fallback_r)
+        x2, y2 = min(rw, px + fallback_r + 1), min(rh, py + fallback_r + 1)
+        if x2 > x1 and y2 > y1 and _is_rainbow_circle(roi[y1:y2, x1:x2], px - x1, py - y1, fallback_r):
+            return True
     return False
 
 
 def is_bottom_white_panel(panel_bgr):
-    """判断底部面板 ROI 是否呈现抓捕结算界面的浅色面板特征。"""
+    """判断底部面板 ROI 是否呈现抓捕结算界面的浅色面板特征，同时排除纯白无纹理的过渡空屏。"""
     if panel_bgr is None or panel_bgr.size == 0:
         return False
     import cv2
     hsv = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2HSV)
-    return float(hsv[:, :, 2].mean()) >= 170.0 and float(hsv[:, :, 1].mean()) <= 65.0
+    v_ch, s_ch = hsv[:, :, 2], hsv[:, :, 1]
+    if float(v_ch.mean()) < 165.0 or float(s_ch.mean()) > 68.0:
+        return False
+    pure_white_ratio = float(((v_ch >= 248) & (s_ch <= 10)).mean())
+    if pure_white_ratio >= 0.97 and float(v_ch.std()) < 3.5:
+        return False
+    return True
+
+
+def is_whiteout_transition(frame_bgr):
+    """检测传送过场/白屏过渡动画：画面中上部大面积高亮低饱和白雾直接排除。"""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    if h < 120 or w < 200:
+        return False
+    import cv2
+    upper = frame_bgr[int(h * 0.12):int(h * 0.52), int(w * 0.15):int(w * 0.85)]
+    if upper.size == 0:
+        return False
+    hsv = cv2.cvtColor(upper, cv2.COLOR_BGR2HSV)
+    v_ch, s_ch = hsv[:, :, 2], hsv[:, :, 1]
+    if float(v_ch.mean()) >= 232.0 and float(s_ch.mean()) <= 22.0:
+        return True
+    white_frac = float(((v_ch >= 242) & (s_ch <= 18)).mean())
+    return white_frac >= 0.78
 
 
 def _has_bottom_white_panel(frame_bgr):
@@ -286,43 +342,81 @@ def _has_green_power_pill(frame_bgr):
     return float(green.mean()) >= 0.06
 
 
-def analyze_catch_frame(frame_bgr, ocr_fn=None):
-    """分析游戏客户端画面：判断是否处于奇波抓捕结算画面，并提取异色/星彩前缀与三星彩色天赋（闪光）。"""
+def compute_frame_quality(frame_bgr, prev_thumb=None):
+    """计算 160x90 灰度缩略图、相邻帧平均绝对差（衡量动画稳定度）与关键区域锐度。"""
     if frame_bgr is None or frame_bgr.size == 0:
-        return CatchFrame(False)
+        return None, None, 0.0
+    import cv2
+    import numpy as np
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    thumb = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+    frame_diff = None
+    if prev_thumb is not None and prev_thumb.shape == thumb.shape:
+        frame_diff = float(np.abs(thumb.astype(np.float32) - prev_thumb.astype(np.float32)).mean())
+    h, w = gray.shape[:2]
+    tl = gray[int(h * 0.06):int(h * 0.18), int(w * 0.01):int(w * 0.36)]
+    rt = gray[int(h * 0.18):int(h * 0.60), int(w * 0.55):min(w, int(w * 0.95))]
+    sharp_vals = []
+    for crop in (tl, rt):
+        if crop.size >= 64:
+            gx = cv2.Sobel(crop, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(crop, cv2.CV_32F, 0, 1, ksize=3)
+            sharp_vals.append(float(cv2.magnitude(gx, gy).mean()))
+    sharpness = sum(sharp_vals) / len(sharp_vals) if sharp_vals else 0.0
+    return thumb, frame_diff, sharpness
+
+
+def _bot_has_blacklist(text):
+    cleaned = text.replace("查看详情", "")
+    return any(keyword in cleaned for keyword in NON_CATCH_BOT_KEYWORDS)
+
+
+def _header_has_blacklist(text):
+    return any(keyword in text for keyword in NON_CATCH_HEADER_KEYWORDS)
+
+
+def analyze_catch_frame(frame_bgr, ocr_fn=None, *, frame_diff=None, sharpness=0.0):
+    """分析游戏客户端画面：严格判断是否处于奇波抓捕结算画面，并提取异色/星彩前缀与三星彩色天赋（闪光）。"""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return CatchFrame(False, reject_reason="empty_frame")
     h, w = frame_bgr.shape[:2]
     if h < 120 or w < 200 or not _has_bottom_white_panel(frame_bgr):
-        return CatchFrame(False)
+        return CatchFrame(False, reject_reason="no_bottom_panel")
+    if is_whiteout_transition(frame_bgr):
+        return CatchFrame(False, reject_reason="whiteout_transition")
 
     if ocr_fn is None and _DEFAULT_OCR.unavailable:
         _DEFAULT_OCR.initialize()
         if _DEFAULT_OCR.unavailable:
-            return CatchFrame(False)
+            return CatchFrame(False, reject_reason="ocr_unavailable")
     ocr = ocr_fn or default_ocr
     bot = frame_bgr[int(h * 0.76):int(h * 0.96), int(w * 0.20):int(w * 0.80)]
     bot_text = ocr(bot)
     if ocr_fn is None and _DEFAULT_OCR.unavailable:
-        return CatchFrame(False)
-    if any(keyword in bot_text for keyword in NON_CATCH_BOT_KEYWORDS):
-        return CatchFrame(False)
-    has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)
-    if not has_bot_text and ocr_fn is None:
+        return CatchFrame(False, reject_reason="ocr_unavailable")
+    if _bot_has_blacklist(bot_text):
+        return CatchFrame(False, reject_reason="bot_blacklist")
+    has_strong = any(keyword in bot_text for keyword in STRONG_CATCH_KEYWORDS)
+    has_weak = any(keyword in bot_text for keyword in WEAK_CATCH_KEYWORDS)
+    if not has_strong and not has_weak and ocr_fn is None:
         bot_text = ocr(_enhance_dark_text(bot))
-        if any(keyword in bot_text for keyword in NON_CATCH_BOT_KEYWORDS):
-            return CatchFrame(False)
-        has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)
+        if _bot_has_blacklist(bot_text):
+            return CatchFrame(False, reject_reason="bot_blacklist")
+        has_strong = any(keyword in bot_text for keyword in STRONG_CATCH_KEYWORDS)
+        has_weak = any(keyword in bot_text for keyword in WEAK_CATCH_KEYWORDS)
     has_pill = _has_green_power_pill(frame_bgr)
-    if not has_bot_text and not has_pill:
-        return CatchFrame(False)
+    # 严格锚点门控：绝不允许在无任何结算底栏文案时仅凭绿色像素或特效直接放行
+    if not (has_strong or (has_weak and has_pill)):
+        return CatchFrame(False, reject_reason="no_catch_anchor")
 
+    hdr = frame_bgr[0:int(h * 0.09), 0:int(w * 0.30)]
+    hdr_text = ocr(hdr)
+    if _header_has_blacklist(hdr_text):
+        return CatchFrame(False, reject_reason="header_blacklist")
     if ocr_fn is None:
-        hdr = frame_bgr[0:int(h * 0.075), 0:int(w * 0.24)]
-        hdr_text = ocr(hdr)
-        if any(keyword in hdr_text for keyword in NON_CATCH_HEADER_KEYWORDS):
-            return CatchFrame(False)
         hdr_text_enh = ocr(_enhance_white_text(hdr))
-        if any(keyword in hdr_text_enh for keyword in NON_CATCH_HEADER_KEYWORDS):
-            return CatchFrame(False)
+        if _header_has_blacklist(hdr_text_enh):
+            return CatchFrame(False, reject_reason="header_blacklist")
 
     tl = frame_bgr[int(h * 0.06):int(h * 0.16), int(w * 0.01):int(w * 0.36)]
     tl_text = ocr(tl)
@@ -334,31 +428,46 @@ def analyze_catch_frame(frame_bgr, ocr_fn=None):
     name = f"{prefix}{match.group(2) or ''}" if match else ""
     shiny = detect_rainbow_talent(frame_bgr)
 
-    if not has_bot_text and not (prefix or shiny):
-        return CatchFrame(False)
-
     return CatchFrame(
         is_catch_screen=True,
         is_special=bool(prefix or shiny),
         prefix=prefix,
         name=name,
         shiny=shiny,
+        strong_anchor=has_strong,
+        frame_diff=frame_diff,
+        sharpness=sharpness,
     )
 
 
 class CatchMonitor:
-    """抓捕结算界面的防抖与去重状态机：同一结算画面只记 1 次，延迟显露的闪光仅升级当前记录。"""
+    """抓捕结算界面的高频暂存择优与防重状态机：
+    - 动画未稳定期间先暂存综合评分最高的候选帧，等待连续静止帧或停留上限后再落盘；
+    - 若玩家秒点跳过导致界面提前消失，立即将暂存期间最清晰完整的帧落盘保底（不漏截）；
+    - 已落盘后若继续停留并识别出新属性或更稳静止帧，仅升级覆盖当前记录。"""
 
-    def __init__(self, cooldown_seconds=5.0):
-        self.cooldown_seconds = cooldown_seconds
+    def __init__(self, cooldown_seconds=5.0, *, stable_diff_threshold=3.2,
+                 settle_frames=2, max_buffer_seconds=0.9):
+        self.cooldown_seconds = float(cooldown_seconds)
+        self.stable_diff_threshold = float(stable_diff_threshold)
+        self.settle_frames = max(1, int(settle_frames))
+        self.max_buffer_seconds = max(0.2, float(max_buffer_seconds))
         self._active = False
         self._absent_count = 0
         self._recorded_special = False
         self._recorded_shiny = False
         self._recorded_prefix = ""
         self._recorded_name = ""
+        self._recorded_stable = False
         self._current_id = None
         self._last_record_mono = -1e9
+        self._first_special_mono = None
+        self._special_hits = 0
+        self._stable_streak = 0
+        self._best_frame = None
+        self._best_shot = None
+        self._best_score = None
+        self.last_commit_reason = ""
 
     def reset(self):
         self._active = False
@@ -367,48 +476,121 @@ class CatchMonitor:
         self._recorded_shiny = False
         self._recorded_prefix = ""
         self._recorded_name = ""
+        self._recorded_stable = False
         self._current_id = None
+        self._first_special_mono = None
+        self._special_hits = 0
+        self._stable_streak = 0
+        self._best_frame = None
+        self._best_shot = None
+        self._best_score = None
 
     def bind_id(self, catch_id):
         self._current_id = catch_id
 
-    def evaluate(self, frame, now):
+    def _is_stable(self, frame):
+        return frame.frame_diff is not None and frame.frame_diff <= self.stable_diff_threshold
+
+    def _frame_score(self, frame):
+        richness = (
+            (3 if frame.prefix else 0)
+            + (2 if len(frame.name) > len(frame.prefix) else 0)
+            + (3 if frame.shiny else 0)
+        )
+        stable = self._is_stable(frame)
+        diff_val = frame.frame_diff if frame.frame_diff is not None else 12.0
+        return (
+            1 if frame.strong_anchor else 0,
+            richness,
+            1 if stable else 0,
+            round(-diff_val, 2),
+            round(float(frame.sharpness or 0.0), 2),
+        )
+
+    def _commit_buffered(self, now, reason):
+        if self._recorded_special or self._best_frame is None:
+            return None
+        if now - self._last_record_mono < self.cooldown_seconds:
+            return None
+        best = self._best_frame
+        if not (best.strong_anchor or self._special_hits >= 2):
+            return None
+        shot = self._best_shot
+        self._recorded_special = True
+        self._recorded_shiny = best.shiny
+        self._recorded_prefix = best.prefix
+        self._recorded_name = best.name
+        self._recorded_stable = self._is_stable(best)
+        self._last_record_mono = now
+        self.last_commit_reason = reason
+        self._best_frame = None
+        self._best_shot = None
+        self._best_score = None
+        return ("new", best, shot)
+
+    def flush_on_exit(self, now):
+        """在界面提前关闭或小地图恢复瞬间（如玩家秒点跳过）将未落盘的最佳候选帧保底提交。"""
+        action = self._commit_buffered(now, reason="early_exit")
+        self.reset()
+        return action
+
+    def evaluate(self, frame, now, shot=None):
         if not frame.is_catch_screen:
             self._absent_count += 1
             if self._absent_count >= 2:
-                self.reset()
+                return self.flush_on_exit(now)
             return None
 
         self._absent_count = 0
         if not self._active:
+            self.reset()
             self._active = True
-            self._recorded_special = False
-            self._recorded_shiny = False
-            self._recorded_prefix = ""
-            self._recorded_name = ""
-            self._current_id = None
+
+        if self._is_stable(frame):
+            self._stable_streak += 1
+        else:
+            self._stable_streak = 0
 
         if not self._recorded_special:
             if frame.is_special and (now - self._last_record_mono >= self.cooldown_seconds):
-                self._recorded_special = True
-                self._recorded_shiny = frame.shiny
-                self._recorded_prefix = frame.prefix
-                self._recorded_name = frame.name
-                self._last_record_mono = now
-                return ("new", frame)
+                self._special_hits += 1
+                if self._first_special_mono is None:
+                    self._first_special_mono = now
+                score = self._frame_score(frame)
+                if self._best_score is None or score >= self._best_score:
+                    self._best_frame = frame
+                    self._best_shot = shot
+                    self._best_score = score
+                if self._stable_streak >= self.settle_frames:
+                    return self._commit_buffered(now, reason="settled")
+                if now - self._first_special_mono >= self.max_buffer_seconds:
+                    return self._commit_buffered(now, reason="timeout")
             return None
 
-        improved = (
+        attr_improved = (
             (frame.shiny and not self._recorded_shiny)
             or (frame.prefix and frame.prefix != self._recorded_prefix)
-            or (frame.name and not self._recorded_name)
+            or (len(frame.name) > len(self._recorded_name))
         )
-        if improved and self._current_id:
+        no_regress = (
+            (not self._recorded_shiny or frame.shiny)
+            and (not self._recorded_prefix or frame.prefix == self._recorded_prefix)
+        )
+        stability_improved = (
+            not self._recorded_stable
+            and self._stable_streak >= self.settle_frames
+            and no_regress
+            and shot is not None
+        )
+        if (attr_improved or stability_improved) and self._current_id:
             if frame.shiny:
                 self._recorded_shiny = True
             if frame.prefix:
                 self._recorded_prefix = frame.prefix
-            if frame.name:
+            if len(frame.name) > len(self._recorded_name):
                 self._recorded_name = frame.name
-            return ("upgrade", self._current_id, frame)
+            if self._is_stable(frame):
+                self._recorded_stable = True
+            self.last_commit_reason = "upgrade_attr" if attr_improved else "upgrade_stable"
+            return ("upgrade", self._current_id, frame, shot)
         return None

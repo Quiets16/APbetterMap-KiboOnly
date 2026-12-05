@@ -29,6 +29,9 @@ class SweepPanelMixin:
         self.sweep_toggle_btn.pack(side="left")
         self.sweep_vis_btn = Pill(sweep_actions, self.toggle_sweep_visibility, "覆盖显示", compact=True)
         self.sweep_vis_btn.pack(side="left", padx=4)
+        self.sweep_highlight_pill = Pill(sweep_actions, self.toggle_sweep_highlight_mask, "高亮", compact=True)
+        self.sweep_highlight_pill.tip = "切换已扫过范围高亮显示（高对比品红紫色）"
+        self.sweep_highlight_pill.pack(side="left")
         self.sweep_clear_btn = Pill(sweep_actions, self.confirm_clear_sweep_region, "清空本图", kind="danger", compact=True)
         self.sweep_clear_btn.pack(side="right")
         self.sweep_undo_clear_btn = Pill(sweep_actions, self.undo_clear_sweep_region, "撤销清空", compact=True)
@@ -186,7 +189,7 @@ class SweepPanelMixin:
 
     def sweep_key(self, event):
         if (self.hotkey_capture is None
-                and not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox))
+                and not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text))
                 and not event.state & (0x4 | 0x20000)):
             self.toggle_sweep()
 
@@ -272,6 +275,8 @@ class SweepPanelMixin:
         self.sweep_toggle_btn.kind = "normal" if self.sweep.enabled else "primary"
         self.sweep_toggle_btn.update_label("暂停扫图" if self.sweep.enabled else "开启扫图", self.sweep.enabled)
         self.sweep_vis_btn.update_label("覆盖显示" if self.sweep.visible else "覆盖隐藏", self.sweep.visible)
+        if hasattr(self, "sweep_highlight_pill"):
+            self.sweep_highlight_pill.update_label("高亮", self.sweep.highlight_mask)
         if hasattr(self, "sweep_undo_clear_btn"):
             if self.sweep.can_undo_clear(self.region):
                 if not self.sweep_undo_clear_btn.winfo_manager():
@@ -286,6 +291,8 @@ class SweepPanelMixin:
         self.auto_sprint_btn.set_state(self.sweep.auto_sprint)
         if hasattr(self, "keep_swept_pins_btn"):
             self.keep_swept_pins_btn.set_state(self.sweep.keep_swept_pins)
+        if hasattr(self, "sweep_highlight_mask_btn"):
+            self.sweep_highlight_mask_btn.set_state(self.sweep.highlight_mask)
         catch_on = self.sweep.catch_screenshot
         if hasattr(self, "catch_screenshot_btn"):
             self.catch_screenshot_btn.set_state(catch_on)
@@ -437,6 +444,12 @@ class SweepPanelMixin:
     def toggle_keep_swept_pins(self):
         self.sweep.set_keep_swept_pins(not self.sweep.keep_swept_pins)
         self.dirty_layers = True
+        self.on_sweep_changed(force_list=False)
+
+    def toggle_sweep_highlight_mask(self):
+        enabled = not self.sweep.highlight_mask
+        self.sweep.set_highlight_mask(enabled)
+        self.status.set("已扫过范围已切换为高亮显示" if enabled else "已扫过范围已恢复默认绿色显示")
         self.on_sweep_changed(force_list=False)
 
     def toggle_catch_screenshot(self):

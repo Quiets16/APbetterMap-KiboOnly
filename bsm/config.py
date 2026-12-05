@@ -5,7 +5,10 @@ import logging
 import math
 from logging.handlers import RotatingFileHandler
 import os
+import platform
 import re
+import sys
+import threading
 from threading import Lock
 import time
 
@@ -15,6 +18,10 @@ from .mapdata import REGIONS, ROOT
 DEFAULTS = {"geometry": "980x760+80+60", "zoom": 1.0, "hz": 5, "region": "auto", "last_region": "xysg"}
 PATH = ROOT / "config.json"
 _SAVE_LOCK = Lock()
+_HOOKS_INSTALLED = False
+_ORIG_SYS_EXCEPTHOOK = None
+_ORIG_THREAD_EXCEPTHOOK = None
+_CORRUPT_LOGGED = set()
 
 
 def read_settings(path=None, *, strict=False):
@@ -29,7 +36,11 @@ def read_settings(path=None, *, strict=False):
         if strict:
             raise
         return {}
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as error:
+        target = str(PATH if path is None else path)
+        if target not in _CORRUPT_LOGGED:
+            _CORRUPT_LOGGED.add(target)
+            logging.warning("配置文件解析失败，已回退默认值: %s (%s)", target, error)
         return {}
 
 
@@ -107,10 +118,60 @@ class BeijingFormatter(logging.Formatter):
 def setup_logging(console=False):
     directory = ROOT / "logs"
     directory.mkdir(exist_ok=True)
-    handlers = [RotatingFileHandler(directory / "bsm.log", maxBytes=256_000, backupCount=2,
+    handlers = [RotatingFileHandler(directory / "bsm.log", maxBytes=512_000, backupCount=3,
                                     encoding="utf-8")]
     if console:
         handlers.append(logging.StreamHandler())
     for handler in handlers:
         handler.setFormatter(BeijingFormatter("%(asctime)s %(levelname)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=handlers)
+
+
+def install_exception_hooks():
+    """挂载主线程与后台子线程未捕获异常钩子，避免任何未处理崩溃漏写日志。"""
+    global _HOOKS_INSTALLED, _ORIG_SYS_EXCEPTHOOK, _ORIG_THREAD_EXCEPTHOOK
+    if _HOOKS_INSTALLED:
+        return
+    _HOOKS_INSTALLED = True
+    _ORIG_SYS_EXCEPTHOOK = sys.excepthook
+    _ORIG_THREAD_EXCEPTHOOK = getattr(threading, "excepthook", None)
+
+    def _sys_hook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            if _ORIG_SYS_EXCEPTHOOK is not None:
+                _ORIG_SYS_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+            return
+        logging.error("未捕获的主线程异常", exc_info=(exc_type, exc_value, exc_tb))
+        if _ORIG_SYS_EXCEPTHOOK is not None:
+            _ORIG_SYS_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+    def _thread_hook(args):
+        if issubclass(args.exc_type, SystemExit):
+            return
+        tname = getattr(args.thread, "name", "unknown")
+        logging.error(
+            "后台线程 [%s] 未捕获异常", tname,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+        if _ORIG_THREAD_EXCEPTHOOK is not None:
+            _ORIG_THREAD_EXCEPTHOOK(args)
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
+
+
+def log_environment_summary(version, settings=None, *, is_admin=False, target_window=None,
+                            screen_size=None, dpi_scale=None):
+    """启动时输出单行脱敏运行环境摘要，便于离线日志排障。"""
+    mode = "frozen" if getattr(sys, "frozen", False) else "source"
+    os_ver = f"{platform.system()} {platform.release()} ({platform.version()})"
+    py_ver = platform.python_version()
+    hz = settings.get("hz", "-") if isinstance(settings, dict) else "-"
+    tw_mode = "manual" if isinstance(target_window, dict) else "auto"
+    screen = str(screen_size) if screen_size else "-"
+    dpi = f"{float(dpi_scale):.2f}" if isinstance(dpi_scale, (int, float)) else "-"
+    logging.info(
+        "启动环境: version=%s mode=%s admin=%s os=%s python=%s screen=%s dpi_scale=%s hz=%s target=%s",
+        version, mode, bool(is_admin), os_ver, py_ver, screen, dpi, hz, tw_mode,
+    )

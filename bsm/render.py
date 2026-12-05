@@ -17,7 +17,7 @@ _EDGE_KERNEL = None
 
 
 def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, map_bottom,
-                        theme_name="dark", uncovered=()):
+                        theme_name="dark", uncovered=(), *, highlight_mask=False):
     """把扫图 100 米覆盖掩膜（以及全图缩放下未覆盖的奇波/首领提示点）合成为底图 BGR。"""
     global _EDGE_KERNEL
     import cv2
@@ -43,7 +43,17 @@ def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, ma
         if np.any(binary):
             edge = cv2.morphologyEx(binary, cv2.MORPH_GRADIENT, _EDGE_KERNEL) > 0
             interior = (binary > 0) & ~edge
-            if theme_name == "light":
+            if highlight_mask:
+                # 醒目的品红紫高亮覆盖（绿地底图的互补色，在草地、沙土、水域及明暗主题上均高对比易辨）
+                if theme_name == "light":
+                    fill_bgr = np.array((215, 38, 198), dtype=np.float32)
+                    edge_bgr = np.array((185, 22, 168), dtype=np.float32)
+                    fill_alpha, edge_alpha = 0.32, 0.88
+                else:
+                    fill_bgr = np.array((245, 72, 224), dtype=np.float32)
+                    edge_bgr = np.array((255, 138, 250), dtype=np.float32)
+                    fill_alpha, edge_alpha = 0.34, 0.90
+            elif theme_name == "light":
                 fill_bgr = np.array((120, 168, 24), dtype=np.float32)
                 edge_bgr = np.array((96, 138, 16), dtype=np.float32)
                 fill_alpha, edge_alpha = 0.22, 0.75
@@ -185,7 +195,7 @@ def composite_routes_bgr(scaled_bgr, routes, map_left, map_top, map_right, map_b
 
 
 def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=(),
-                   routes=(), highlight_route_id=None):
+                   routes=(), highlight_route_id=None, sweep_highlight=False):
     import cv2
     factor = 8 if zoom <= .125 else 2
     if zoom >= .75 and hasattr(data, "original_crop"):
@@ -204,7 +214,7 @@ def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_nam
     scaled = cv2.resize(crop, size, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_LINEAR)
     if sweep_mask is not None or uncovered:
         composite_sweep_bgr(scaled, sweep_mask, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
-                            theme_name, uncovered)
+                            theme_name, uncovered, highlight_mask=sweep_highlight)
     if routes:
         composite_routes_bgr(scaled, routes, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
                              theme_name, highlight_id=highlight_route_id)
@@ -585,27 +595,6 @@ def menu_icon(size=16, color="#F2F2F2"):
     for frac in (0.27, 0.50, 0.73):
         y = n * frac
         _draw_round_segment(draw, (pad, y), (n - pad, y), w, color)
-    return image.resize((s, s), Image.Resampling.LANCZOS)
-
-
-@lru_cache(maxsize=64)
-def sidebar_icon(size=16, color="#F3F3F3", collapsed=False):
-    """Fluent 导航侧栏开关图标。"""
-    s = max(12, int(size))
-    k = 8
-    n = s * k
-    image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    w = max(2, round(max(1.3, s * 0.095) * k))
-    pad = n * 0.12
-    top, bot = pad * 1.2, n - pad * 1.2
-    draw.rounded_rectangle((pad, top, n - pad, bot), radius=round(n * 0.14), outline=color, width=w)
-    div_x = n * 0.37
-    draw.line(((div_x, top + w * 0.5), (div_x, bot - w * 0.5)), fill=color, width=w)
-    if not collapsed:
-        bar_pad = w * 1.4
-        draw.rounded_rectangle((pad + bar_pad, top + bar_pad, div_x - w * 0.9, bot - bar_pad),
-                               radius=round(n * 0.05), fill=color)
     return image.resize((s, s), Image.Resampling.LANCZOS)
 
 

@@ -1,4 +1,8 @@
 """设置侧栏页面、悬浮小窗参数同步与全局快捷键绑定。"""
+import ctypes as c
+from ctypes import wintypes as w
+import logging
+import os
 from queue import Empty
 from pathlib import PureWindowsPath
 import sys
@@ -9,9 +13,10 @@ from tkinter import ttk
 from PIL import ImageTk
 
 from . import capture
-from .capture import (GameWindowPreference, ancestor, cloud_page, game_title_keyword, iconic,
-                      is_game_name, list_candidate_windows, web_browser, window_info)
-from .hotkey import event_hotkey, hotkey_hint
+from .capture import (GameWindowPreference, ancestor, cloud_page, foreground, game_title_keyword,
+                      iconic, is_game_name, is_window_foreground, list_candidate_windows,
+                      web_browser, window_info)
+from .hotkey import event_hotkey, hotkey_hint, uses_foreground_scope
 from .mapdata import FOG_STATE
 from .overlay import HANDLE_WIDTH, WARNING
 from .render import search_icon
@@ -22,6 +27,8 @@ from .widgets import DarkList, Pill, Row, ScrollFrame, ToggleSwitch
 
 HOTKEY_SPECS = (
     ("hotkey", "展开 / 小窗", True),
+    ("sweep_hotkey", "开关扫图", False),
+    ("locate_hotkey", "定位 / 跟随", False),
     ("auto_switch_hotkey", "自动切人", False),
     ("auto_sprint_hotkey", "自动冲刺", False),
 )
@@ -94,6 +101,10 @@ class SettingsPanelMixin:
         self.keep_swept_pins_btn = ToggleSwitch(sweep_box, self.toggle_keep_swept_pins,
                                                 "保留已扫过区域奇波标记", background=C.FIELD)
         self.keep_swept_pins_btn.pack(fill="x")
+        self.sweep_highlight_mask_btn = ToggleSwitch(sweep_box, self.toggle_sweep_highlight_mask,
+                                                     "已扫过范围高亮显示", background=C.FIELD)
+        self.sweep_highlight_mask_btn.tip = "开启后已扫过区域改为醒目的品红紫高亮色显示，默认关闭"
+        self.sweep_highlight_mask_btn.pack(fill="x", pady=(2, 0))
 
         target_box = section("目标窗口（云玩/串流适配）")
         self.target_window_hwnd = None
@@ -126,7 +137,26 @@ class SettingsPanelMixin:
             tk.Label(k_row, text=label, bg=C.FIELD, fg=C.TEXT,
                      font=("Microsoft YaHei UI", 9)).pack(side="left")
             self.add_hotkey_button(k_row, key, background=C.FIELD).pack(side="right")
+        text_lbl(key_box, "Ctrl+S / Ctrl+F 等常用组合仅在游戏或本软件前台生效，不影响其他软件", muted=True).pack(
+            anchor="w", pady=(3, 0))
         text_lbl(key_box, variable=self.overlay_key_notice, muted=True).pack(anchor="w")
+
+        app_box = section("版本与反馈")
+        text_lbl(app_box, variable=self._update_status_text).pack(anchor="w", pady=(0, 4))
+        app_row = tk.Frame(app_box, bg=C.FIELD)
+        app_row.pack(fill="x", pady=(0, 4))
+        self.check_update_button = Pill(
+            app_row, lambda: self.check_for_updates(manual=True), "检查更新",
+            kind="primary", compact=True, background=C.FIELD,
+        )
+        self.check_update_button.pack(side="left")
+        self.feedback_button = Pill(
+            app_row, self.open_feedback_dialog, "问题反馈 / 导出日志",
+            compact=True, background=C.FIELD,
+        )
+        self.feedback_button.pack(side="left", padx=(6, 0))
+        text_lbl(app_box, "启动自动检查新版本并支持一键解压覆盖；反馈可打包脱敏日志与截图",
+                 muted=True).pack(anchor="w")
 
         self.settings_scroll.bind_wheel_children()
         self.sync_overlay_controls()
@@ -299,6 +329,7 @@ class SettingsPanelMixin:
         self.trail.clear()
         self.hud_chrome_key = None
         self.request_draw()
+        logging.info("已手动绑定目标窗口: %s", label)
         self.status.set(f"已绑定目标窗口：{label}")
 
     def reset_target_window(self):
@@ -318,6 +349,7 @@ class SettingsPanelMixin:
         self.trail.clear()
         self.hud_chrome_key = None
         self.request_draw()
+        logging.info("已恢复自动识别游戏窗口")
         self.status.set("已恢复自动识别游戏窗口")
 
     def _apply_target_picker_filter(self):
@@ -470,11 +502,54 @@ class SettingsPanelMixin:
         if key not in controls:
             bindings = {
                 "hotkey": self.hotkey,
+                "sweep_hotkey": getattr(self, "sweep_hotkey", None),
+                "locate_hotkey": getattr(self, "locate_hotkey", None),
                 "auto_switch_hotkey": getattr(self, "switch_hotkey", None),
                 "auto_sprint_hotkey": getattr(self, "sprint_hotkey", None),
             }
             controls[key] = [], self.overlay_key_notice, bindings.get(key)
         return controls[key]
+
+    def _sync_foreground_hotkeys(self):
+        watcher = getattr(self, "fg_hotkey_watcher", None)
+        if watcher is None:
+            return
+        cfg = self.overlay.settings
+        for key, _label, required in HOTKEY_SPECS:
+            if required:
+                continue
+            combo = cfg.get(key, "")
+            if combo and uses_foreground_scope(combo):
+                watcher.set(key, combo)
+            else:
+                watcher.set(key, "")
+
+    def _is_own_window_foreground(self):
+        if sys.platform != "win32":
+            try:
+                return bool(self.root.focus_displayof())
+            except tk.TclError:
+                return False
+        fg = foreground()
+        if not fg:
+            return False
+        if self.overlay.hwnd and fg == self.overlay.hwnd:
+            return True
+        if hasattr(capture, "window_pid"):
+            try:
+                pid = w.DWORD()
+                capture.window_pid(fg, c.byref(pid))
+                return pid.value == os.getpid()
+            except OSError:
+                return False
+        return False
+
+    def _focus_is_text_input(self):
+        try:
+            focused = self.root.focus_get()
+        except (tk.TclError, KeyError):
+            return False
+        return isinstance(focused, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text))
 
     def add_hotkey_button(self, parent, key="hotkey", background=None):
         tag = "HotkeyCapture"
@@ -542,6 +617,7 @@ class SettingsPanelMixin:
     def apply_hotkey_combo(self, key, combo):
         cfg = self.overlay.settings
         buttons, notice, binding = self.hotkey_control(key)
+        watcher = getattr(self, "fg_hotkey_watcher", None)
         prev_btn = getattr(self, "hotkey_capture_button", None)
         if combo == "":
             self.hotkey_capture = None
@@ -554,7 +630,10 @@ class SettingsPanelMixin:
                 return
             if binding is not None:
                 binding.stop()
+            if watcher is not None:
+                watcher.set(key, "")
             label = "未设置"
+            logging.info("已清空快捷键: key=%s", key)
         elif combo is None:
             notice.set("请使用 Ctrl 或 Alt 搭配字母、数字或 F1–F12")
             return
@@ -563,26 +642,72 @@ class SettingsPanelMixin:
             self.hotkey_capture_button = None
             self.overlay.capturing_hotkey = False
             conflict = any(other != key and cfg.get(other) == combo for other, _, _ in HOTKEY_SPECS)
-            if conflict or (binding is not None and not binding.start(combo)):
+            fg_scoped = (key != "hotkey") and uses_foreground_scope(combo)
+            if conflict:
                 if prev_btn is not None:
                     prev_btn.update_label(cfg.get(key) or "未设置")
                 notice.set("快捷键被占用")
+                logging.warning("快捷键冲突未生效: key=%s combo=%s", key, combo)
                 return
+            if fg_scoped:
+                if binding is not None:
+                    binding.stop()
+                if watcher is not None:
+                    watcher.set(key, combo)
+                logging.info("快捷键已绑定（前台作用域）: key=%s combo=%s", key, combo)
+            else:
+                if binding is not None and not binding.start(combo):
+                    if prev_btn is not None:
+                        prev_btn.update_label(cfg.get(key) or "未设置")
+                    notice.set("快捷键被占用")
+                    return
+                if watcher is not None:
+                    watcher.set(key, "")
+                logging.info("快捷键已绑定（全局热键）: key=%s combo=%s", key, combo)
             label = combo
         cfg[key] = combo
         for button in buttons:
             button.update_label(label)
         notice.set("")
-        if key == "hotkey" and hasattr(self, "compact_button"):
-            self.compact_button.tip = f"收起为穿透小窗 ({label})"
+        if hasattr(self, "_refresh_hotkey_tips"):
+            self._refresh_hotkey_tips()
         hint = getattr(self, "sweep_switch_hint", None)
         if hint is not None:
             hint.set(self._sweep_hint_text())
+        self.hud_chrome_key = None
         self.overlay_changed()
+
+    def _dispatch_hotkey_action(self, key, now):
+        if key == "hotkey":
+            if self.overlay.minimized:
+                self.enter_expanded()
+            elif self.mode == "compact" and self.overlay.editing:
+                self.overlay.set_editing(False, now)
+                self.hud_chrome_key = None
+                self.request_draw()
+            elif self.mode == "compact":
+                self.enter_expanded()
+            else:
+                self.enter_compact()
+        elif key == "sweep_hotkey":
+            self.toggle_sweep()
+            self.status.set("已开启今日扫图" if self.sweep.enabled else "已暂停扫图")
+        elif key == "locate_hotkey":
+            self.toggle_follow()
+        elif key == "auto_switch_hotkey":
+            self.toggle_auto_switch()
+            if not self.sweep.auto_switch or self.is_admin:
+                self.status.set("已开启自动切人" if self.sweep.auto_switch else "已暂停自动切人")
+        elif key == "auto_sprint_hotkey":
+            self.toggle_auto_sprint()
+            if not self.sweep.auto_sprint or self.is_admin:
+                self.status.set("已开启自动冲刺" if self.sweep.auto_sprint else "已暂停自动冲刺")
 
     def poll_overlay(self, now):
         for key, binding in (
             ("hotkey", self.hotkey),
+            ("sweep_hotkey", getattr(self, "sweep_hotkey", None)),
+            ("locate_hotkey", getattr(self, "locate_hotkey", None)),
             ("auto_switch_hotkey", self.switch_hotkey),
             ("auto_sprint_hotkey", self.sprint_hotkey),
         ):
@@ -593,25 +718,20 @@ class SettingsPanelMixin:
                     break
                 if self.hotkey_capture:
                     self.apply_hotkey_combo(self.hotkey_capture, self.overlay.settings.get(key, ""))
-                elif key == "hotkey":
-                    if self.overlay.minimized:
-                        self.enter_expanded()
-                    elif self.mode == "compact" and self.overlay.editing:
-                        self.overlay.set_editing(False, now)
-                        self.hud_chrome_key = None
-                        self.request_draw()
-                    elif self.mode == "compact":
-                        self.enter_expanded()
-                    else:
-                        self.enter_compact()
-                elif key == "auto_switch_hotkey":
-                    self.toggle_auto_switch()
-                    if not self.sweep.auto_switch or self.is_admin:
-                        self.status.set("已开启自动切人" if self.sweep.auto_switch else "已暂停自动切人")
-                elif key == "auto_sprint_hotkey":
-                    self.toggle_auto_sprint()
-                    if not self.sweep.auto_sprint or self.is_admin:
-                        self.status.set("已开启自动冲刺" if self.sweep.auto_sprint else "已暂停自动冲刺")
+                else:
+                    self._dispatch_hotkey_action(key, now)
+
+        watcher = getattr(self, "fg_hotkey_watcher", None)
+        if watcher is not None:
+            game_hwnd = self.overlay_snapshot[0]
+            own_fg = self._is_own_window_foreground()
+            game_fg = bool(game_hwnd and is_window_foreground(game_hwnd))
+            fg_allowed = (
+                self.hotkey_capture is None
+                and (game_fg or (own_fg and not self._focus_is_text_input()))
+            )
+            for key in watcher.poll(allowed=fg_allowed):
+                self._dispatch_hotkey_action(key, now)
 
         if self.overlay.hwnd:
             is_min = bool(iconic(self.overlay.hwnd))
@@ -637,8 +757,9 @@ class SettingsPanelMixin:
             chrome_key = (self.canvas.winfo_width(), self.canvas.winfo_height(),
                           self.region, loc_text, self.overlay.editing, self.overlay.overlap,
                           self.sweep.enabled, mount_key, C.name, self.overlay.settings["hotkey"],
+                          self.overlay.settings.get("sweep_hotkey", ""),
                           self.overlay.shortcut_reminder(now), handle_w,
-                          self.has_admin_auto_warning(), getattr(self, "capture_hint", None))
+                          self.has_admin_auto_warning())
             if chrome_key != self.hud_chrome_key:
                 self.request_draw()
 
@@ -659,8 +780,6 @@ class SettingsPanelMixin:
                 notices.append("快捷键被占用")
             if self.has_admin_auto_warning():
                 notices.append("如需使用自动按键，请以管理员身份运行（点击「一键重启」）")
-            if getattr(self, "capture_hint", None):
-                notices.append(self.capture_hint)
             if getattr(self, "ocr_notice", None) and self.sweep.catch_screenshot:
                 notices.append(self.ocr_notice)
         notice = " · ".join(notices)

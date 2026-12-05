@@ -80,6 +80,7 @@ class INPUT(c.Structure):
 
 
 _SEND_LOCK = Lock()
+_ADMIN_ERR_LOGGED = set()
 if sys.platform == "win32":
     _send_input = capture.bind(capture.user, "SendInput", w.UINT, w.UINT, c.POINTER(INPUT), c.c_int)
     _advapi = c.WinDLL("advapi32", use_last_error=True)
@@ -156,6 +157,9 @@ def is_process_admin():
             return bool(elevated)
         return bool(c.windll.shell32.IsUserAnAdmin())
     except Exception:  # noqa: BLE001
+        if "is_process_admin" not in _ADMIN_ERR_LOGGED:
+            _ADMIN_ERR_LOGGED.add("is_process_admin")
+            logging.warning("检测当前进程管理员权限失败", exc_info=True)
         return False
 
 
@@ -180,6 +184,9 @@ def is_elevated_mismatch(game_hwnd):
         finally:
             capture.close_handle(handle)
     except Exception:  # noqa: BLE001
+        if "is_elevated_mismatch" not in _ADMIN_ERR_LOGGED:
+            _ADMIN_ERR_LOGGED.add("is_elevated_mismatch")
+            logging.warning("检测目标游戏窗口提权状态失败", exc_info=True)
         return False
 
 
@@ -202,8 +209,12 @@ def restart_as_admin():
     try:
         rc = c.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
     except OSError:
+        logging.warning("请求管理员权限重启失败", exc_info=True)
         return False
-    return bool(rc and rc > 32)
+    if not (rc and rc > 32):
+        logging.warning("请求管理员权限重启未成功 (ShellExecuteW rc=%s)", rc)
+        return False
+    return True
 
 
 def _key_down(vk):

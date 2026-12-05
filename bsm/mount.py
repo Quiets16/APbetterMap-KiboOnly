@@ -19,7 +19,8 @@ KEYCAP_BAND_Y = (0.946, 0.996)
 KEYCAP_BAND_DX_MAX = 0.41
 KEYCAP_MIN_W = 0.004
 KEYCAP_WIDE_MIN_W = 0.017
-KEYCAP_WIDE_MAX_W = 0.068
+KEYCAP_WIDE_MAX_W = 0.056
+KEYCAP_SLOT_MAX_W = 0.055
 KEYCAP_BANNER_W = 0.085
 KEYCAP_ROW_DY = 0.014
 PAIR_GAP_RANGE = (0.035, 0.130)
@@ -423,6 +424,15 @@ def _disc_dash_ready(disc):
     )
 
 
+def _has_dark_disc_pair(*discs):
+    """至少一颗按钮呈现真实半透明暗圆盘（相对背景压暗或暗盘内有高对比图标），排除纯地形纹理假阳性。"""
+    return any(
+        d["disc_contrast"] >= 16.0
+        or (d["inner_med"] <= 95.0 and d["inner_p95"] >= d["inner_med"] + 25.0)
+        for d in discs
+    )
+
+
 def _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, layout):
     """基于右下角键帽文字行的自校准判别：覆盖 2 槽双按钮、3 槽地面坐骑与 4 槽步行 HUD。"""
     u = _layout_scale(w, h, layout)
@@ -461,16 +471,16 @@ def _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, layout):
             left_b, right_b = row[0], row[1]
             gap = left_b["dx_h"] - right_b["dx_h"]
             ratio = max(left_b["w_h"], right_b["w_h"]) / max(1e-6, min(left_b["w_h"], right_b["w_h"]))
-            if PAIR_GAP_RANGE[0] <= gap <= PAIR_GAP_RANGE[1] and ratio <= 1.9 and 0.04 <= right_b["dx_h"] <= 0.20:
+            if PAIR_GAP_RANGE[0] <= gap <= PAIR_GAP_RANGE[1] and ratio <= 1.9 and 0.045 <= right_b["dx_h"] <= 0.20:
                 left_disc = _find_best_disc(frame_bgr, left_b, w, h, ox, oy, u)
                 right_disc = _find_best_disc(frame_bgr, right_b, w, h, ox, oy, u)
                 present_n = int(_disc_present(left_disc)) + int(_disc_present(right_disc))
-                # 排除步行亮外框环假阳性（若双盘均存在且无高饱和/外框冲突则稳判骑乘）。
+                # 排除步行亮外框环与纯地形纹理（必须双盘均检出、至少一盘为真实暗圆盘且无步行外环）。
                 foot_rings = (
-                    (left_disc["ring_bright_excess"] >= 0.30 and left_disc["disc_contrast"] < 0)
-                    or (right_disc["ring_bright_excess"] >= 0.30 and right_disc["disc_contrast"] < 0)
+                    left_disc["ring_bright_excess"] >= 0.25
+                    or right_disc["ring_bright_excess"] >= 0.25
                 )
-                if present_n >= 2 and not foot_rings:
+                if present_n >= 2 and _has_dark_disc_pair(left_disc, right_disc) and not foot_rings:
                     dash_ready = _disc_dash_ready(right_disc)
                     return MountObservation(
                         state=MountState(mounted=True, dash_ready=dash_ready),
@@ -494,11 +504,15 @@ def _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, layout):
             if (space_b in wide and shift_b in wide and skill_b in narrow
                     and PAIR_GAP_RANGE[0] <= space_b["dx_h"] - shift_b["dx_h"] <= PAIR_GAP_RANGE[1]
                     and PAIR_GAP_RANGE[0] <= shift_b["dx_h"] - skill_b["dx_h"] <= PAIR_GAP_RANGE[1]
-                    and skill_b["dx_h"] <= 0.12 and space_b["dx_h"] <= 0.32):
+                    and 0.035 <= skill_b["dx_h"] <= 0.12 and space_b["dx_h"] <= 0.32):
                 space_disc = _find_best_disc(frame_bgr, space_b, w, h, ox, oy, u)
                 shift_disc = _find_best_disc(frame_bgr, shift_b, w, h, ox, oy, u)
                 present_n = int(_disc_present(space_disc)) + int(_disc_present(shift_disc))
-                if present_n >= 1:
+                foot_rings = (
+                    space_disc["ring_bright_excess"] >= 0.25
+                    or shift_disc["ring_bright_excess"] >= 0.25
+                )
+                if present_n >= 2 and _has_dark_disc_pair(space_disc, shift_disc) and not foot_rings:
                     dash_ready = _disc_dash_ready(shift_disc)
                     return MountObservation(
                         state=MountState(mounted=True, dash_ready=dash_ready),
@@ -534,11 +548,11 @@ def _evaluate_layout(frame_bgr, w, h, ox, oy, layout):
     foot_ring_flags = [_is_foot_ring(s) for s in (s1, s2, s3)]
     foot_ring_count = sum(foot_ring_flags)
 
-    k2_wide = k2[0] >= 0.017 and k2[1] >= 0.42
-    k3_wide = k3[0] >= 0.018 and k3[1] >= 0.42
-    k4_wide = k4[0] >= 0.017 and k4[1] >= 0.42
-    k2_any = k2[0] >= 0.005 and k2[1] >= 0.40
-    k3_any = k3[0] >= 0.005 and k3[1] >= 0.40
+    k2_wide = 0.017 <= k2[0] <= KEYCAP_SLOT_MAX_W and k2[1] >= 0.42
+    k3_wide = 0.018 <= k3[0] <= KEYCAP_SLOT_MAX_W and k3[1] >= 0.42
+    k4_wide = 0.017 <= k4[0] <= KEYCAP_SLOT_MAX_W and k4[1] >= 0.42
+    k2_any = 0.005 <= k2[0] <= KEYCAP_SLOT_MAX_W and k2[1] >= 0.40
+    k3_any = 0.005 <= k3[0] <= KEYCAP_SLOT_MAX_W and k3[1] >= 0.40
 
     s2_dark = dark_flags[1]
     s2_icon = _has_icon(s2)
@@ -656,6 +670,9 @@ def _evaluate_layout(frame_bgr, w, h, ox, oy, layout):
 def _select_pc_observation(obs_a, obs_b):
     """结合固定槽位结果（Layout A）与键帽行自校准结果（Layout B）。"""
     if obs_b is not None:
+        if obs_b.kind == "on_foot" and obs_b.reason == "keycap_foot_row":
+            # 步行四槽（左侧宽键帽 Shift + 右侧至少 2 颗单字键帽 Q/E/R）直接否决固定槽位假阳性。
+            return obs_b
         if obs_b.kind == "mounted":
             if obs_b.reason == "keycap_pair":
                 shift_dx = obs_b.metrics.get("shift_dx", 0.152)
@@ -690,17 +707,23 @@ def inspect_mount_state(frame_bgr, client_size=None, preferred_layout=None):
     primary = preferred_layout if preferred_layout in ("height", "base16x9") else "height"
     obs_a = _evaluate_layout(frame_bgr, w, h, ox, oy, primary)
     obs_b = _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, primary)
+    primary_sel = _select_pc_observation(obs_a, obs_b)
 
-    # 非 16:9 纵横比（如 2560×1600 16:10 或超宽屏）下，若主坐标系固定槽未命中，先尝试另一基准坐标系精确对齐。
-    if abs(float(w) / float(h) - 16.0 / 9.0) > 0.04 and obs_a.kind not in ("mounted", "on_foot"):
+    # 非 16:9 纵横比（如 2560×1600 16:10 或超宽屏）下，仅当主坐标系未检出步行特征且固定槽未命中时，
+    # 才尝试另一基准坐标系精确对齐；避免已检出步行键帽行后仍切到错位坐标系翻转成 mounted。
+    if (abs(float(w) / float(h) - 16.0 / 9.0) > 0.04
+            and primary_sel.kind != "on_foot"
+            and obs_a.kind not in ("mounted", "on_foot")):
         alt_layout = "base16x9" if primary == "height" else "height"
         alt_a = _evaluate_layout(frame_bgr, w, h, ox, oy, alt_layout)
         alt_b = _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, alt_layout)
         alt = _select_pc_observation(alt_a, alt_b)
-        if alt_a.kind in ("mounted", "on_foot") or KIND_PRIORITY[alt.kind] > KIND_PRIORITY[obs_a.kind]:
+        if (alt.kind == "on_foot"
+                or alt_a.kind in ("mounted", "on_foot")
+                or KIND_PRIORITY[alt.kind] > KIND_PRIORITY[primary_sel.kind]):
             return alt
 
-    return _select_pc_observation(obs_a, obs_b)
+    return primary_sel
 
 
 def detect_mount_state(frame_bgr, client_size=None):
@@ -748,21 +771,13 @@ def inspect_mobile_mount_state(view_bgr):
     )
 
 
-def detect_mobile_mount_state(view_bgr):
-    """兼容接口：返回 MountState，看不清或非战斗界面返回 None。"""
-    obs = inspect_mobile_mount_state(view_bgr)
-    if obs.kind == "mounted":
-        return obs.state
-    if obs.kind == "on_foot":
-        return MountState(False, False)
-    return None
-
-
 class MountMonitor:
-    """骑乘状态分级迟滞去抖器：区分明确下马、无界面与亮背景/特效短暂模糊。"""
+    """骑乘状态分级迟滞去抖器：支持进场连续帧确认，并区分明确下马、无界面与亮背景/特效短暂模糊。"""
 
-    def __init__(self, drop_frames=2, *, on_foot_drop_frames=None, no_hud_drop_frames=3, uncertain_drop_frames=6):
+    def __init__(self, drop_frames=2, *, enter_frames=2, on_foot_drop_frames=None,
+                 no_hud_drop_frames=3, uncertain_drop_frames=6):
         self.drop_frames = max(1, int(drop_frames))
+        self.enter_frames = max(1, int(enter_frames))
         self.on_foot_drop_frames = max(1, int(self.drop_frames if on_foot_drop_frames is None else on_foot_drop_frames))
         self.no_hud_drop_frames = max(1, int(no_hud_drop_frames))
         self.uncertain_drop_frames = max(1, int(uncertain_drop_frames))
@@ -770,11 +785,13 @@ class MountMonitor:
         self.last_observation = MountObservation()
         self.preferred_layout = None
         self._absent = 0
+        self._enter_hits = 0
 
     def reset(self):
         self.state = MountState()
         self.last_observation = MountObservation()
         self._absent = 0
+        self._enter_hits = 0
 
     def update(self, detected):
         """兼容传入 MountState 或 MountObservation 的更新入口。"""
@@ -782,9 +799,17 @@ class MountMonitor:
             return self.update_observation(detected)
         if detected.mounted:
             self._absent = 0
+            if not self.state.mounted:
+                self._enter_hits += 1
+                if self._enter_hits < self.enter_frames:
+                    self.last_observation = MountObservation(state=detected, kind="mounted", reason="direct_pending")
+                    return self.state
+            else:
+                self._enter_hits = self.enter_frames
             self.state = detected
             self.last_observation = MountObservation(state=detected, kind="mounted", reason="direct")
             return self.state
+        self._enter_hits = 0
         if self.state.mounted:
             self._absent += 1
             if self._absent < self.drop_frames:
@@ -799,10 +824,17 @@ class MountMonitor:
         self.last_observation = obs
         if obs.kind == "mounted" and obs.state.mounted:
             self._absent = 0
+            if not self.state.mounted:
+                self._enter_hits += 1
+                if self._enter_hits < self.enter_frames:
+                    return self.state
+            else:
+                self._enter_hits = self.enter_frames
             if obs.layout in ("height", "base16x9"):
                 self.preferred_layout = obs.layout
             self.state = obs.state
             return self.state
+        self._enter_hits = 0
         if obs.kind == "on_foot" and obs.layout in ("height", "base16x9"):
             self.preferred_layout = obs.layout
         if self.state.mounted:

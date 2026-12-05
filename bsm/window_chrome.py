@@ -1,6 +1,7 @@
 """展开态窗口位置校验与默认尺寸自适应（窗口标题栏与八方向缩放由 Windows 原生框体承接）。"""
 import ctypes
 from ctypes import wintypes as w
+import logging
 import re
 import sys
 
@@ -130,4 +131,4 @@ class WindowChromeMixin:
             )
             self.expanded_geometry = f"{width}x{height}+{outer_x}+{outer_y}"
         except (OSError, AttributeError, ValueError):
-            pass
+            logging.warning("应用展开主窗居中几何布局失败", exc_info=True)

@@ -233,7 +233,8 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
             "sweep": {
                 "enabled": True,
                 "visible": "bad",
-                "keep_swept_pins": False,
+                "highlight_mask": True,
+                "keep_swept_pins": True,
                 "auto_sprint": True,
                 "day": "2026-12-02",
                 "strokes": {
@@ -244,7 +245,12 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         })["sweep"]
         self.assertTrue(cleaned["enabled"])
         self.assertTrue(cleaned["visible"])
-        self.assertFalse(cleaned["keep_swept_pins"])
+        self.assertTrue(cleaned["highlight_mask"])
+        self.assertTrue(cleaned["keep_swept_pins"])
+        # 默认保留已扫过区域奇波标记与高亮显示均为关闭
+        default_sweep = sanitize({})["sweep"]
+        self.assertFalse(default_sweep["keep_swept_pins"])
+        self.assertFalse(default_sweep["highlight_mask"])
         self.assertTrue(cleaned["auto_sprint"])
         self.assertEqual(cleaned["day"], "2026-12-02")
         self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0, 35.0], [0.0, 8192.0]]]})
@@ -282,6 +288,26 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
             self.assertEqual(image.mode, "RGB")
             arr = np.asarray(image)
             self.assertFalse(np.all(arr == 40))
+
+        # 高亮覆盖模式应呈现鲜明品红紫色调（R/B 通道显著高于默认绿色模式且 B > G）
+        bright_data = SimpleNamespace(
+            display={8: np.full((1024, 1024, 3), 120, dtype=np.uint8)},
+        )
+        for theme in ("dark", "light"):
+            img_green, _, _ = viewport_image(
+                bright_data, (200, 200), 0.1, 120, 120,
+                sweep_mask=mask, theme_name=theme, sweep_highlight=False,
+            )
+            img_hl, _, _ = viewport_image(
+                bright_data, (200, 200), 0.1, 120, 120,
+                sweep_mask=mask, theme_name=theme, sweep_highlight=True,
+            )
+            hl_arr = np.asarray(img_hl, dtype=np.float32)
+            green_arr = np.asarray(img_green, dtype=np.float32)
+            # RGB: R=0, G=1, B=2 — 品红紫高亮的 R、B 通道均值均明显大于绿色模式且 B > G
+            self.assertGreater(hl_arr[:, :, 0].mean(), green_arr[:, :, 0].mean() + 2.0)
+            self.assertGreater(hl_arr[:, :, 2].mean(), green_arr[:, :, 2].mean() + 2.0)
+            self.assertGreater(hl_arr[:, :, 2].mean(), hl_arr[:, :, 1].mean())
 
 
 class SweepLanTests(unittest.TestCase):

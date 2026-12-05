@@ -2,6 +2,8 @@
 from collections import deque
 import logging
 import math
+import os
+import sys
 from threading import Thread
 from time import perf_counter
 import tkinter as tk
@@ -17,7 +19,9 @@ from .capture import (ancestor, foreground, iconic, is_game_window, is_window,
                       suppress_startup_activation)
 from .catch_gallery import CatchGalleryMixin
 from .config import DEFAULTS as CONFIG_DEFAULTS, save, valid_geometry
+from .feedback_dialog import FeedbackMixin
 from .help_dialog import HelpDialogMixin
+from .hotkey import ForegroundHotkeyWatcher, uses_foreground_scope
 from .kibo_catch import CatchMonitor
 from .lan_panel import LanPanelMixin
 from .mapdata import FOG_STATE, REGIONS, ROOT, SIZE, clear_tiles
@@ -25,7 +29,7 @@ from .minimap_kibo import MinimapKiboTracker
 from .mount import MountState
 from .overlay import FloatingController
 from .render import (METERS_PER_PIXEL, SPECIAL_KIBO_BASE_SIZE, camera_icon, compact_window_icon,
-                     follow_icon, help_icon, hud_minus_icon, hud_plus_icon, location_pin_icon,
+                     follow_icon, help_icon, hud_minus_icon, hud_plus_icon,
                      menu_icon, phone_icon, pin, special_kibo_pin, sweep_icon, theme_icon)
 from .route_panel import RoutePanelMixin
 from .settings_panel import SettingsPanelMixin
@@ -34,6 +38,8 @@ from .sweep import SWEEP_RADIUS_METERS, SweepTracker, save_catch_image
 from .sweep_panel import SweepPanelMixin
 from .theme import (C, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, apply_theme, apply_window_chrome,
                     dark_title, recolor, set_noactivate, set_palette)
+from .update_dialog import UpdateMixin
+from .version import VERSION
 from . import widgets
 from .widgets import DarkList, Pill, PivotBar, Row, StatusChip, rounded
 from .window_chrome import WindowChromeMixin, geometry_on_screen
@@ -43,6 +49,8 @@ TABS = (("sweep", "扫图"), ("routes", "路线"), ("settings", "设置"))
 
 class MapWindow(
     WindowChromeMixin,
+    UpdateMixin,
+    FeedbackMixin,
     CatchGalleryMixin,
     LanPanelMixin,
     HelpDialogMixin,
@@ -51,13 +59,17 @@ class MapWindow(
     SettingsPanelMixin,
     CanvasViewMixin,
 ):
-    def __init__(self, root, settings, worker, lan_factory, hotkey, switch_hotkey=None, sprint_hotkey=None):
+    def __init__(self, root, settings, worker, lan_factory, hotkey, switch_hotkey=None, sprint_hotkey=None,
+                 sweep_hotkey=None, locate_hotkey=None):
         self.root, self.settings, self.worker = root, settings, worker
         self.store = UserStore()
         self.sweep_draw_key = None
         self.hotkey = hotkey
         self.switch_hotkey = switch_hotkey
         self.sprint_hotkey = sprint_hotkey
+        self.sweep_hotkey = sweep_hotkey
+        self.locate_hotkey = locate_hotkey
+        self.fg_hotkey_watcher = ForegroundHotkeyWatcher()
         self.mode = "expanded"
         self.overlay = FloatingController(root, self.store.data["overlay"],
                                           self.overlay_changed, self.on_handle_action)
@@ -113,7 +125,6 @@ class MapWindow(
         self._dismount_guard_until = 0.0
         self.mount_state = MountState()
         self.star_bond_active = False
-        self.capture_hint = None
         self.ocr_notice = None
         self.catch_monitor = CatchMonitor()
         self.minimap_kibo_tracker = MinimapKiboTracker()
@@ -144,6 +155,8 @@ class MapWindow(
         self.compact_topmost_timer = None
         self.hud_chrome_key = None
         self.hud_status_extras = []
+        self._init_update_state()
+        self.feedback_dialog = None
         self._sync_worker_sweep_flag()
 
         set_palette(self.store.data.get("theme", "system"))
@@ -153,7 +166,7 @@ class MapWindow(
             self.overlay.settings["zoom"] = overlay_zoom
         widgets.set_scale(float(root.tk.call("tk", "scaling")) / (96 / 72))  # 高分屏按系统缩放放大
         apply_theme(root)
-        root.title("蓝原更好的地图 · 一网打尽")
+        root.title(f"蓝原更好的地图 · 一网打尽 v{VERSION}")
         using_default_geom = (settings["geometry"] == CONFIG_DEFAULTS["geometry"]
                               or not valid_geometry(settings["geometry"])
                               or not geometry_on_screen(settings["geometry"]))
@@ -180,33 +193,26 @@ class MapWindow(
         )
         self.sweep_button = Pill(top, self.toggle_sweep, "扫图", compact=True,
                                  icon_image=self.sweep_photo)
-        self.sweep_button.tip = "开启或暂停今日奇波扫图（快捷键 S）"
         self.follow_photo = ImageTk.PhotoImage(
             follow_icon(icon_px, C.ON_TEXT if self.follow else C.TEXT, active=self.follow), master=self.root
         )
         self.follow_button = Pill(top, self.toggle_follow, "跟随中", compact=True,
                                   icon_image=self.follow_photo)
-        self.follow_button.tip = "自动跟随角色移动（快捷键 F）"
         actions = ttk.Frame(top)
-        self.recenter_photo = ImageTk.PhotoImage(
-            location_pin_icon(round(18 * widgets.SCALE), C.TEXT), master=self.root
-        )
-        self.recenter_button = Pill(actions, self.recenter, "", compact=True,
-                                    icon_image=self.recenter_photo, subtle=True)
-        self.recenter_button.tip = "回到当前位置"
-        self.recenter_button.pack(side="left", padx=(4, 2))
         self.zoom_out_photo = ImageTk.PhotoImage(hud_minus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
         self.zoom_in_photo = ImageTk.PhotoImage(hud_plus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
         self.zoom_out_button = Pill(actions, lambda: self.adjust_zoom(-2), "", compact=True,
                                     icon_image=self.zoom_out_photo, subtle=True)
         self.zoom_out_button.tip = "缩小地图"
-        self.zoom_out_button.pack(side="left", padx=1)
+        self.zoom_out_button.pack(side="left", padx=(4, 1))
         self.zoom_in_button = Pill(actions, lambda: self.adjust_zoom(2), "", compact=True,
                                    icon_image=self.zoom_in_photo, subtle=True)
         self.zoom_in_button.tip = "放大地图"
         self.zoom_in_button.pack(side="left", padx=1)
         self.update_sweep_button()
         self.update_follow()
+        self._refresh_hotkey_tips()
+        self._sync_foreground_hotkeys()
         self.tools = ttk.Frame(top)
         self.lan_photo = ImageTk.PhotoImage(
             phone_icon(round(17 * widgets.SCALE), C.TEXT), master=self.root
@@ -302,6 +308,11 @@ class MapWindow(
             side="left", padx=(4, 0))
         self.status_note_lbl = ttk.Label(status_row, text="点位源自游戏配置", style="Status.TLabel")
         self.status_note_lbl.pack(side="right", padx=(8, 4))
+        self.update_badge_btn = Pill(
+            status_row, self.open_update_dialog, "", kind="primary",
+            compact=True, background=C.STATUS,
+        )
+        self.update_badge_btn.tip = "点击查看新版本更新日志并下载"
 
         def _toggle_status_note(event):
             if event.width < round(620 * widgets.SCALE):
@@ -928,15 +939,43 @@ class MapWindow(
         self.schedule_save()
         self.overlay_changed()
 
+    def _locate_target(self):
+        """返回可用的定位回中目标 (region, x, y, is_live)，定位丢失时回退到会话内最后一次有效坐标。"""
+        if self.fix is not None:
+            return self.fix.region, float(self.fix.x), float(self.fix.y), True
+        last = getattr(self, "last_located_fix", None)
+        if last is not None:
+            return last[0], float(last[1]), float(last[2]), False
+        return None
+
     def recenter(self):
+        target = self._locate_target()
         self.follow = True
-        if self.fix:
-            self.center = self.fix.x, self.fix.y
+        if target is not None:
+            region, tx, ty, is_live = target
+            if region != self.region and region in REGIONS:
+                self.set_region(region)
+            if not is_live and self.preview_zoom is None:
+                self.preview_zoom = self.zoom
+            self.center = self.clamped(tx, ty)
         else:
             self.preview_zoom = None
-            self.center = (SIZE / 2, SIZE / 2)
+            min_x, min_y, max_x, max_y = self._layer_bounds()
+            self.center = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
         self.update_follow()
+        self.dirty_layers = True
         self.request_draw()
+
+    def _refresh_hotkey_tips(self):
+        cfg = self.overlay.settings
+        if hasattr(self, "sweep_button"):
+            sw_key = cfg.get("sweep_hotkey") or "S"
+            self.sweep_button.tip = f"开启或暂停今日奇波扫图（{sw_key}）"
+        if hasattr(self, "follow_button"):
+            loc_key = cfg.get("locate_hotkey") or "F"
+            self.follow_button.tip = f"定位并跟随当前/最后一次位置（{loc_key}）"
+        if hasattr(self, "compact_button"):
+            self.compact_button.tip = f"收起为穿透小窗 ({cfg['hotkey']})"
 
     def _refresh_topbar_icons(self):
         icon_px = round(16 * widgets.SCALE)
@@ -948,12 +987,6 @@ class MapWindow(
             self.update_sweep_button()
         if hasattr(self, "follow_button"):
             self.update_follow()
-        if hasattr(self, "recenter_button"):
-            self.recenter_photo = ImageTk.PhotoImage(
-                location_pin_icon(round(18 * widgets.SCALE), C.TEXT), master=self.root
-            )
-            self.recenter_button.icon_image = self.recenter_photo
-            self.recenter_button.paint()
         if hasattr(self, "zoom_out_button"):
             self.zoom_out_photo = ImageTk.PhotoImage(hud_minus_icon(round(14 * widgets.SCALE), C.TEXT), master=self.root)
             self.zoom_out_button.icon_image = self.zoom_out_photo
@@ -1012,6 +1045,8 @@ class MapWindow(
         self._recolor_help_dialog(mapping)
         self._recolor_target_picker(mapping)
         self._recolor_catch_gallery(mapping)
+        self._recolor_update_dialog(mapping)
+        self._recolor_feedback_dialog(mapping)
         self.store.data["theme"] = C.name
         self.schedule_save()
         self.scale_key = None
@@ -1021,11 +1056,20 @@ class MapWindow(
         self.request_draw()
 
     def toggle_follow(self):
-        if self.follow:
-            self.follow = False
-            self.update_follow()
-        else:
+        """智能合一的定位/跟随控制：未跟随时回中并开启跟随；已在跟随时若视角偏离或跨区先飞回目标，否则解除跟随。"""
+        if not self.follow:
             self.recenter()
+            return
+        target = self._locate_target()
+        if target is not None:
+            region, tx, ty, _is_live = target
+            cx, cy = self.center
+            dist_px = math.hypot(cx - tx, cy - ty) * self.view_zoom()
+            if region != self.region or dist_px > 6.0:
+                self.recenter()
+                return
+        self.follow = False
+        self.update_follow()
 
     def update_follow(self):
         icon_px = round(16 * widgets.SCALE)
@@ -1038,11 +1082,11 @@ class MapWindow(
             follow_icon(icon_px, color, active=self.follow), master=self.root
         )
         self.follow_button.icon_image = self.follow_photo
-        self.follow_button.update_label("跟随中" if self.follow else "跟随", self.follow)
+        self.follow_button.update_label("跟随中" if self.follow else "定位", self.follow)
 
     def follow_key(self, event):
         if (self.hotkey_capture is None
-                and not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox))
+                and not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text))
                 and not event.state & (0x4 | 0x20000)):
             self.toggle_follow()
 
@@ -1065,6 +1109,70 @@ class MapWindow(
         if self.overlay_snapshot[0] is None and not self.sweep.enabled:
             return 120
         return 40
+
+    def _apply_catch_action(self, action):
+        if not action:
+            return
+        kind = action[0]
+        commit_reason = getattr(self.catch_monitor, "last_commit_reason", "")
+        if kind == "new":
+            cf = action[1]
+            catch_bgr = action[2] if len(action) > 2 else None
+            reg, cx, cy = self.last_located_fix or (self.region, self.center[0], self.center[1])
+            entry = self.sweep.add_catch(
+                reg, cx, cy, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, source="auto"
+            )
+            self.minimap_kibo_tracker.mark_caught(reg, cx, cy, self.sweep.special_spots)
+            self.catch_monitor.bind_id(entry["id"])
+            label = cf.name or cf.prefix or "闪光奇波"
+            if catch_bgr is not None:
+                try:
+                    rel = save_catch_image(catch_bgr, self.sweep.day, entry["id"], reg, label)
+                    if rel:
+                        self.sweep.update_catch(entry["id"], image=rel)
+                except OSError:
+                    logging.warning("保存特殊奇波截图失败", exc_info=True)
+            self.on_sweep_changed()
+            if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
+                self.refresh_catch_gallery()
+            if cf.shiny and "闪" not in label:
+                label = f"{label}（闪光）"
+            diff_str = f"{cf.frame_diff:.2f}" if getattr(cf, "frame_diff", None) is not None else "-"
+            logging.info(
+                "已自动记录特殊奇波：%s (%s %.0f,%.0f, commit=%s, strong=%s, diff=%s, sharp=%.1f)",
+                label, reg, cx, cy, commit_reason or "-", getattr(cf, "strong_anchor", False),
+                diff_str, float(getattr(cf, "sharpness", 0.0) or 0.0),
+            )
+            self.status.set(f"已自动记录特殊奇波：{label}")
+        elif kind == "upgrade":
+            cid, cf = action[1], action[2]
+            catch_bgr = action[3] if len(action) > 3 else None
+            existing = next((c for c in self.sweep.catches if c.get("id") == cid), None)
+            rel = existing.get("image", "") if existing else ""
+            image_updated = False
+            if catch_bgr is not None and existing is not None:
+                try:
+                    label = cf.name or cf.prefix or existing.get("name") or "闪光奇波"
+                    new_rel = save_catch_image(
+                        catch_bgr, self.sweep.day, cid, existing.get("region", self.region),
+                        label, existing_rel=rel,
+                    )
+                    if new_rel:
+                        rel = new_rel
+                        image_updated = True
+                except OSError:
+                    logging.warning("更新特殊奇波截图失败", exc_info=True)
+            meta_updated = self.sweep.update_catch(
+                cid, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, image=rel or None
+            )
+            if meta_updated or image_updated:
+                logging.info(
+                    "已更新特殊奇波记录：%s (shiny=%s, reason=%s)",
+                    cf.name or cf.prefix or "闪光奇波", cf.shiny, commit_reason or "upgrade",
+                )
+                self.on_sweep_changed()
+                if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
+                    self.refresh_catch_gallery()
 
     def poll(self):
         animating = False
@@ -1096,13 +1204,6 @@ class MapWindow(
                         self.chip.update_state(payload, "wait")
                         self.hud_chrome_key = None
                         self.request_draw()
-                elif event == "capture_hint":
-                    if payload != self.capture_hint:
-                        self.capture_hint = payload
-                        self.hud_chrome_key = None
-                        self.request_draw()
-                    if payload:
-                        self.status.set(payload)
                 elif event == "ocr_capability":
                     self.ocr_notice = payload
                     if payload:
@@ -1115,51 +1216,13 @@ class MapWindow(
                     now_event = perf_counter()
                     self.autoswitch.pause_for(2.5, now_event)
                     self.autosprint.pause_for(2.5, now_event)
-                    action = self.catch_monitor.evaluate(cf_payload, now_event)
-                    if action:
-                        if action[0] == "new":
-                            cf = action[1]
-                            reg, cx, cy = self.last_located_fix or (self.region, self.center[0], self.center[1])
-                            entry = self.sweep.add_catch(
-                                reg, cx, cy, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, source="auto"
-                            )
-                            self.minimap_kibo_tracker.mark_caught(reg, cx, cy, self.sweep.special_spots)
-                            self.catch_monitor.bind_id(entry["id"])
-                            label = cf.name or cf.prefix or "闪光奇波"
-                            if catch_bgr is not None:
-                                try:
-                                    rel = save_catch_image(catch_bgr, self.sweep.day, entry["id"], reg, label)
-                                    if rel:
-                                        self.sweep.update_catch(entry["id"], image=rel)
-                                except OSError:
-                                    logging.warning("保存特殊奇波截图失败", exc_info=True)
-                            self.on_sweep_changed()
-                            if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
-                                self.refresh_catch_gallery()
-                            if cf.shiny and "闪" not in label:
-                                label = f"{label}（闪光）"
-                            logging.info("已自动记录特殊奇波：%s (%s %.0f,%.0f)", label, reg, cx, cy)
-                            self.status.set(f"已自动记录特殊奇波：{label}")
-                        elif action[0] == "upgrade":
-                            cid, cf = action[1], action[2]
-                            existing = next((c for c in self.sweep.catches if c.get("id") == cid), None)
-                            rel = existing.get("image", "") if existing else ""
-                            if catch_bgr is not None and existing is not None:
-                                try:
-                                    label = cf.name or cf.prefix or existing.get("name") or "闪光奇波"
-                                    rel = save_catch_image(
-                                        catch_bgr, self.sweep.day, cid, existing.get("region", self.region),
-                                        label, existing_rel=rel,
-                                    )
-                                except OSError:
-                                    logging.warning("更新特殊奇波截图失败", exc_info=True)
-                            if self.sweep.update_catch(cid, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, image=rel or None):
-                                logging.info("已更新特殊奇波记录：%s (shiny=%s)", cf.name or cf.prefix, cf.shiny)
-                                self.on_sweep_changed()
-                                if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
-                                    self.refresh_catch_gallery()
+                    action = self.catch_monitor.evaluate(cf_payload, now_event, shot=catch_bgr)
+                    self._apply_catch_action(action)
                 elif event == "catch_clear":
-                    self.catch_monitor.reset()
+                    if self.sweep.catch_screenshot:
+                        self._apply_catch_action(self.catch_monitor.flush_on_exit(perf_counter()))
+                    else:
+                        self.catch_monitor.reset()
                 elif event == "minimap_kibo":
                     fix_ev, hits_ev, ts_ev = payload
                     actions = self.minimap_kibo_tracker.update(
@@ -1236,7 +1299,10 @@ class MapWindow(
                             self.preview_zoom = None
                         if state == "已定位":
                             self.last_located_fix = (fix.region, fix.x, fix.y)
-                            self.catch_monitor.reset()
+                            if self.sweep.catch_screenshot:
+                                self._apply_catch_action(self.catch_monitor.flush_on_exit(perf_counter()))
+                            else:
+                                self.catch_monitor.reset()
                             if (previous is not None and previous.region == fix.region
                                     and math.hypot(fix.x - previous.x, fix.y - previous.y)
                                     * METERS_PER_PIXEL.get(fix.region, 1.0) > 250.0):
@@ -1263,6 +1329,7 @@ class MapWindow(
             self.poll_sweep(now)
             self.poll_overlay(now)
             self.poll_lan(now)
+            self.poll_update_events()
             if self.current_tab == "sweep":
                 self.refresh_sweep_list()
             if self.mode == "expanded" and self.fix and self.follow:
@@ -1284,7 +1351,7 @@ class MapWindow(
             return
         for name in ("poll_timer", "draw_timer", "save_pending",
                      "hotkey_hint_timer", "startup_style_timer", "startup_guard_timer",
-                     "compact_topmost_timer"):
+                     "compact_topmost_timer", "update_check_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
                 self.root.after_cancel(timer)
@@ -1292,6 +1359,8 @@ class MapWindow(
 
     def close(self):
         self._close_target_picker()
+        self._close_update_dialog()
+        self._close_feedback_dialog()
         self.overlay.handle.destroy()
         if self.lan:
             self.lan.stop(wait=False)

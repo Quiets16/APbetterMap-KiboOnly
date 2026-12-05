@@ -119,12 +119,13 @@ def delete_catch_image(rel_path, root=None):
 class SweepTracker:
     """记录当日扫图覆盖与抓捕记录，并维护 100 米覆盖掩膜。"""
 
-    def __init__(self, enabled=False, visible=True, keep_swept_pins=True, catch_screenshot=True,
+    def __init__(self, enabled=False, visible=True, highlight_mask=False, keep_swept_pins=False, catch_screenshot=True,
                  auto_switch=False, switch_interval=2.8, switch_keys=None, auto_sprint=False,
                  pause_switch_on_hold=True, pause_switch_keys=None,
                  day=None, strokes=None, catches=None, special_spots=None):
         self.enabled = bool(enabled)
         self.visible = bool(visible)
+        self.highlight_mask = bool(highlight_mask)
         self.keep_swept_pins = bool(keep_swept_pins)
         self.catch_screenshot = bool(catch_screenshot)
         self.auto_switch = bool(auto_switch)
@@ -167,7 +168,8 @@ class SweepTracker:
             return cls(day=today)
         enabled = bool(raw.get("enabled", False))
         visible = bool(raw.get("visible", True))
-        keep_swept_pins = bool(raw.get("keep_swept_pins", True))
+        highlight_mask = bool(raw.get("highlight_mask", False))
+        keep_swept_pins = bool(raw.get("keep_swept_pins", False))
         catch_screenshot = bool(raw.get("catch_screenshot", True))
         auto_switch = bool(raw.get("auto_switch", False))
         switch_interval = raw.get("switch_interval", 2.8)
@@ -178,7 +180,8 @@ class SweepTracker:
         day = raw.get("day") if isinstance(raw.get("day"), str) else ""
         if day != today:
             return cls(
-                enabled=enabled, visible=visible, keep_swept_pins=keep_swept_pins,
+                enabled=enabled, visible=visible, highlight_mask=highlight_mask,
+                keep_swept_pins=keep_swept_pins,
                 catch_screenshot=catch_screenshot,
                 auto_switch=auto_switch, switch_interval=switch_interval,
                 switch_keys=switch_keys, auto_sprint=auto_sprint,
@@ -186,7 +189,8 @@ class SweepTracker:
                 day=today, strokes={}, catches=[], special_spots=[],
             )
         return cls(
-            enabled=enabled, visible=visible, keep_swept_pins=keep_swept_pins,
+            enabled=enabled, visible=visible, highlight_mask=highlight_mask,
+            keep_swept_pins=keep_swept_pins,
             catch_screenshot=catch_screenshot,
             auto_switch=auto_switch, switch_interval=switch_interval,
             switch_keys=switch_keys, auto_sprint=auto_sprint,
@@ -199,6 +203,7 @@ class SweepTracker:
         return {
             "enabled": self.enabled,
             "visible": self.visible,
+            "highlight_mask": self.highlight_mask,
             "keep_swept_pins": self.keep_swept_pins,
             "catch_screenshot": self.catch_screenshot,
             "auto_switch": self.auto_switch,
@@ -246,6 +251,14 @@ class SweepTracker:
         if value == self.visible:
             return False
         self.visible = value
+        self.version += 1
+        return True
+
+    def set_highlight_mask(self, value):
+        value = bool(value)
+        if value == self.highlight_mask:
+            return False
+        self.highlight_mask = value
         self.version += 1
         return True
 
