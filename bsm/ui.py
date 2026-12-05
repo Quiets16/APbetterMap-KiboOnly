@@ -757,12 +757,6 @@ class MapWindow(
         self.overlay.minimized = False
         self.overlay.last_input = perf_counter()
         self.overlay.rect = None
-        if not editing:
-            # 收起为小窗时默认贴紧屏幕右上角
-            self.overlay.settings["x"] = 1.0
-            self.overlay.settings["y"] = 0.0
-            self.overlay.settings["desktop_x"] = None
-            self.overlay.settings["desktop_y"] = None
         try:
             self.root.minsize(1, 1)
         except tk.TclError:

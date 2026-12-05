@@ -558,7 +558,7 @@ class UISmokeTests(unittest.TestCase):
 
         # 顶栏「?」使用说明与刷新机制弹窗 + 作者主页与仓库链接跳转
         self.assertEqual(w.root.title(), f"蓝原更好的地图 · 一网打尽 v{help_dialog.VERSION}")
-        self.assertEqual(help_dialog.VERSION, "1.3.1")
+        self.assertEqual(help_dialog.VERSION, "1.3.2")
         # 扫图已扫过范围高亮显示开关（默认关闭，扫图栏与设置页双向同步）
         self.assertFalse(w.sweep.highlight_mask)
         self.press(w.sweep_highlight_pill)
@@ -783,13 +783,20 @@ class UISmokeTests(unittest.TestCase):
         # 1) 小窗上方信息：无背景框，扫图未开启时显示「扫图未开启」且不显示骑乘；开启扫图后实时显示骑乘与冲刺状态
         w.sweep.set_enabled(False)
         w.mount_state = MountState(True, True)
+        # 移动并锁定悬浮小窗后，展开再切回小窗仍保留上次移动后的位置与尺寸
+        w.overlay.settings["x"], w.overlay.settings["y"] = 0.25, 0.4
         w.overlay.settings["desktop_x"], w.overlay.settings["desktop_y"] = 200, 150
+        w.overlay.settings["w"], w.overlay.settings["h"] = 420, 420
         with patch.object(overlay.capture, "window_client", return_value=None):
+            w.enter_compact(editing=True)
+            w.on_handle_action("edit")  # 锁定小窗位置
+            self.assertFalse(w.overlay.editing)
+            w.enter_expanded()
             w.enter_compact()
-        # 收起小窗时自动重置锚点贴紧右上角
-        self.assertEqual((w.overlay.settings["x"], w.overlay.settings["y"]), (1.0, 0.0))
-        self.assertIsNone(w.overlay.settings["desktop_x"])
-        self.assertIsNone(w.overlay.settings["desktop_y"])
+        self.assertEqual((w.overlay.settings["x"], w.overlay.settings["y"]), (0.25, 0.4))
+        self.assertEqual((w.overlay.settings["desktop_x"], w.overlay.settings["desktop_y"]), (200, 150))
+        self.assertEqual((w.overlay.settings["w"], w.overlay.settings["h"]), (420, 420))
+        self.assertEqual(w.overlay.rect[:2], (200, 150))
         w._draw_hud_chrome(420, 420, 1.0)
         self.assertEqual(w.canvas.itemcget(w.hud_status_bg, "state"), "hidden")
         self.assertEqual(w.canvas.itemcget(w.hud_keys_bg, "state"), "hidden")
