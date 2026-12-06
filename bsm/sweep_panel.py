@@ -371,8 +371,9 @@ class SweepPanelMixin:
             text, fg, rad_txt = "未骑乘", C.MUTED, "步行 35m"
         if text != self.mount_state_text.get():
             self.mount_state_text.set(text)
-        if hasattr(self, "mount_state_lbl") and self.mount_state_lbl.winfo_exists():
-            self.mount_state_lbl.configure(fg=fg)
+        lbl = getattr(self, "mount_state_lbl", None)
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(fg=fg)
         if hasattr(self, "sweep_radius_var") and rad_txt != self.sweep_radius_var.get():
             self.sweep_radius_var.set(rad_txt)
 

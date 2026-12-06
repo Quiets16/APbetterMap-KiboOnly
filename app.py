@@ -3,7 +3,6 @@ import argparse
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
-from pathlib import Path
 from queue import Empty
 import sys
 from tempfile import TemporaryFile
@@ -357,6 +356,14 @@ class LiveWorker:
 
     def track(self, capture, matcher, executor):
         _ensure_runtime_imports()
+        from bsm.samplers import (
+            CatchScreenSampler,
+            MinimapKiboSampler,
+            MountSampler,
+            StarBondSampler,
+        )
+
+        hooks = globals()
         tracker = Tracker(matcher, self.region)
         epoch = 0
         next_wide = 0.0
@@ -364,25 +371,10 @@ class LiveWorker:
         last_time = None
         previous_state = None
         previous_window = (None, None, None)
-        next_catch_check = 0.0
-        catch_screen_active = False
-        catch_session_open = False
-        catch_absent_frames = 0
-        catch_fast_until = 0.0
-        prev_catch_thumb = None
-        last_catch_reject = ("", -1e9)
-        mount_monitor = MountMonitor()
-        next_mount_check = 0.0
-        last_mount_state = MountState()
-        dismount_suppress_until = 0.0
-        star_bond_monitor = StarBondMonitor()
-        next_star_bond_check = 0.0
-        last_star_bond = False
-        prev_minimap_visible = True
-        next_kibo_check = 0.0
-        kibo_tracking_active = False
-        kibo_last_hit = -1e9
-        last_ocr_notice = None
+        kibo_sampler = MinimapKiboSampler()
+        catch_sampler = CatchScreenSampler()
+        star_bond_sampler = StarBondSampler(hooks)
+        mount_sampler = MountSampler(hooks)
 
         def _apply_target_to_capture():
             hwnd_val, pref_val = self._current_target_state()
@@ -410,9 +402,7 @@ class LiveWorker:
             start = perf_counter()
             if self._dismount_event.is_set():
                 self._dismount_event.clear()
-                mount_monitor.reset()
-                last_mount_state = MountState()
-                dismount_suppress_until = start + DISMOUNT_SUPPRESS_SECONDS
+                mount_sampler.notify_dismount(hooks, start, DISMOUNT_SUPPRESS_SECONDS)
             calibrating = False
 
             def show_calibration():
@@ -426,348 +416,116 @@ class LiveWorker:
             if tick_capture is not None:
                 tick_capture.begin_tick()
             try:
-                previous_circle = capture.circle
-                defer = tracker.matchable and bool(pending or tracker.candidate)
                 try:
-                    frame, capture_state = capture.grab(start, show_calibration, defer_recovery=defer)
-                except TypeError:
-                    frame, capture_state = capture.grab(start, show_calibration)
-            except Exception:
-                if previous_state != "抓屏失败":
-                    logging.exception("抓屏失败")
-                frame, capture_state = None, "抓屏失败"
-            snapshot = capture.window_snapshot
-            if (capture.circle != previous_circle
-                    or getattr(capture, "client_key", None) != previous_key
-                    or snapshot[0] != previous_window[0]):
-                tracker = Tracker(matcher, tracker.region)
-                epoch += 1
-            if snapshot != previous_window:
-                previous_window = snapshot
-                self.events.put(("roi", snapshot))
-            was_visible = tracker.visible
-            was_matchable = tracker.matchable
-            fix, state, _ = tracker.step(frame, start)
-            if (tracker.visible != was_visible or tracker.matchable != was_matchable
-                    or (pending and fix and not tracker.provisional)):
-                epoch += 1
-            if pending and pending[0].done():
-                future, request_epoch, sample_time, scope = pending
-                try:
-                    vote, elapsed = future.result()
-                    logging.debug("全图搜索 %.1f 毫秒", elapsed)
-                    if request_epoch == epoch and tracker.matchable:
-                        tracker.last_search_s = elapsed / 1000
-                        if start - sample_time > tracker.freshness:
-                            tracker.finish_search(None, sample_time, scope, completed=start)
-                        else:
-                            verified = tracker.verify_search(vote, frame, start, sample_time, scope)
-                            if verified:
-                                fix = verified
-                                state = "已定位"
+                    previous_circle = capture.circle
+                    defer = tracker.matchable and bool(pending or tracker.candidate)
+                    try:
+                        frame, capture_state = capture.grab(start, show_calibration, defer_recovery=defer)
+                    except TypeError:
+                        frame, capture_state = capture.grab(start, show_calibration)
                 except Exception:
-                    logging.exception("全图搜索失败")
-                    if request_epoch == epoch and tracker.matchable:
-                        tracker.finish_search(None, sample_time, scope, completed=start)
-                pending = None
-            state = capture_state or state
-            if state == FOG_STATE:
-                # 已看到带迷雾的小地图说明裁剪框仍有效，不要误触发重校准。
-                capture.last_good = start
-            capture.report(state, start)
-            if (tracker.matchable and (not fix or tracker.provisional is True)
-                    and pending is None and tracker.search_due(start)):
-                scope = tracker.search_region
-                last_good = getattr(capture, "last_good", start)
-                if not isinstance(last_good, (int, float)):
-                    last_good = start
-                candidate = tracker.candidate if isinstance(tracker.candidate, tuple) else None
-                temporal = tracker.temporal if isinstance(tracker.temporal, tuple) else None
-                wide = ((tracker.provisional is True or start - last_good >= 10)
-                        and start >= next_wide and not (candidate or temporal))
-                scales = SCALES
-                if wide:
-                    next_wide = start + 9
-                    scales = WIDE_SCALES
-                elif candidate and candidate[0].scale not in SCALES:
-                    scales = (*SCALES, candidate[0].scale)
-                future = executor.submit(timed_search, matcher, frame, scope, scales,
-                                         tracker.prepared_clean)
-                pending = future, epoch, start, scope
-            located = frame is not None and fix is not None and state == "已定位"
-            norm_frame = (
-                tracker.prepared_norm
-                if (getattr(tracker, "prepared_frame", None) is frame
-                    and isinstance(getattr(tracker, "prepared_norm", None), np.ndarray))
-                else frame
-            )
-            heading = estimate_heading(norm_frame) if located else None
-            elapsed = (perf_counter()-start)*1000
-            fps = 1/(start-last_time) if last_time is not None else 0
-            last_time = start
-            if state != previous_state:
-                logging.info("%s", state)
-                previous_state = state
-            display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
-            self.events.put(("frame", (0, fix, display_state, elapsed, fps, heading)))
-            if located:
-                if start >= next_kibo_check:
-                    next_kibo_check = start + 0.25
-                    kibo_hits = self.sample_optional("小地图特殊奇波", detect_minimap_special_kibo, norm_frame)
-                    if kibo_hits:
-                        kibo_tracking_active = True
-                        kibo_last_hit = start
-                        self.events.put(("minimap_kibo", (fix, tuple(kibo_hits), start)))
-                    elif kibo_tracking_active:
-                        self.events.put(("minimap_kibo", (fix, (), start)))
-                        if start - kibo_last_hit > 2.5:
-                            kibo_tracking_active = False
-            elif kibo_tracking_active:
-                kibo_tracking_active = False
-                self.events.put(("minimap_kibo_clear", None))
-            minimap_vis = bool(tracker.visible) and state != "小地图不可见"
-            if self.sweep_active.is_set() and self.catch_active.is_set():
-                if (not minimap_vis
-                        and not located
-                        and not last_star_bond
-                        and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
-                        and start >= next_catch_check):
-                    in_fast_window = catch_screen_active or start < catch_fast_until
-                    next_catch_check = start + (0.15 if in_fast_window else 0.25)
+                    if previous_state != "抓屏失败":
+                        logging.exception("抓屏失败")
+                    frame, capture_state = None, "抓屏失败"
+                snapshot = capture.window_snapshot
+                if (capture.circle != previous_circle
+                        or getattr(capture, "client_key", None) != previous_key
+                        or snapshot[0] != previous_window[0]):
+                    tracker = Tracker(matcher, tracker.region)
+                    epoch += 1
+                if snapshot != previous_window:
+                    previous_window = snapshot
+                    self.events.put(("roi", snapshot))
+                was_visible = tracker.visible
+                was_matchable = tracker.matchable
+                fix, state, _ = tracker.step(frame, start)
+                if (tracker.visible != was_visible or tracker.matchable != was_matchable
+                        or (pending and fix and not tracker.provisional)):
+                    epoch += 1
+                if pending and pending[0].done():
+                    future, request_epoch, sample_time, scope = pending
+                    try:
+                        vote, elapsed = future.result()
+                        logging.debug("全图搜索 %.1f 毫秒", elapsed)
+                        if request_epoch == epoch and tracker.matchable:
+                            tracker.last_search_s = elapsed / 1000
+                            if start - sample_time > tracker.freshness:
+                                tracker.finish_search(None, sample_time, scope, completed=start)
+                            else:
+                                verified = tracker.verify_search(vote, frame, start, sample_time, scope)
+                                if verified:
+                                    fix = verified
+                                    state = "已定位"
+                    except Exception:
+                        logging.exception("全图搜索失败")
+                        if request_epoch == epoch and tracker.matchable:
+                            tracker.finish_search(None, sample_time, scope, completed=start)
+                    pending = None
+                state = capture_state or state
+                if state == FOG_STATE:
+                    # 已看到带迷雾的小地图说明裁剪框仍有效，不要误触发重校准。
+                    capture.last_good = start
+                capture.report(state, start)
+                if (tracker.matchable and (not fix or tracker.provisional is True)
+                        and pending is None and tracker.search_due(start)):
+                    scope = tracker.search_region
+                    last_good = getattr(capture, "last_good", start)
+                    if not isinstance(last_good, (int, float)):
+                        last_good = start
+                    candidate = tracker.candidate if isinstance(tracker.candidate, tuple) else None
+                    temporal = tracker.temporal if isinstance(tracker.temporal, tuple) else None
+                    wide = ((tracker.provisional is True or start - last_good >= 10)
+                            and start >= next_wide and not (candidate or temporal))
+                    scales = SCALES
+                    if wide:
+                        next_wide = start + 9
+                        scales = WIDE_SCALES
+                    elif candidate and candidate[0].scale not in SCALES:
+                        scales = (*SCALES, candidate[0].scale)
+                    future = executor.submit(timed_search, matcher, frame, scope, scales,
+                                             tracker.prepared_clean)
+                    pending = future, epoch, start, scope
+                located = frame is not None and fix is not None and state == "已定位"
+                norm_frame = (
+                    tracker.prepared_norm
+                    if (getattr(tracker, "prepared_frame", None) is frame
+                        and isinstance(getattr(tracker, "prepared_norm", None), np.ndarray))
+                    else frame
+                )
+                heading = estimate_heading(norm_frame) if located else None
+                elapsed = (perf_counter()-start)*1000
+                fps = 1/(start-last_time) if last_time is not None else 0
+                last_time = start
+                if state != previous_state:
+                    logging.info("%s", state)
+                    previous_state = state
+                display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
+                self.events.put(("frame", (0, fix, display_state, elapsed, fps, heading)))
 
-                    def _check_catch():
-                        should_grab_full = True
-                        if hasattr(capture, "grab_catch_panel"):
-                            panel = capture.grab_catch_panel()
-                            if isinstance(panel, np.ndarray):
-                                should_grab_full = is_bottom_white_panel(panel)
-                            elif isinstance(capture, Capture):
-                                should_grab_full = False
-                        if not should_grab_full:
-                            return None, None, False, None
-                        full_frame = capture.grab_client()
-                        if full_frame is None:
-                            return None, None, False, None
-                        thumb, fdiff, sharp = compute_frame_quality(full_frame, prev_catch_thumb)
-                        try:
-                            res = analyze_catch_frame(full_frame, frame_diff=fdiff, sharpness=sharp)
-                        except TypeError:
-                            res = analyze_catch_frame(full_frame)
-                        return res, full_frame, True, thumb
-
-                    checked = self.sample_optional("抓捕识别", _check_catch)
-                    ocr_notice = default_ocr_notice()
-                    if ocr_notice != last_ocr_notice:
-                        last_ocr_notice = ocr_notice
-                        self.events.put(("ocr_capability", ocr_notice))
-                    if checked is not None:
-                        catch_result, full_frame, panel_hit, new_thumb = checked
-                    else:
-                        catch_result, full_frame, panel_hit, new_thumb = (None, None, False, None)
-                    if panel_hit:
-                        prev_catch_thumb = new_thumb
-                        catch_fast_until = start + 1.5
-                        next_catch_check = start + 0.15
-                    else:
-                        prev_catch_thumb = None
-                    if catch_result is not None and catch_result.is_catch_screen:
-                        catch_absent_frames = 0
-                        catch_screen_active = True
-                        catch_session_open = True
-                        shot = full_frame.copy() if catch_result.is_special else None
-                        self.events.put(("catch_frame", (catch_result, shot)))
-                    else:
-                        if catch_result is not None and getattr(catch_result, "reject_reason", "") not in ("", "no_bottom_panel", "empty_frame", "ocr_unavailable"):
-                            reason = catch_result.reject_reason
-                            if reason != last_catch_reject[0] or start - last_catch_reject[1] >= 10.0:
-                                logging.info("自动截图拦截非结算界面: reason=%s", reason)
-                                last_catch_reject = (reason, start)
-                        if catch_screen_active:
-                            # 小地图仍未恢复期间（切窗失焦/点查看详情/单帧 OCR 漏检）：连续 2 帧缺失才发软暂停，
-                            # 仅保底提交未落盘缓冲帧而不清空会话锁，彻底防止返回同一结算页后重复截第二张。
-                            catch_absent_frames += 1
-                            if catch_absent_frames >= 2:
-                                catch_screen_active = False
-                                catch_absent_frames = 0
-                                self.events.put(("catch_pause", None))
-                elif ((minimap_vis or located or last_star_bond
-                       or capture_state in ("未找到游戏", "已选窗口已关闭", "目标窗口不可见"))
-                      and (catch_screen_active or catch_session_open or prev_catch_thumb is not None)):
-                    prev_catch_thumb = None
-                    catch_fast_until = 0.0
-                    catch_absent_frames = 0
-                    if catch_screen_active or catch_session_open:
-                        catch_screen_active = False
-                        catch_session_open = False
-                        self.events.put(("catch_clear", None))
-            elif catch_screen_active or catch_session_open or prev_catch_thumb is not None:
-                prev_catch_thumb = None
-                catch_fast_until = 0.0
-                catch_absent_frames = 0
-                if catch_screen_active or catch_session_open:
-                    catch_screen_active = False
-                    catch_session_open = False
-                    self.events.put(("catch_clear", None))
-            star_bond_eligible = (
-                self.sweep_active.is_set()
-                and not catch_screen_active
-                and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
-            )
-            if star_bond_eligible:
-                if minimap_vis:
-                    if last_star_bond or star_bond_monitor.active:
-                        star_bond_monitor.update(
-                            StarBondObservation(active=False, reason="minimap_visible"),
-                            minimap_visible=True,
-                        )
-                        if last_star_bond:
-                            logging.info("星结状态变化: True -> False (reason=minimap_visible)")
-                            last_star_bond = False
-                            self.events.put(("star_bond_state", False))
-                else:
-                    if prev_minimap_visible or start >= next_star_bond_check:
-                        next_star_bond_check = start + 0.18
-
-                        def _check_star_bond():
-                            obs = None
-                            is_cloud = (getattr(capture, "cloud", False) is True
-                                        and isinstance(getattr(capture, "viewport", None), tuple))
-                            if is_cloud and hasattr(capture, "grab_cloud_view"):
-                                view = capture.grab_cloud_view()
-                                if isinstance(view, np.ndarray):
-                                    obs = inspect_star_bond_state(
-                                        view, minimap_visible=False,
-                                        preferred_layout=star_bond_monitor.preferred_layout,
-                                    )
-                            if obs is None and hasattr(capture, "grab_star_bond_br_roi"):
-                                br_res = capture.grab_star_bond_br_roi()
-                                if (isinstance(br_res, tuple) and len(br_res) == 2
-                                        and isinstance(br_res[0], np.ndarray)):
-                                    br_frame, client_size = br_res
-                                    btn_hit, btn_strong, lay, btn_m = inspect_star_bond_button(
-                                        br_frame, client_size,
-                                        preferred_layout=star_bond_monitor.preferred_layout,
-                                    )
-                                    if not btn_hit:
-                                        obs = StarBondObservation(
-                                            active=False, button_hit=False, cards_hit=False,
-                                            reason="no_button", layout=lay, metrics=btn_m,
-                                        )
-                                    else:
-                                        left_res = (capture.grab_star_bond_left_roi()
-                                                    if hasattr(capture, "grab_star_bond_left_roi") else None)
-                                        if (isinstance(left_res, tuple) and len(left_res) == 3
-                                                and isinstance(left_res[0], np.ndarray)):
-                                            left_frame, l_size, l_origin = left_res
-                                            card_n, has_glow, card_lay, card_m = inspect_star_bond_cards(
-                                                left_frame, l_size, roi_origin=l_origin, preferred_layout=lay,
-                                            )
-                                            cards_hit = bool(
-                                                card_n >= 2 or (card_n == 1 and has_glow and btn_strong)
-                                            )
-                                            obs = StarBondObservation(
-                                                active=cards_hit, button_hit=True, cards_hit=cards_hit,
-                                                reason=("star_bond_full" if card_n >= 2
-                                                        else "star_bond_single_card" if cards_hit
-                                                        else "no_cards"),
-                                                layout=card_lay, metrics={**btn_m, **card_m},
-                                            )
-                            if obs is None:
-                                return None
-                            return star_bond_monitor.update(obs, minimap_visible=False)
-
-                        sb_active = self.sample_optional("星结识别", _check_star_bond, now=start)
-                        if sb_active is not None and sb_active != last_star_bond:
-                            obs = star_bond_monitor.last_observation
-                            m = obs.metrics
-                            logging.info(
-                                "星结状态变化: %s -> %s (reason=%s, layout=%s, btn=%s, cards=%s, "
-                                "paired=%s, conf=%s, r1=%s, r2=%s)",
-                                last_star_bond, sb_active, obs.reason, obs.layout,
-                                obs.button_hit, obs.cards_hit, m.get("paired_n", "-"),
-                                m.get("confidence", "-"), m.get("r1", "-"), m.get("r2", "-"),
-                            )
-                            last_star_bond = sb_active
-                            self.events.put(("star_bond_state", sb_active))
-            elif last_star_bond or star_bond_monitor.active:
-                if last_star_bond:
-                    logging.info("星结状态重置: True -> False")
-                star_bond_monitor.reset()
-                last_star_bond = False
-                self.events.put(("star_bond_state", False))
-            prev_minimap_visible = minimap_vis
-            mount_eligible = (
-                self.sweep_active.is_set()
-                and not catch_screen_active
-                and capture_state not in ("未找到游戏", "抓屏失败", "已选窗口已关闭", "目标窗口不可见")
-            )
-            if mount_eligible and not last_star_bond:
-                if start >= next_mount_check:
-                    next_mount_check = start + 0.25
-
-                    def _check_mount():
-                        nonlocal dismount_suppress_until
-                        obs = None
-                        is_cloud = (getattr(capture, "cloud", False) is True
-                                    and isinstance(getattr(capture, "viewport", None), tuple))
-                        if is_cloud and hasattr(capture, "grab_cloud_view"):
-                            view = capture.grab_cloud_view()
-                            if view is not None:
-                                obs = inspect_mobile_mount_state(view)
-                                if obs.kind == "no_hud":
-                                    obs = inspect_mount_state(
-                                        view, preferred_layout=mount_monitor.preferred_layout
-                                    )
-                        if obs is None:
-                            roi_frame, client_size = capture.grab_mount_roi()
-                            if roi_frame is None:
-                                return None
-                            use_ocr = default_ocr_available()
-                            obs = inspect_mount_state(
-                                roi_frame,
-                                client_size,
-                                preferred_layout=mount_monitor.preferred_layout,
-                                ocr_fn=default_ocr if use_ocr else None,
-                                ocr_available_fn=default_ocr_available if use_ocr else None,
-                                preferred_text_band=mount_monitor.preferred_text_band,
-                                minimap_visible=minimap_vis,
-                            )
-                        if start < dismount_suppress_until:
-                            if obs.kind == "on_foot":
-                                dismount_suppress_until = 0.0
-                            elif obs.kind == "mounted":
-                                return MountState(False, False)
-                        return mount_monitor.update_observation(obs)
-
-                    mstate = self.sample_optional("骑乘识别", _check_mount, now=start)
-                    if mstate is not None and mstate != last_mount_state:
-                        if mstate.mounted != last_mount_state.mounted:
-                            obs = mount_monitor.last_observation
-                            m = obs.metrics
-                            logging.info(
-                                "骑乘状态变化: %s -> %s (kind=%s, reason=%s, layout=%s, "
-                                "s2_v=%s, bg_v=%s, dc=%s, rx=%s, k2=%s, k3=%s, k4=%s, keycaps=%s, ocr=%s)",
-                                last_mount_state.mounted, mstate.mounted, obs.kind, obs.reason, obs.layout,
-                                m.get("s2_v", "-"), m.get("bg_v", "-"), m.get("s2_dc", "-"),
-                                m.get("s2_rx", "-"), m.get("k2", "-"), m.get("k3", "-"), m.get("k4", "-"),
-                                m.get("keycaps", "-"),
-                                f"b{m['ocr_band']}:{m.get('ocr_text', '')}" if "ocr_band" in m else "-",
-                            )
-                        last_mount_state = mstate
-                        self.events.put(("mount_state", mstate))
-            elif not mount_eligible and last_mount_state != MountState():
-                if last_mount_state.mounted:
-                    reason = (
-                        "sweep_off" if not self.sweep_active.is_set()
-                        else "catch_screen" if catch_screen_active
-                        else str(capture_state)
-                    )
-                    logging.info("骑乘状态重置: True -> False (reason=%s)", reason)
-                mount_monitor.reset()
-                last_mount_state = MountState()
-                self.events.put(("mount_state", last_mount_state))
-            if tick_capture is not None:
-                tick_capture.end_tick()
+                kibo_sampler.step(self, hooks, located=located, fix=fix, frame=norm_frame, now=start)
+                minimap_vis = bool(tracker.visible) and state != "小地图不可见"
+                catch_sampler.step(
+                    self, hooks, capture,
+                    minimap_vis=minimap_vis, located=located,
+                    star_bond_active=star_bond_sampler.active,
+                    capture_state=capture_state, now=start,
+                )
+                star_bond_sampler.step(
+                    self, hooks, capture,
+                    minimap_vis=minimap_vis,
+                    catch_screen_active=catch_sampler.screen_active,
+                    capture_state=capture_state, now=start,
+                )
+                mount_sampler.step(
+                    self, hooks, capture,
+                    minimap_vis=minimap_vis,
+                    catch_screen_active=catch_sampler.screen_active,
+                    star_bond_active=star_bond_sampler.active,
+                    capture_state=capture_state, now=start,
+                )
+            finally:
+                if tick_capture is not None:
+                    tick_capture.end_tick()
             period = 1 if capture_state in ("未找到游戏", "已选窗口已关闭") else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 

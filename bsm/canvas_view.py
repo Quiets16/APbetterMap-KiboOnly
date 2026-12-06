@@ -4,7 +4,7 @@ from time import perf_counter
 
 from PIL import ImageTk
 
-from .mapdata import FOG_STATE, REGIONS, SIZE
+from .mapdata import REGIONS, SIZE
 from .overlay import HANDLE_WIDTH, WARNING
 from .render import player_marker, scale_metrics, screen_point, viewport_image
 from .routes import active_segments

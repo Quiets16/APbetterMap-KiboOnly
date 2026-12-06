@@ -628,6 +628,30 @@ def _is_disc_foot_ring(disc):
     )
 
 
+def _mount_obs_from_disc_pair(frame_bgr, left_b, shift_b, w, h, ox, oy, u, layout, reason, keycap_summary):
+    """校验 Space + Shift 键帽上方暗圆盘对，通过后返回骑乘观测（供双按钮与三按钮行共用）。"""
+    left_disc = _find_best_disc(frame_bgr, left_b, w, h, ox, oy, u)
+    shift_disc = _find_best_disc(frame_bgr, shift_b, w, h, ox, oy, u)
+    present_n = int(_disc_present(left_disc)) + int(_disc_present(shift_disc))
+    foot_rings = _is_disc_foot_ring(left_disc) or _is_disc_foot_ring(shift_disc)
+    if present_n < 2 or not _has_dark_disc_pair(left_disc, shift_disc) or foot_rings:
+        return None
+    return MountObservation(
+        state=MountState(mounted=True, dash_ready=_disc_dash_ready(shift_disc)),
+        kind="mounted",
+        reason=reason,
+        layout=layout,
+        metrics={
+            "keycaps": keycap_summary,
+            "shift_dx": round(shift_b["dx_h"], 3),
+            "shift_gf": round(shift_disc["glyph_frac"], 2),
+            "shift_sp": round(shift_disc["glyph_span"], 2),
+            "shift_p95": round(shift_disc["inner_p95"], 1),
+            "shift_med": round(shift_disc["inner_med"], 1),
+        },
+    )
+
+
 def _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, layout):
     """基于右下角键帽文字行的自校准判别：覆盖 2 槽双按钮、3 槽地面坐骑与 4 槽步行 HUD。"""
     u = _layout_scale(w, h, layout)
@@ -676,26 +700,11 @@ def _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, layout):
             gap = left_b["dx_h"] - right_b["dx_h"]
             ratio = max(left_b["w_h"], right_b["w_h"]) / max(1e-6, min(left_b["w_h"], right_b["w_h"]))
             if PAIR_GAP_RANGE[0] <= gap <= PAIR_GAP_RANGE[1] and ratio <= 1.9 and 0.045 <= right_b["dx_h"] <= 0.20:
-                left_disc = _find_best_disc(frame_bgr, left_b, w, h, ox, oy, u)
-                right_disc = _find_best_disc(frame_bgr, right_b, w, h, ox, oy, u)
-                present_n = int(_disc_present(left_disc)) + int(_disc_present(right_disc))
-                foot_rings = _is_disc_foot_ring(left_disc) or _is_disc_foot_ring(right_disc)
-                if present_n >= 2 and _has_dark_disc_pair(left_disc, right_disc) and not foot_rings:
-                    dash_ready = _disc_dash_ready(right_disc)
-                    return MountObservation(
-                        state=MountState(mounted=True, dash_ready=dash_ready),
-                        kind="mounted",
-                        reason="keycap_pair",
-                        layout=layout,
-                        metrics={
-                            "keycaps": keycap_summary,
-                            "shift_dx": round(right_b["dx_h"], 3),
-                            "shift_gf": round(right_disc["glyph_frac"], 2),
-                            "shift_sp": round(right_disc["glyph_span"], 2),
-                            "shift_p95": round(right_disc["inner_p95"], 1),
-                            "shift_med": round(right_disc["inner_med"], 1),
-                        },
-                    )
+                obs = _mount_obs_from_disc_pair(
+                    frame_bgr, left_b, right_b, w, h, ox, oy, u, layout, "keycap_pair", keycap_summary
+                )
+                if obs is not None:
+                    return obs
 
         # 3) 骑乘三按钮 HUD（冰龙 / 地面坐骑实测：Space 0.250 / Shift 0.171 / E 0.075）：
         #    核心行内 3 颗键帽且左中为宽键帽（Space + Shift）、最右为单字窄键帽（E）。
@@ -705,26 +714,11 @@ def _evaluate_keycap_rows(frame_bgr, w, h, ox, oy, layout):
                     and PAIR_GAP_RANGE[0] <= space_b["dx_h"] - shift_b["dx_h"] <= PAIR_GAP_RANGE[1]
                     and PAIR_GAP_RANGE[0] <= shift_b["dx_h"] - skill_b["dx_h"] <= PAIR_GAP_RANGE[1]
                     and KEYCAP_EDGE_MIN_DX <= skill_b["dx_h"] <= 0.12 and space_b["dx_h"] <= 0.32):
-                space_disc = _find_best_disc(frame_bgr, space_b, w, h, ox, oy, u)
-                shift_disc = _find_best_disc(frame_bgr, shift_b, w, h, ox, oy, u)
-                present_n = int(_disc_present(space_disc)) + int(_disc_present(shift_disc))
-                foot_rings = _is_disc_foot_ring(space_disc) or _is_disc_foot_ring(shift_disc)
-                if present_n >= 2 and _has_dark_disc_pair(space_disc, shift_disc) and not foot_rings:
-                    dash_ready = _disc_dash_ready(shift_disc)
-                    return MountObservation(
-                        state=MountState(mounted=True, dash_ready=dash_ready),
-                        kind="mounted",
-                        reason="keycap_triple",
-                        layout=layout,
-                        metrics={
-                            "keycaps": keycap_summary,
-                            "shift_dx": round(shift_b["dx_h"], 3),
-                            "shift_gf": round(shift_disc["glyph_frac"], 2),
-                            "shift_sp": round(shift_disc["glyph_span"], 2),
-                            "shift_p95": round(shift_disc["inner_p95"], 1),
-                            "shift_med": round(shift_disc["inner_med"], 1),
-                        },
-                    )
+                obs = _mount_obs_from_disc_pair(
+                    frame_bgr, space_b, shift_b, w, h, ox, oy, u, layout, "keycap_triple", keycap_summary
+                )
+                if obs is not None:
+                    return obs
 
     return None
 

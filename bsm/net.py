@@ -589,6 +589,30 @@ def _probe_download(url, *, headers, timeout, cancel_event, cancel_registry, tar
     return meta, streamed_200[0], downloaded
 
 
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled("用户取消下载")
+
+
+def _build_range_headers(headers, range_spec, etag):
+    req_headers = dict(headers or {})
+    req_headers["Range"] = range_spec
+    if _is_strong_etag(etag):
+        req_headers["If-Range"] = etag
+    return req_headers
+
+
+def _segmented_meta(url, total, chunk_size, etag, done):
+    return {
+        "mode": "segmented",
+        "url": url,
+        "total": total,
+        "chunk_size": chunk_size,
+        "etag": etag or "",
+        "done": done,
+    }
+
+
 def _download_segmented(
     *,
     url,
@@ -635,14 +659,7 @@ def _download_segmented(
     else:
         with target.open("wb") as init_fh:
             init_fh.truncate(total)
-        _save_resume_meta(meta_path, {
-            "mode": "segmented",
-            "url": url,
-            "total": total,
-            "chunk_size": chunk_size,
-            "etag": etag or "",
-            "done": [],
-        })
+        _save_resume_meta(meta_path, _segmented_meta(url, total, chunk_size, etag, []))
 
     chunk_done = [
         (end - start + 1) if idx in completed else 0
@@ -692,8 +709,7 @@ def _download_segmented(
             expected = end - start + 1
             attempts = max(1, int(max_retries))
             for attempt in range(1, attempts + 1):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise DownloadCancelled("用户取消下载")
+                _check_cancelled(cancel_event)
                 with state_lock:
                     if abort_error[0] is not None or fallback_flag[0]:
                         return
@@ -701,10 +717,7 @@ def _download_segmented(
                     curr_url = active_url[0]
                     curr_gen = url_gen[0]
 
-                req_headers = dict(headers or {})
-                req_headers["Range"] = f"bytes={start}-{end}"
-                if _is_strong_etag(etag):
-                    req_headers["If-Range"] = etag
+                req_headers = _build_range_headers(headers, f"bytes={start}-{end}", etag)
 
                 buf = bytearray()
 
@@ -753,14 +766,7 @@ def _download_segmented(
                     with state_lock:
                         completed.add(idx)
                         chunk_done[idx] = expected
-                        _save_resume_meta(meta_path, {
-                            "mode": "segmented",
-                            "url": url,
-                            "total": total,
-                            "chunk_size": chunk_size,
-                            "etag": etag or "",
-                            "done": sorted(completed),
-                        })
+                        _save_resume_meta(meta_path, _segmented_meta(url, total, chunk_size, etag, sorted(completed)))
                         _notify_progress()
                     return
                 except DownloadCancelled:
@@ -857,14 +863,12 @@ def _download_single_stream(
 
     attempts = max(1, int(max_retries))
     for attempt in range(1, attempts + 1):
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelled("用户取消下载")
-        req_headers = dict(headers or {})
+        _check_cancelled(cancel_event)
         resuming = supports_range and offset > 0
-        if resuming:
-            req_headers["Range"] = f"bytes={offset}-"
-            if _is_strong_etag(etag):
-                req_headers["If-Range"] = etag
+        req_headers = (
+            _build_range_headers(headers, f"bytes={offset}-", etag)
+            if resuming else dict(headers or {})
+        )
 
         fh_box = [None]
         written_base = [offset]

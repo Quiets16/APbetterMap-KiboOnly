@@ -14,7 +14,6 @@ import socket
 import subprocess
 import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
-import time
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 

@@ -2,8 +2,6 @@
 from collections import deque
 import logging
 import math
-import os
-import sys
 from threading import Thread
 from time import perf_counter
 import tkinter as tk
@@ -93,14 +91,21 @@ class MapWindow(
         self.follow = True
         self.zoom = min(5, max(.08, float(settings["zoom"])))
         self.map_cache = None
+        self.map_photo = None
         self.pin_images = {}
         self.pin_items = {}
         self.marker_view = None
         self.draw_pending = False
+        self.draw_deferred = False
+        self.draw_timer = None
         self.save_pending = None
         self.dirty_layers = True
+        self.current_tab = None
         self.lan_factory = lan_factory
         self.lan = self.lan_start = self.lan_stopping = None
+        self.lan_panel = None
+        self.lan_qr_url = None
+        self._lan_qr_buttons = {}
         self.lan_urls = ()
         self.lan_dirty = True
         self.lan_sweep_dirty = True
@@ -141,6 +146,7 @@ class MapWindow(
         self.help_dialog = None
         self._help_source = None
         self._help_photo = None
+        self._help_wrap_labels = []
         self.route_version = 0
         self.selected_route_segment = None
         self.route_draw_key = None
@@ -157,6 +163,7 @@ class MapWindow(
         self.hud_status_extras = []
         self._init_update_state()
         self.feedback_dialog = None
+        self._fb_attachments = []
         self._sync_worker_sweep_flag()
 
         set_palette(self.store.data.get("theme", "system"))

@@ -61,8 +61,9 @@ class LanPanelMixin:
         self.lan_panel.lift()
 
     def hide_lan_panel(self):
-        if hasattr(self, "lan_panel") and self.lan_panel.winfo_manager():
-            self.lan_panel.place_forget()
+        panel = getattr(self, "lan_panel", None)
+        if panel is not None and panel.winfo_manager():
+            panel.place_forget()
 
     def update_lan_button(self, clients=0, refresh_icon=False):
         if not hasattr(self, "lan_button"):
