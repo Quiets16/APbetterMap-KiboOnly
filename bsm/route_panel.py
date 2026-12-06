@@ -37,14 +37,6 @@ class RoutePanelMixin:
         self.route_vis_btn = Pill(top_row, self.toggle_route_visibility, "路线显示", compact=True)
         self.route_vis_btn.pack(side="left")
 
-        reg_box = ttk.Frame(top_row)
-        reg_box.pack(side="right")
-        self.route_region_btns = {}
-        for reg, label in _PREVIEW_REGIONS:
-            btn = Pill(reg_box, lambda r=reg: self.preview_route_region(r), label, compact=True)
-            btn.pack(side="left", padx=(4, 0))
-            self.route_region_btns[reg] = btn
-
         preset_card = tk.Frame(self.routes_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         preset_card.pack(fill="x", pady=(0, 6))
         self.route_region_title = tk.StringVar()
@@ -154,10 +146,8 @@ class RoutePanelMixin:
         state = self.route_state()
         visible = bool(state.get("visible", True))
         self.route_vis_btn.update_label("路线显示" if visible else "路线隐藏", visible)
-
-        for reg, btn in self.route_region_btns.items():
-            label = "新芽山谷" if reg == "xysg" else "弗利斯"
-            btn.update_label(label, self.region == reg)
+        if hasattr(self, "update_region_switcher"):
+            self.update_region_switcher()
 
         self.route_region_title.set(f"{REGIONS.get(self.region, self.region)} · 内置路线")
         self._rebuild_route_preset_buttons()
@@ -171,7 +161,7 @@ class RoutePanelMixin:
             if presets_for_region(self.region):
                 self.route_desc_var.set("选择上方路线方案即可在地图与悬浮小窗中叠加路线指引。")
             else:
-                self.route_desc_var.set("该区域暂无内置路线，可点击右上角切换至「新芽山谷」或「弗利斯」查看。")
+                self.route_desc_var.set("该区域暂无内置路线，可点击地图右下角切换至「新芽山谷」或「弗利斯」查看。")
             if self.route_optional_btn.winfo_manager():
                 self.route_optional_btn.pack_forget()
             self._route_segments = []
@@ -220,18 +210,7 @@ class RoutePanelMixin:
             self.route_seg_toggle_btn.update_label("隐藏所选", False)
 
     def preview_route_region(self, region):
-        if region not in REGIONS or self.region == region:
-            return
-        self.follow = False
-        self.update_follow()
-        self.set_region(region)
-        if self.fix is None:
-            if active_segments(self.region, self.route_state()):
-                self.fit_active_route()
-            else:
-                self.preview_zoom = None
-                self.center = (SIZE / 2, SIZE / 2)
-                self.request_draw()
+        self.switch_map_region(region)
 
     def select_route_preset(self, preset_id):
         state = self.route_state()

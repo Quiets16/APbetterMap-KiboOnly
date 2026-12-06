@@ -1071,3 +1071,146 @@ class UISmokeTests(unittest.TestCase):
             w._close_feedback_dialog()
             self.assertIsNone(w.feedback_dialog)
 
+    def test_sweep_kibo_search_and_map_teleport_popover_double_click(self):
+        from time import perf_counter
+        from bsm.auto_teleport import TeleportResult
+        w = self.win
+        self.assertEqual(tuple(k for k, _ in ui.TABS), ("sweep", "routes", "settings"))
+        self.locate()
+        w.show_tab("sweep")
+
+        p_cov = Point("k_cov", "浮蝶", "可捕捉奇波", FIX.x + 10, FIX.y)
+        p_open = Point("k_open", "小暮鸮、夜猫鸮", "可捕捉奇波", FIX.x + 1200, FIX.y + 400)
+        p_open2 = Point("k_open2", "夜猫鸮", "可捕捉奇波", FIX.x + 2200, FIX.y + 900)
+        p_tp = Point("tp_fls", "缤纷巡游团·简易节点", "传送设施", FIX.x + 300, FIX.y + 120)
+        p_xysg = Point("k_xysg", "叶冠驼", "可捕捉奇波", 3200.0, 4200.0)
+        self.emit(("pois", {
+            REGION: POIIndex([p_cov, p_open, p_open2, p_tp]),
+            "xysg": POIIndex([p_xysg]),
+        }))
+        w.sweep.set_enabled(True)
+        w.sweep.record(REGION, FIX.x, FIX.y, scan_triggered=True)
+        w.on_sweep_changed(force_list=True)
+
+        # 1) 搜索已覆盖的「浮蝶」：默认含已扫关闭时隐藏并提示，开启含已扫后显示并强制显出地图点位
+        w.sweep_search_var.set("浮蝶")
+        w.root.update_idletasks()
+        self.assertEqual(w.sweep_list.points, [])
+        self.assertIn("含已扫", w.sweep_list_title_var.get())
+        self.assertEqual(w.sweep_search_clear_btn.winfo_manager(), "pack")
+        self.assertFalse(w.sweep_search_placeholder.winfo_manager())
+
+        w.toggle_sweep_show_covered()
+        self.assertTrue(w.sweep_show_covered)
+        self.assertEqual([p.id for p in w.sweep_list.points], ["k_cov"])
+        self.assertIn("已扫", w.sweep_list.rows[0].suffix)
+        vis_ids = {p.id for p in w.visible_pins(REGION, (FIX.x, FIX.y), 1.0, 800, 800)}
+        self.assertIn("k_cov", vis_ids)
+
+        # 2) 搜索「夜猫鸮」命中 2 处，显示「全览」按钮；输入聚焦时 S / F 不误触快捷键
+        w.sweep_search_var.set("夜猫鸮")
+        w.root.update_idletasks()
+        self.assertEqual(len(w.sweep_list.points), 2)
+        self.assertEqual(w.sweep_fit_matches_btn.winfo_manager(), "pack")
+        w.fit_sweep_search_matches()
+        self.assertFalse(w.follow)
+        before_sweep = w.sweep.enabled
+        before_follow = w.follow
+        w.sweep_key(SimpleNamespace(widget=w.sweep_search_entry, state=0))
+        w.follow_key(SimpleNamespace(widget=w.sweep_search_entry, state=0))
+        self.assertEqual(w.sweep.enabled, before_sweep)
+        self.assertEqual(w.follow, before_follow)
+
+        # 3) 跨区搜索「叶冠驼」并点击一键切换至新芽山谷并放大居中定位
+        w.sweep_search_var.set("叶冠驼")
+        w.root.update_idletasks()
+        self.assertEqual([p.id for p in w.sweep_list.points], ["k_xysg"])
+        self.assertIn("新芽", w.sweep_list.rows[0].suffix)
+        w.jump_sweep_list_item(0)
+        self.assertEqual(w.region, "xysg")
+        self.assertEqual(w.selected, p_xysg)
+        self.assertGreaterEqual(w.view_zoom(), 0.65)
+        self.assertEqual(w.sweep_search_var.get(), "叶冠驼")
+        w.clear_sweep_search()
+        self.assertEqual(w.sweep_search_var.get(), "")
+        self.assertTrue(w.sweep_search_placeholder.winfo_manager())
+
+        # 4) 切回 REGION 测试右下角地图切换条 + 单击传送点弹出浮卡（含 Esc 取消提示、主题换色）与双击触发
+        self.assertEqual(w.map_region_bar.winfo_manager(), "place")
+        w.set_region(REGION)
+        w.draw()
+        w.root.update_idletasks()
+        with patch.object(w, "hit", return_value=p_tp):
+            w.press(SimpleNamespace(x=200, y=200))
+            w.release(SimpleNamespace(x=200, y=200))
+        self.assertEqual(w.selected, p_tp)
+        self.assertIsNotNone(w.teleport_popover)
+        self.assertEqual(w.teleport_popover.winfo_manager(), "place")
+        self.assertIn("Esc", w._tp_meta_var.get())
+        w.toggle_theme()
+        self.assertEqual(w.teleport_popover.cget("bg"), C.PANEL)
+        w.toggle_theme()
+        w._escape_pressed(None)
+        self.assertFalse(w.teleport_popover.winfo_manager())
+
+        # 双击传送点触发自动传送：执行期间不弹提示条、置于后台并暂停切人/冲刺，完成后按开关自动收起为小窗
+        class FakeRunner:
+            def run(self):
+                return TeleportResult(True, "succeeded", f"已发起传送：{p_tp.name}")
+
+        import numpy as np
+        w.overlay_snapshot = (4321, (0, 0, 1280, 720), None)
+        w.overlay.settings["teleport_auto_compact"] = True
+        w.maps[REGION] = SimpleNamespace(
+            display={
+                4: np.zeros((2048, 2048, 3), dtype=np.uint8),
+                8: np.zeros((1024, 1024, 3), dtype=np.uint8),
+            },
+        )
+        w.sweep.set_auto_switch(True)
+        w.sweep.set_auto_sprint(True)
+        w.mount_state = MountState(True, True)
+        w.autoswitch.sender = Mock(return_value=True)
+        w.autosprint.sender = Mock(return_value=True)
+        started_targets = []
+        scheduled = []
+
+        def fake_start_thread(target, name):
+            started_targets.append((target, name))
+
+        def fake_after(ms, fn):
+            scheduled.append(fn)
+            return "after_tp_1"
+
+        with (patch.object(w, "hit", return_value=p_tp),
+              patch.object(w, "check_admin_mismatch", return_value=False),
+              patch.object(w, "_build_teleport_runner", return_value=FakeRunner()),
+              patch.object(w, "_start_thread", side_effect=fake_start_thread),
+              patch.object(w.root, "after", side_effect=fake_after)):
+            w.double_click(SimpleNamespace(x=200, y=200))
+            # 紧随双击的 release 不得重新弹出浮卡
+            w.release(SimpleNamespace(x=200, y=200))
+            self.assertTrue(w.is_teleporting())
+            self.assertEqual(w.mode, "expanded")
+            self.assertFalse(w.teleport_popover.winfo_manager())
+            self.assertIsNone(w.teleport_banner)
+            self.assertEqual(len(scheduled), 1)
+            scheduled[0]()
+        self.assertEqual(len(started_targets), 1)
+        with patch("bsm.sweep_panel.is_window_foreground", return_value=True):
+            w.poll_sweep(perf_counter() + 10.0)
+        w.autoswitch.sender.assert_not_called()
+        w.autosprint.sender.assert_not_called()
+
+        # 运行后台任务并消费完成事件：开启 teleport_auto_compact 时完成后自动收起为小窗并隐藏右下角切图条
+        started_targets[0][0]()
+        with patch.object(overlay.capture, "window_client", return_value=None):
+            w.poll_teleport_events()
+        self.assertFalse(w.is_teleporting())
+        self.assertEqual(w.mode, "compact")
+        self.assertFalse(w.map_region_bar.winfo_manager())
+        self.assertIn("已发起传送", w.status.get())
+        w.enter_expanded()
+        self.assertEqual(w.map_region_bar.winfo_manager(), "place")
+
+

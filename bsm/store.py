@@ -36,6 +36,7 @@ def overlay_defaults():
         "opacity": .85, "zoom": .5,
         "exclude_capture": True, "hotkey_footer": True,
         "expanded_topmost": True,
+        "teleport_auto_compact": True,
         "hotkey": DEFAULT_OVERLAY_KEY,
         "sweep_hotkey": DEFAULT_SWEEP_KEY,
         "locate_hotkey": DEFAULT_LOCATE_KEY,
@@ -231,7 +232,7 @@ def sanitize(raw):
     overlay = raw.get("overlay")
     if isinstance(overlay, dict):
         target = data["overlay"]
-        for key in ("exclude_capture", "hotkey_footer", "expanded_topmost"):
+        for key in ("exclude_capture", "hotkey_footer", "expanded_topmost", "teleport_auto_compact"):
             if isinstance(overlay.get(key), bool):
                 target[key] = overlay[key]
         for key, low, high in (("x", 0, 1), ("y", 0, 1), ("opacity", .3, 1), ("zoom", .08, 5)):

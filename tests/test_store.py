@@ -37,7 +37,7 @@ class StoreTests(unittest.TestCase):
             "exclude_capture": True, "x": 0.0, "y": 0.0,
             "w": 160, "h": 600, "desktop_x": 120, "desktop_y": 240,
             "opacity": 1.0, "zoom": .5, "hotkey_footer": True,
-            "expanded_topmost": False, "hotkey": "Ctrl+Alt+Q",
+            "expanded_topmost": False, "teleport_auto_compact": True, "hotkey": "Ctrl+Alt+Q",
             "sweep_hotkey": "Ctrl+Alt+S", "locate_hotkey": "Ctrl+Alt+F",
             "auto_switch_hotkey": "Ctrl+Alt+1", "auto_sprint_hotkey": ""})
         self.assertEqual(sanitize({"overlay": {"hotkey": "ß", "opacity": .1, "w": False}})["overlay"],

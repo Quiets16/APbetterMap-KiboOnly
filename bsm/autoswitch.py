@@ -10,7 +10,10 @@ from time import perf_counter, sleep
 
 from . import capture
 
-KEY_SCANCODES = {"1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05, "shift": 0x2A}
+KEY_SCANCODES = {
+    "1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05,
+    "shift": 0x2A, "m": 0x32, "esc": 0x01,
+}
 KEY_VK = {"1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34}
 
 # 自动切人始终拦截 Alt / Win（防呼出鼠标/切窗或 Win+1/2/3 切任务栏）。
@@ -28,7 +31,19 @@ DISMOUNT_IGNORE_MODIFIERS = (0x11, 0x12, 0x5B, 0x5C)  # Ctrl, Alt, LWin, RWin
 KEY_HOLD_SECONDS = 0.055
 SELF_PRESS_GUARD_SECONDS = 0.25
 
+INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+WHEEL_DELTA = 120
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 ULONG_PTR = c.c_uint64 if c.sizeof(c.c_void_p) == 8 else c.c_uint32
@@ -83,6 +98,7 @@ _SEND_LOCK = Lock()
 _ADMIN_ERR_LOGGED = set()
 if sys.platform == "win32":
     _send_input = capture.bind(capture.user, "SendInput", w.UINT, w.UINT, c.POINTER(INPUT), c.c_int)
+    _get_system_metrics = capture.bind(capture.user, "GetSystemMetrics", c.c_int, c.c_int)
     _advapi = c.WinDLL("advapi32", use_last_error=True)
     _open_process_token = capture.bind(_advapi, "OpenProcessToken", w.BOOL, w.HANDLE, w.DWORD, c.POINTER(w.HANDLE))
     _get_token_info = capture.bind(_advapi, "GetTokenInformation", w.BOOL, w.HANDLE, c.c_int, c.c_void_p,
@@ -90,6 +106,140 @@ if sys.platform == "win32":
     _current_process = capture.bind(capture.kernel, "GetCurrentProcess", w.HANDLE)
 else:
     _send_input = None
+    _get_system_metrics = None
+
+
+def virtual_screen_bounds():
+    """返回多屏虚拟桌面边界 (vx, vy, vw, vh)，用于高 DPI 与负坐标副屏的绝对鼠标定位。"""
+    if _get_system_metrics is None:
+        return 0, 0, 1920, 1080
+    vx = int(_get_system_metrics(SM_XVIRTUALSCREEN))
+    vy = int(_get_system_metrics(SM_YVIRTUALSCREEN))
+    vw = max(1, int(_get_system_metrics(SM_CXVIRTUALSCREEN)))
+    vh = max(1, int(_get_system_metrics(SM_CYVIRTUALSCREEN)))
+    return vx, vy, vw, vh
+
+
+def to_virtual_absolute(x, y, bounds=None):
+    """将虚拟桌面物理像素坐标映射为 SendInput VIRTUALDESK 所需的 [0, 65535] 绝对坐标。"""
+    vx, vy, vw, vh = virtual_screen_bounds() if bounds is None else bounds
+    den_x = max(1, int(vw) - 1)
+    den_y = max(1, int(vh) - 1)
+    nx = int(round((float(x) - vx) * 65535.0 / den_x))
+    ny = int(round((float(y) - vy) * 65535.0 / den_y))
+    return max(0, min(65535, nx)), max(0, min(65535, ny))
+
+
+def get_cursor_screen():
+    """读取当前鼠标物理屏幕坐标 (x, y)，失败返回 None。"""
+    if sys.platform != "win32" or not hasattr(capture, "cursor_pos"):
+        return None
+    pt = w.POINT()
+    if capture.cursor_pos(c.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
+def _send_mouse_event(flags, dx=0, dy=0, mouse_data=0):
+    if _send_input is None:
+        return False
+    event = INPUT(type=INPUT_MOUSE)
+    event.mi = MOUSEINPUT(
+        dx=int(dx),
+        dy=int(dy),
+        mouseData=int(mouse_data) & 0xFFFFFFFF,
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=0,
+    )
+    return _send_input(1, c.byref(event), c.sizeof(INPUT)) == 1
+
+
+def move_mouse_screen(x, y, bounds=None):
+    """将光标移动至虚拟桌面指定物理坐标 (x, y)。"""
+    nx, ny = to_virtual_absolute(x, y, bounds=bounds)
+    with _SEND_LOCK:
+        return _send_mouse_event(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            dx=nx, dy=ny,
+        )
+
+
+def click_mouse_screen(x, y, *, hold_seconds=0.045, pre_delay=0.035, bounds=None):
+    """移动光标并执行一次左键单击。"""
+    if not move_mouse_screen(x, y, bounds=bounds):
+        return False
+    if pre_delay > 0:
+        sleep(pre_delay)
+    with _SEND_LOCK:
+        ok1 = _send_mouse_event(MOUSEEVENTF_LEFTDOWN)
+    if not ok1:
+        return False
+    try:
+        sleep(max(0.02, float(hold_seconds)))
+    finally:
+        with _SEND_LOCK:
+            ok2 = _send_mouse_event(MOUSEEVENTF_LEFTUP)
+    return bool(ok1 and ok2)
+
+
+def drag_mouse_screen(x1, y1, x2, y2, *, steps=10, duration=0.22,
+                      hold_before=0.035, hold_after=0.045, abort_check=None, bounds=None):
+    """按缓出曲线执行一次左键拖拽并在松手前短暂停顿消除地图惯性；任意中止均确保释放左键。"""
+    vbounds = virtual_screen_bounds() if bounds is None else bounds
+    if not move_mouse_screen(x1, y1, bounds=vbounds):
+        return False
+    if hold_before > 0:
+        sleep(hold_before)
+    if abort_check is not None and abort_check():
+        return False
+    with _SEND_LOCK:
+        ok_down = _send_mouse_event(MOUSEEVENTF_LEFTDOWN)
+    if not ok_down:
+        return False
+    aborted = False
+    try:
+        n_steps = max(2, int(steps))
+        step_dt = max(0.008, float(duration) / n_steps)
+        sleep(0.025)
+        for i in range(1, n_steps + 1):
+            if abort_check is not None and abort_check():
+                aborted = True
+                return False
+            t = i / float(n_steps)
+            eased = 1.0 - (1.0 - t) * (1.0 - t)
+            cx = x1 + (x2 - x1) * eased
+            cy = y1 + (y2 - y1) * eased
+            if not move_mouse_screen(cx, cy, bounds=vbounds):
+                return False
+            sleep(step_dt)
+        if hold_after > 0:
+            sleep(hold_after)
+    finally:
+        with _SEND_LOCK:
+            ok_up = _send_mouse_event(MOUSEEVENTF_LEFTUP)
+    return (not aborted) and bool(ok_up)
+
+
+def scroll_mouse_screen(x, y, notches, *, step_delay=0.028, abort_check=None, bounds=None):
+    """将光标定位至 (x, y) 并分段发送滚轮刻度（正数放大/向上，负数缩小/向下）。"""
+    count = int(round(notches))
+    if count == 0:
+        return True
+    if not move_mouse_screen(x, y, bounds=bounds):
+        return False
+    sleep(0.025)
+    direction = 1 if count > 0 else -1
+    for _ in range(abs(count)):
+        if abort_check is not None and abort_check():
+            return False
+        with _SEND_LOCK:
+            ok = _send_mouse_event(MOUSEEVENTF_WHEEL, mouse_data=direction * WHEEL_DELTA)
+        if not ok:
+            return False
+        if step_delay > 0:
+            sleep(step_delay)
+    return True
 
 
 def _send_scancode_event(scan_code, flags):

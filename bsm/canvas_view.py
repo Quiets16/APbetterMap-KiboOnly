@@ -6,6 +6,7 @@ from PIL import ImageTk
 
 from .mapdata import REGIONS, SIZE
 from .overlay import HANDLE_WIDTH, WARNING
+from .poi import is_map_action_point, point_map_action
 from .render import player_marker, scale_metrics, screen_point, viewport_image
 from .routes import active_segments
 from .theme import C
@@ -102,6 +103,8 @@ class CanvasViewMixin:
         x, y = ax - width / 2, ay - height / 2
         scale = 1 / old - 1 / zoom
         self.center = self.clamped(self.center[0] + x * scale, self.center[1] + y * scale)
+        if hasattr(self, "hide_teleport_popover"):
+            self.hide_teleport_popover()
         self.hide_tooltip()
         self.request_draw()
 
@@ -109,6 +112,8 @@ class CanvasViewMixin:
         if self.mode != "expanded":
             return
         self.hide_lan_panel()
+        if hasattr(self, "hide_teleport_popover"):
+            self.hide_teleport_popover()
         self.canvas.focus_set()
         self.hide_tooltip()
         self.drag_origin = (event.x, event.y, *self.center, self.view_zoom())
@@ -152,8 +157,29 @@ class CanvasViewMixin:
         hit_r = max(radius, round(radius * widgets.SCALE))
         return math.hypot(event.x - coords[0], event.y - coords[1]) <= hit_r
 
+    def double_click(self, event):
+        if self.mode != "expanded":
+            return
+        point = self.hit(event)
+        if not is_map_action_point(point):
+            return
+        self._suppress_next_release = True
+        self.drag_origin = None
+        self.dragged = False
+        self.hide_tooltip()
+        if hasattr(self, "hide_teleport_popover"):
+            self.hide_teleport_popover()
+        self.select_point(point)
+        if hasattr(self, "start_auto_teleport"):
+            self.start_auto_teleport(self.region, point)
+
     def release(self, event):
         if self.mode != "expanded":
+            self.drag_origin = None
+            self.dragged = False
+            return
+        if getattr(self, "_suppress_next_release", False):
+            self._suppress_next_release = False
             self.drag_origin = None
             self.dragged = False
             return
@@ -165,8 +191,16 @@ class CanvasViewMixin:
             locate_z = self._locate_zoom() if hasattr(self, "_locate_zoom") else 0.75
             zoomed_out = self.view_zoom() < locate_z - 1e-6
             if (hit_last or hit_live) and (point is None or zoomed_out):
+                if hasattr(self, "hide_teleport_popover"):
+                    self.hide_teleport_popover()
                 self.recenter()
+            elif is_map_action_point(point):
+                self.select_point(point)
+                if hasattr(self, "show_teleport_popover"):
+                    self.show_teleport_popover(point)
             else:
+                if hasattr(self, "hide_teleport_popover"):
+                    self.hide_teleport_popover()
                 if point:
                     self.ensure_sidebar()
                 self.select_point(point)
@@ -213,7 +247,13 @@ class CanvasViewMixin:
             if hit_last and (point is None or zoomed_out):
                 tip = "上次定位位置 · 点击放大定位"
             elif point:
-                tip = point.name
+                act = point_map_action(point)
+                if act == "teleport":
+                    tip = f"{point.name} · 单击操作 / 双击自动传送"
+                elif act == "track":
+                    tip = f"{point.name} · 单击操作 / 双击自动追踪"
+                else:
+                    tip = point.name
             elif self._marker_hit(event, getattr(self, "player", None), radius=14) and zoomed_out:
                 tip = "当前位置 · 点击放大定位"
             else:
@@ -555,8 +595,12 @@ class CanvasViewMixin:
             if (not self.dirty_layers and pin_cache is not None
                     and self.mode == "expanded"):
                 cache_key, build_center, pad, last_ox, last_oy = pin_cache
-                cur_key = (self.mode, self.region, zoom, width, height, selected,
-                           self.sweep.version, self.sweep.keep_swept_pins, C.name)
+                cur_key = (
+                    self.mode, self.region, zoom, width, height, selected,
+                    self.sweep.version, self.sweep.keep_swept_pins, C.name,
+                    getattr(self, "_sweep_search_match_ids", frozenset()),
+                    bool(getattr(self, "sweep_show_covered", False)),
+                )
                 if cache_key == cur_key and pad > 0:
                     ox = round((build_center[0] - center[0]) * zoom)
                     oy = round((build_center[1] - center[1]) * zoom)
@@ -659,7 +703,15 @@ class CanvasViewMixin:
         if not index:
             return []
         mask = None if self.sweep.keep_swept_pins else self.sweep.mask(region)
-        return index.visible(center, zoom, width, height, selected=selected, sweep_mask=mask)
+        match_ids = getattr(self, "_sweep_search_match_ids", frozenset()) if region == self.region else frozenset()
+        force_ids = None
+        if match_ids:
+            force_ids = set(match_ids)
+            if selected is not None:
+                force_ids.add(selected.id)
+        elif selected is not None and getattr(self, "sweep_show_covered", False):
+            force_ids = {selected.id}
+        return index.visible(center, zoom, width, height, selected=selected, sweep_mask=mask, force_show=force_ids)
 
     def draw_pins(self, screen, center, width, height, zoom):
         c = self.canvas
@@ -667,12 +719,17 @@ class CanvasViewMixin:
         dragging = self.mode == "expanded" and getattr(self, "drag_origin", None) is not None
         pad = min(240, max(160, width // 4)) if dragging else 0
         points = self.visible_pins(self.region, center, zoom, width + pad * 2, height + pad * 2, selected)
+        match_ids = getattr(self, "_sweep_search_match_ids", frozenset()) if self.mode == "expanded" else frozenset()
+        c.delete("search_halo")
         existing = {p.id: item for item, p in self.pin_items.items()}
         self.pin_items = {}
         for p in points:
             photo = self.pin_image(p.category)
             item = existing.pop(p.id, None)
             x, y = screen(p.x, p.y)
+            if item is not None and c.type(item) != "image":
+                c.delete(item)
+                item = None
             if item is None:
                 item = c.create_image(x, y, image=photo, tags=("pin",))
                 c.tag_lower(item, self.ring)
@@ -681,6 +738,13 @@ class CanvasViewMixin:
                 if c.itemcget(item, "image") != str(photo):
                     c.itemconfigure(item, image=photo)
             self.pin_items[item] = p
+            if p.id in match_ids:
+                halo = c.create_oval(
+                    x - 15, y - 15, x + 15, y + 15,
+                    outline=C.ACCENT, width=2, dash=(4, 2),
+                    tags=("pin", "search_halo"),
+                )
+                c.tag_lower(halo, self.ring)
         for item in existing.values():
             c.delete(item)
         if selected in points:
@@ -690,8 +754,11 @@ class CanvasViewMixin:
         else:
             c.itemconfigure(self.ring, state="hidden")
         if pad > 0:
-            cache_key = (self.mode, self.region, zoom, width, height, selected,
-                         self.sweep.version, self.sweep.keep_swept_pins, C.name)
+            cache_key = (
+                self.mode, self.region, zoom, width, height, selected,
+                self.sweep.version, self.sweep.keep_swept_pins, C.name,
+                match_ids, bool(getattr(self, "sweep_show_covered", False)),
+            )
             self._pin_pan_cache = (cache_key, center, pad, 0, 0)
         else:
             self._pin_pan_cache = None

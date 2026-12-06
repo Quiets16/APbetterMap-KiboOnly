@@ -37,7 +37,7 @@ REQUIRED_CV2_SYMBOLS = (
     "countNonZero", "setNumThreads", "copyMakeBorder", "Canny", "inRange",
     "normalize", "threshold", "createCLAHE", "boundingRect", "circle",
     "polylines", "fillConvexPoly", "getTextSize", "putText", "line",
-    "getRotationMatrix2D", "LUT", "copyTo", "error",
+    "getRotationMatrix2D", "LUT", "copyTo", "integral", "MORPH_TOPHAT", "error",
     "IMWRITE_JPEG_QUALITY", "IMWRITE_PNG_COMPRESSION", "IMWRITE_WEBP_QUALITY",
     "IMREAD_COLOR", "IMREAD_UNCHANGED", "TM_CCOEFF_NORMED", "TM_CCORR",
 )

@@ -28,6 +28,33 @@ NON_CATCH_HEADER_KEYWORDS = (
 
 
 @dataclass(frozen=True)
+class OcrBox:
+    """WinRT OCR 识别出的单行/单词文本及其在原图中的精确像素边界框。"""
+    text: str
+    x: float
+    y: float
+    w: float
+    h: float
+    words: tuple = ()
+
+    @property
+    def x2(self):
+        return self.x + self.w
+
+    @property
+    def y2(self):
+        return self.y + self.h
+
+    @property
+    def cx(self):
+        return self.x + self.w * 0.5
+
+    @property
+    def cy(self):
+        return self.y + self.h * 0.5
+
+
+@dataclass(frozen=True)
 class CatchFrame:
     is_catch_screen: bool
     is_special: bool = False
@@ -141,11 +168,89 @@ class WinOcr:
                 return ""
 
 
+    def recognize_boxes(self, bgr, *, scale=None):
+        """执行 WinRT OCR 并返回原图坐标系下的 OcrBox 列表（含行框与词框）。"""
+        if bgr is None or getattr(bgr, "size", 0) == 0:
+            return []
+        with self._lock:
+            engine = self._ensure_engine()
+            if engine is None:
+                return []
+            try:
+                import cv2
+                from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+                from winrt.windows.security.cryptography import CryptographicBuffer
+
+                img = bgr
+                if img.ndim == 2:
+                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                orig_h, orig_w = img.shape[:2]
+                if orig_h <= 0 or orig_w <= 0:
+                    return []
+                if scale is None:
+                    factor = 3.0 if orig_h < 60 else (2.0 if orig_h < 120 else 1.0)
+                else:
+                    factor = max(1.0, float(scale))
+                w = max(1, int(round(orig_w * factor)))
+                h = max(1, int(round(orig_h * factor)))
+                if self._max_dim > 0 and max(h, w) > self._max_dim:
+                    shrink = self._max_dim / max(h, w)
+                    w = max(1, int(w * shrink))
+                    h = max(1, int(h * shrink))
+                if (w, h) != (orig_w, orig_h):
+                    interp = cv2.INTER_CUBIC if w >= orig_w else cv2.INTER_AREA
+                    img = cv2.resize(img, (w, h), interpolation=interp)
+                sx = w / float(orig_w)
+                sy = h / float(orig_h)
+                bgra = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+                buf = CryptographicBuffer.create_from_byte_array(bgra.tobytes())
+                with SoftwareBitmap.create_copy_from_buffer(
+                    buf, BitmapPixelFormat.BGRA8, w, h, BitmapAlphaMode.PREMULTIPLIED
+                ) as bmp:
+                    result = self._loop.run_until_complete(engine.recognize_async(bmp))
+                self._recognize_failures = 0
+                boxes = []
+                for line in result.lines:
+                    word_boxes = []
+                    xs, ys, x2s, y2s = [], [], [], []
+                    for wd in line.words:
+                        rect = wd.bounding_rect
+                        wx = float(rect.x) / sx
+                        wy = float(rect.y) / sy
+                        ww = float(rect.width) / sx
+                        wh = float(rect.height) / sy
+                        xs.append(wx)
+                        ys.append(wy)
+                        x2s.append(wx + ww)
+                        y2s.append(wy + wh)
+                        word_boxes.append(OcrBox(wd.text.strip(), wx, wy, ww, wh))
+                    if not xs:
+                        continue
+                    x1, y1, x2, y2 = min(xs), min(ys), max(x2s), max(y2s)
+                    boxes.append(OcrBox(
+                        line.text.replace(" ", ""),
+                        x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1),
+                        words=tuple(word_boxes),
+                    ))
+                return boxes
+            except Exception:  # noqa: BLE001
+                if self._recognize_failures == 0:
+                    logging.warning("Windows OCR 框识别失败", exc_info=True)
+                self._recognize_failures += 1
+                if self._recognize_failures >= 5:
+                    self.disable()
+                return []
+
+
 _DEFAULT_OCR = WinOcr()
 
 
 def default_ocr(bgr):
     return _DEFAULT_OCR.recognize(bgr)
+
+
+def default_ocr_boxes(bgr, *, scale=None):
+    return _DEFAULT_OCR.recognize_boxes(bgr, scale=scale)
 
 
 def default_ocr_notice():

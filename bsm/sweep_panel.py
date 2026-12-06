@@ -11,12 +11,12 @@ from .autoswitch import is_elevated_mismatch, restart_as_admin as launch_as_admi
 from .capture import is_window_foreground
 from .mapdata import REGIONS, SIZE
 from .mount import MountState
-from .poi import direction
+from .poi import direction, filter_target_points
 from .render import METERS_PER_PIXEL, camera_icon, sweep_icon
 from .sweep import SWEEP_FOOT_RADIUS_METERS, SWEEP_RADIUS_METERS, delete_catch_image
 from .theme import C
 from . import widgets
-from .widgets import FluentProgressBar, Pill, ToggleSwitch
+from .widgets import DarkList, FluentProgressBar, Pill, ToggleSwitch
 
 
 class SweepPanelMixin:
@@ -183,9 +183,67 @@ class SweepPanelMixin:
         self.sweep_boss_bar = FluentProgressBar(boss_col, background=C.FIELD)
         self.sweep_boss_bar.pack(fill="x", pady=(2, 0))
 
-        ttk.Label(self.sweep_tab, text="未覆盖奇波与首领（点击跳转）", style="Muted.TLabel").pack(
-            anchor="w", pady=(0, 3))
-        self.sweep_list = self.make_list(self.sweep_tab)
+        self.sweep_search_var = tk.StringVar()
+        self.sweep_show_covered = False
+        self._sweep_list_entries = []
+        self.sweep_search_matches = ()
+        self._sweep_search_match_ids = frozenset()
+
+        search_row = tk.Frame(self.sweep_tab, bg=C.PANEL)
+        search_row.pack(fill="x", pady=(0, 3))
+        self.sweep_search_box = tk.Frame(
+            search_row, bg=C.FIELD_ALT, highlightthickness=1, highlightbackground=C.BORDER,
+        )
+        self.sweep_search_box.pack(side="left", fill="x", expand=True)
+        self.sweep_search_entry = tk.Entry(
+            self.sweep_search_box, textvariable=self.sweep_search_var,
+            bg=C.FIELD_ALT, fg=C.TEXT, insertbackground=C.TEXT,
+            selectbackground=C.ACCENT, selectforeground=C.ON_TEXT,
+            relief="flat", bd=0, highlightthickness=0, font=("Microsoft YaHei UI", 9),
+        )
+        self.sweep_search_entry.pack(side="left", fill="x", expand=True, padx=(6, 2), pady=3)
+        self.sweep_search_placeholder = tk.Label(
+            self.sweep_search_box, text="搜奇波 / 首领（支持跨图）…",
+            bg=C.FIELD_ALT, fg=C.HINT, font=("Microsoft YaHei UI", 8), cursor="xterm",
+        )
+        self.sweep_search_placeholder.place(in_=self.sweep_search_entry, x=0, rely=0.5, anchor="w")
+        self.sweep_search_placeholder.bind("<Button-1>", lambda _: self.sweep_search_entry.focus_set())
+        self.sweep_search_clear_btn = tk.Label(
+            self.sweep_search_box, text="×", bg=C.FIELD_ALT, fg=C.MUTED,
+            font=("Microsoft YaHei UI", 10), padx=5, cursor="hand2",
+        )
+        self.sweep_search_clear_btn.bind("<Button-1>", lambda _: self.clear_sweep_search())
+        self.sweep_show_covered_btn = Pill(
+            search_row, self.toggle_sweep_show_covered, "含已扫", compact=True, background=C.PANEL,
+        )
+        self.sweep_show_covered_btn.tip = "开关是否在列表中同时显示今日已扫过覆盖的奇波与首领"
+        self.sweep_show_covered_btn.pack(side="right", padx=(4, 0))
+
+        self.sweep_search_var.trace_add("write", lambda *_: self._on_sweep_search_changed())
+        self.sweep_search_entry.bind(
+            "<FocusIn>", lambda _: self.sweep_search_box.configure(highlightbackground=C.ACCENT),
+        )
+        self.sweep_search_entry.bind(
+            "<FocusOut>", lambda _: self.sweep_search_box.configure(highlightbackground=C.BORDER),
+        )
+        self.sweep_search_entry.bind("<Return>", self._commit_sweep_search)
+        self.sweep_search_entry.bind("<KP_Enter>", self._commit_sweep_search)
+        self.sweep_search_entry.bind("<Escape>", self._escape_sweep_search)
+        self.sweep_search_entry.bind("<Down>", self._focus_sweep_list_from_search)
+
+        list_head_row = tk.Frame(self.sweep_tab, bg=C.PANEL)
+        list_head_row.pack(fill="x", pady=(0, 3))
+        self.sweep_list_title_var = tk.StringVar(value="未覆盖奇波与首领（点击跳转）")
+        tk.Label(
+            list_head_row, textvariable=self.sweep_list_title_var,
+            bg=C.PANEL, fg=C.MUTED, anchor="w", font=("Microsoft YaHei UI", 8),
+        ).pack(side="left", fill="x", expand=True)
+        self.sweep_fit_matches_btn = Pill(
+            list_head_row, self.fit_sweep_search_matches, "全览", compact=True, background=C.PANEL,
+        )
+        self.sweep_fit_matches_btn.tip = "缩放地图视野以全览当前区域所有匹配的奇波点位"
+
+        self.sweep_list = DarkList(self.sweep_tab, self.jump_sweep_list_item, self.pin_image)
 
     def sweep_key(self, event):
         if (self.hotkey_capture is None
@@ -388,6 +446,112 @@ class SweepPanelMixin:
         if text != self.sweep_cd_text.get():
             self.sweep_cd_text.set(text)
 
+    def _active_sweep_search(self):
+        var = getattr(self, "sweep_search_var", None)
+        return var.get().strip() if var is not None else ""
+
+    def _sync_sweep_search_chrome(self):
+        var = getattr(self, "sweep_search_var", None)
+        has_text = bool(var.get()) if var is not None else False
+        ph = getattr(self, "sweep_search_placeholder", None)
+        if ph is not None:
+            if has_text:
+                ph.place_forget()
+            elif not ph.winfo_manager():
+                ph.place(in_=self.sweep_search_entry, x=0, rely=0.5, anchor="w")
+        clear_btn = getattr(self, "sweep_search_clear_btn", None)
+        if clear_btn is not None:
+            if has_text and not clear_btn.winfo_manager():
+                clear_btn.pack(side="right")
+            elif not has_text and clear_btn.winfo_manager():
+                clear_btn.pack_forget()
+        cov_btn = getattr(self, "sweep_show_covered_btn", None)
+        if cov_btn is not None:
+            cov_btn.update_label("含已扫", bool(getattr(self, "sweep_show_covered", False)))
+
+    def _on_sweep_search_changed(self):
+        self._sync_sweep_search_chrome()
+        self.sweep_list_view = None
+        self.refresh_sweep_list(force=True)
+        self.dirty_layers = True
+        self.request_draw()
+
+    def toggle_sweep_show_covered(self):
+        self.sweep_show_covered = not bool(getattr(self, "sweep_show_covered", False))
+        self._sync_sweep_search_chrome()
+        self.sweep_list_view = None
+        self.refresh_sweep_list(force=True)
+        self.dirty_layers = True
+        self.request_draw()
+
+    def clear_sweep_search(self, refocus_canvas=False):
+        var = getattr(self, "sweep_search_var", None)
+        if var is not None and var.get():
+            var.set("")
+        if refocus_canvas and hasattr(self, "canvas"):
+            self.canvas.focus_set()
+
+    def _commit_sweep_search(self, _event=None):
+        entries = getattr(self, "_sweep_list_entries", ())
+        if entries:
+            self.jump_sweep_list_item(0)
+        if hasattr(self, "canvas"):
+            self.canvas.focus_set()
+        return "break"
+
+    def _escape_sweep_search(self, _event=None):
+        self.clear_sweep_search(refocus_canvas=True)
+        return "break"
+
+    def _focus_sweep_list_from_search(self, _event=None):
+        entries = getattr(self, "_sweep_list_entries", ())
+        if entries and hasattr(self, "sweep_list"):
+            self.sweep_list.canvas.focus_set()
+            self.sweep_list.step(1)
+        return "break"
+
+    def jump_sweep_list_item(self, index):
+        entries = getattr(self, "_sweep_list_entries", ())
+        if 0 <= index < len(entries):
+            target_region, point, _covered = entries[index]
+        elif 0 <= index < len(self.sweep_list.points):
+            target_region, point = self.region, self.sweep_list.points[index]
+        else:
+            return
+        if target_region != self.region and target_region in REGIONS:
+            self.set_region(target_region, preserve_search=True)
+        min_z = max(0.65, self._locate_zoom(target_region) if hasattr(self, "_locate_zoom") else 0.75)
+        self.jump(point, min_zoom=min_z)
+
+    def fit_sweep_search_matches(self):
+        matches = getattr(self, "sweep_search_matches", ())
+        if not matches:
+            return
+        if len(matches) == 1:
+            self.jump(matches[0], min_zoom=max(0.65, self._locate_zoom(self.region)))
+            return
+        xs = [p.x for p in matches]
+        ys = [p.y for p in matches]
+        x1, x2 = min(xs), max(xs)
+        y1, y2 = min(ys), max(ys)
+        self.follow = False
+        self.update_follow()
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if min(cw, ch) <= 10:
+            cw, ch = 640, 640
+        minimum = min(.08, cw / SIZE, ch / SIZE)
+        span_x = max(180.0, x2 - x1)
+        span_y = max(180.0, y2 - y1)
+        fit_z = min(1.5, max(minimum, 0.80 * min(cw / span_x, ch / span_y)))
+        if self.fix is None:
+            self.preview_zoom = fit_z
+        else:
+            self.zoom = fit_z
+        self.center = self.clamped((x1 + x2) * 0.5, (y1 + y2) * 0.5, zoom=fit_z)
+        self.dirty_layers = True
+        self.request_draw()
+
     def _sweep_list_origin(self):
         """确定未覆盖列表排序与测距原点：当前定位 > 同区域最近定位 > 区域固定中心。"""
         if self.fix is not None and self.fix.region == self.region:
@@ -398,7 +562,19 @@ class SweepPanelMixin:
         return (SIZE / 2, SIZE / 2), "default"
 
     def refresh_sweep_list(self, force=False):
+        query = self._active_sweep_search()
+        show_covered = bool(getattr(self, "sweep_show_covered", False))
+        self._sync_sweep_search_chrome()
         if self.current_tab != "sweep" or self.mode != "expanded":
+            if force and query:
+                _items, _hidden, cur_matches = filter_target_points(
+                    self.pois, self.region, self.sweep, query, show_covered=show_covered,
+                )
+                self.sweep_search_matches = cur_matches
+                self._sweep_search_match_ids = frozenset(p.id for p in cur_matches)
+            elif force and not query:
+                self.sweep_search_matches = ()
+                self._sweep_search_match_ids = frozenset()
             return
         if not force and getattr(self, "drag_origin", None) is not None:
             return
@@ -407,23 +583,67 @@ class SweepPanelMixin:
             return
         self.last_sweep_list = now
         origin, origin_mode = self._sweep_list_origin()
-        inputs = (self.region, self.pois.get(self.region), self.sweep.version, origin_mode)
+        poi_sig = tuple((r, self.pois.get(r)) for r in sorted(self.pois))
+        inputs = (self.region, poi_sig, self.sweep.version, origin_mode, query, show_covered)
         previous = self.sweep_list_view
         if not force and previous and inputs == previous[0] and math.dist(origin, previous[1]) <= 8:
             return
         self.sweep_list_view = (inputs, origin)
-        st = self.get_sweep_stats()
+        items, hidden_covered, current_matches = filter_target_points(
+            self.pois, self.region, self.sweep, query, show_covered=show_covered, origin=origin,
+        )
+        self._sweep_list_entries = items
+        if query:
+            self.sweep_search_matches = current_matches
+            self._sweep_search_match_ids = frozenset(p.id for p in current_matches)
+        else:
+            self.sweep_search_matches = ()
+            self._sweep_search_match_ids = frozenset()
+
+        title_var = getattr(self, "sweep_list_title_var", None)
+        if title_var is not None:
+            if not query:
+                title_var.set("全部奇波与首领 · 含已扫（点击跳转）" if show_covered else "未覆盖奇波与首领（点击跳转）")
+            else:
+                cur_n = len(current_matches)
+                other_n = len(items) - cur_n
+                if items:
+                    if other_n > 0:
+                        title_var.set(f"找到 {len(items)} 处（本图 {cur_n} · 跨区 {other_n}）")
+                    else:
+                        title_var.set(f"本图找到 {cur_n} 处（点击定位）")
+                elif hidden_covered > 0:
+                    title_var.set(f"未覆盖 0 处（另有 {hidden_covered} 处已扫，可开「含已扫」）")
+                else:
+                    title_var.set("未找到匹配的奇波或首领")
+        fit_btn = getattr(self, "sweep_fit_matches_btn", None)
+        if fit_btn is not None:
+            show_fit = bool(query) and len(current_matches) >= 2
+            if show_fit and not fit_btn.winfo_manager():
+                fit_btn.pack(side="right", padx=(4, 0))
+            elif not show_fit and fit_btn.winfo_manager():
+                fit_btn.pack_forget()
+
         ox, oy = origin
-        points = sorted(st["uncovered"], key=lambda p: (math.hypot(p.x - ox, p.y - oy),
-                                                        p.category != "地区首领", p.category, p.id))
         ratio = METERS_PER_PIXEL.get(self.region)
+        points = []
+        labels = []
         suffixes = []
-        for p in points:
-            dx, dy = p.x - ox, p.y - oy
-            dist = math.hypot(dx, dy)
-            dist_text = f"{dist * ratio:.0f} 米" if ratio else f"{dist:.0f}"
-            suffixes.append(f"{dist_text} · {direction(dx, dy)}")
-        self.set_list(self.sweep_list, points, (p.name for p in points), suffixes)
+        colors = []
+        for reg, p, covered in items:
+            points.append(p)
+            labels.append(p.name)
+            if reg == self.region:
+                dx, dy = p.x - ox, p.y - oy
+                dist = math.hypot(dx, dy)
+                dist_text = f"{dist * ratio:.0f} 米" if ratio else f"{dist:.0f}"
+                base = f"{dist_text} · {direction(dx, dy)}"
+                suffixes.append(f"已扫 · {base}" if covered else base)
+            else:
+                short_reg = "新芽" if reg == "xysg" else ("弗利斯" if reg == "fls" else REGIONS.get(reg, reg))
+                suffixes.append(f"[{short_reg}] 已扫" if covered else f"[{short_reg}]")
+            colors.append(C.MUTED if covered else None)
+        self.set_list(self.sweep_list, points, labels, suffixes, colors=colors)
 
     def current_sweep_radius(self):
         return SWEEP_RADIUS_METERS if self.mount_state.mounted else SWEEP_FOOT_RADIUS_METERS
@@ -601,8 +821,9 @@ class SweepPanelMixin:
                     self.worker.notify_manual_dismount()
                 logging.info("检测到按下 T 键，已立即解除骑乘状态")
         located_now = bool(self.fix is not None and self.chip.text in ("已定位", "跟踪中(弱)"))
-        switch_active = bool(self.sweep.enabled and self.sweep.auto_switch)
-        sprint_active = bool(self.sweep.enabled and self.sweep.auto_sprint)
+        teleporting = bool(hasattr(self, "is_teleporting") and self.is_teleporting())
+        switch_active = bool(self.sweep.enabled and self.sweep.auto_switch and not teleporting)
+        sprint_active = bool(self.sweep.enabled and self.sweep.auto_sprint and not teleporting)
         star_bond_now = bool(getattr(self, "star_bond_active", False))
         auto_pressed, manual_pressed = self.autoswitch.step(
             now, active=switch_active,

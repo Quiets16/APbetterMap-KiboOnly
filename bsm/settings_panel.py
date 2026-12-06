@@ -45,8 +45,8 @@ class SettingsPanelMixin:
         body = self.settings_body = self.settings_scroll.body
 
         def section(title):
-            box = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER, padx=10, pady=7)
-            box.pack(fill="x", pady=(0, 6))
+            box = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER, padx=10, pady=6)
+            box.pack(fill="x", pady=(0, 5))
             tk.Label(box, text=title, bg=C.FIELD, fg=C.TEXT, anchor="w",
                      font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", pady=(0, 4))
             return box
@@ -90,13 +90,19 @@ class SettingsPanelMixin:
 
         self.overlay_exclude_button = ToggleSwitch(hud_box, self.toggle_overlay_exclusion, "对截屏隐身",
                                                    background=C.FIELD)
-        self.overlay_exclude_button.pack(fill="x", pady=(2, 1))
+        self.overlay_exclude_button.pack(fill="x", pady=0)
         self.hotkey_footer_button = ToggleSwitch(hud_box, self.toggle_hotkey_footer, "小窗显示快捷键提示",
                                                  background=C.FIELD)
-        self.hotkey_footer_button.pack(fill="x", pady=1)
+        self.hotkey_footer_button.pack(fill="x", pady=0)
         self.topmost_button = ToggleSwitch(hud_box, self.toggle_topmost, "展开时窗口置顶",
                                            background=C.FIELD)
-        self.topmost_button.pack(fill="x", pady=(1, 0))
+        self.topmost_button.pack(fill="x", pady=0)
+        self.teleport_compact_button = ToggleSwitch(
+            hud_box, self.toggle_teleport_auto_compact, "传送完成后自动收起为小窗",
+            background=C.FIELD,
+        )
+        self.teleport_compact_button.tip = "游戏内自动传送/追踪完成后自动收起为悬浮小窗（执行期间默认置于后台）"
+        self.teleport_compact_button.pack(fill="x", pady=0)
 
         sweep_box = section("扫图显示")
         self.keep_swept_pins_btn = ToggleSwitch(sweep_box, self.toggle_keep_swept_pins,
@@ -134,7 +140,7 @@ class SettingsPanelMixin:
             anchor="w", pady=(0, 4))
         for key, label, _required in HOTKEY_SPECS:
             k_row = tk.Frame(key_box, bg=C.FIELD)
-            k_row.pack(fill="x", pady=2)
+            k_row.pack(fill="x", pady=1)
             tk.Label(k_row, text=label, bg=C.FIELD, fg=C.TEXT,
                      font=("Microsoft YaHei UI", 9)).pack(side="left")
             self.add_hotkey_button(k_row, key, background=C.FIELD).pack(side="right")
@@ -168,6 +174,8 @@ class SettingsPanelMixin:
         self.overlay_exclude_button.set_state(cfg["exclude_capture"])
         self.hotkey_footer_button.set_state(cfg["hotkey_footer"])
         self.topmost_button.set_state(cfg.get("expanded_topmost", True))
+        if hasattr(self, "teleport_compact_button"):
+            self.teleport_compact_button.set_state(cfg.get("teleport_auto_compact", True))
         self.overlay_opacity.set(f"透明度 {cfg['opacity']:.0%}")
         self.overlay_zoom_text.set(f"缩放 {cfg['zoom']:.2f}")
 
@@ -175,7 +183,8 @@ class SettingsPanelMixin:
         self.schedule_save()
         cfg = self.overlay.settings
         state = (self.mode, self.overlay.editing, cfg["opacity"], cfg["zoom"],
-                 cfg["exclude_capture"], cfg["hotkey_footer"], cfg.get("expanded_topmost", True))
+                 cfg["exclude_capture"], cfg["hotkey_footer"], cfg.get("expanded_topmost", True),
+                 cfg.get("teleport_auto_compact", True))
         if state != getattr(self, "overlay_controls_state", None):
             self.overlay_controls_state = state
             self.sync_overlay_controls()
@@ -205,7 +214,8 @@ class SettingsPanelMixin:
         defaults = overlay_defaults()
         reset_keys = (
             "x", "y", "w", "h", "desktop_x", "desktop_y",
-            "opacity", "zoom", "exclude_capture", "hotkey_footer", "expanded_topmost",
+            "opacity", "zoom", "exclude_capture", "hotkey_footer",
+            "expanded_topmost", "teleport_auto_compact",
         )
         self.overlay.settings.update({key: defaults[key] for key in reset_keys})
         self.store.data["zooms"]["overlay"].clear()
@@ -237,6 +247,11 @@ class SettingsPanelMixin:
         if self.mode == "expanded":
             self.root.wm_attributes("-topmost", enabled_top)
             self.overlay.apply_window_mode("expanded", editing=False)
+        self.overlay_changed()
+
+    def toggle_teleport_auto_compact(self):
+        cfg = self.overlay.settings
+        cfg["teleport_auto_compact"] = not cfg.get("teleport_auto_compact", True)
         self.overlay_changed()
 
     @staticmethod

@@ -33,6 +33,7 @@ from .settings_panel import SettingsPanelMixin
 from .store import SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, UserStore
 from .sweep import SWEEP_RADIUS_METERS, SweepTracker, save_catch_image
 from .sweep_panel import SweepPanelMixin
+from .teleport_panel import TeleportMixin
 from .theme import (C, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, apply_theme, apply_window_chrome,
                     dark_title, recolor, set_noactivate, set_palette)
 from .update_dialog import UpdateMixin
@@ -53,6 +54,7 @@ class MapWindow(
     HelpDialogMixin,
     RoutePanelMixin,
     SweepPanelMixin,
+    TeleportMixin,
     SettingsPanelMixin,
     CanvasViewMixin,
 ):
@@ -162,6 +164,7 @@ class MapWindow(
         self.hud_chrome_key = None
         self.hud_status_extras = []
         self._init_update_state()
+        self._init_teleport_state()
         self.feedback_dialog = None
         self._fb_attachments = []
         self._sync_worker_sweep_flag()
@@ -339,6 +342,7 @@ class MapWindow(
         self._restore_target_window_preference()
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
+        self._build_map_region_bar()
         self.build_lan_panel()
         self.sidebar_edge = tk.Canvas(
             body, width=max(5, round(5 * widgets.SCALE)), bg=C.PANEL,
@@ -388,6 +392,7 @@ class MapWindow(
         c.bind("<MouseWheel>", self.wheel)
         c.bind("<ButtonPress-1>", self.press)
         c.bind("<ButtonRelease-1>", self.release)
+        c.bind("<Double-Button-1>", self.double_click)
         c.bind("<Button-3>", self.right_click)
         c.bind("<B1-Motion>", self.drag)
         c.bind("<Motion>", self.hover)
@@ -410,6 +415,57 @@ class MapWindow(
 
     def _start_thread(self, target, name):
         Thread(target=target, name=name, daemon=True).start()
+
+    def _build_map_region_bar(self):
+        bar = self.map_region_bar = tk.Frame(
+            self.canvas, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER,
+            padx=4, pady=3,
+        )
+        self.map_region_btns = {}
+        for idx, (reg, label) in enumerate((("xysg", "新芽山谷"), ("fls", "弗利斯"))):
+            btn = Pill(
+                bar, lambda r=reg: self.switch_map_region(r), label,
+                compact=True, background=C.FIELD,
+            )
+            btn.pack(side="left", padx=(0 if idx == 0 else 4, 0))
+            self.map_region_btns[reg] = btn
+        self.route_region_btns = self.map_region_btns
+        self.update_region_switcher()
+        self._layout_map_region_bar()
+
+    def _layout_map_region_bar(self):
+        bar = getattr(self, "map_region_bar", None)
+        if bar is None or not bar.winfo_exists():
+            return
+        if self.mode == "expanded":
+            bar.place(in_=self.canvas, relx=1.0, rely=1.0, x=-10, y=-10, anchor="se")
+            bar.lift()
+        else:
+            bar.place_forget()
+
+    def update_region_switcher(self):
+        btns = getattr(self, "map_region_btns", None)
+        if not btns:
+            return
+        for reg, btn in btns.items():
+            label = "新芽山谷" if reg == "xysg" else "弗利斯"
+            btn.update_label(label, self.region == reg)
+
+    def switch_map_region(self, region):
+        if region not in REGIONS or self.region == region:
+            return
+        self.follow = False
+        self.update_follow()
+        self.set_region(region)
+        if self.fix is None:
+            from .routes import active_segments
+            if self.current_tab == "routes" and active_segments(self.region, self.route_state()):
+                self.fit_active_route()
+            else:
+                self.preview_zoom = None
+                min_x, min_y, max_x, max_y = self._layer_bounds()
+                self.center = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
+                self.request_draw()
 
     def build_sidebar(self):
         self.tab_bar = PivotBar(self.sidebar, TABS, self.show_tab, "sweep")
@@ -467,12 +523,13 @@ class MapWindow(
         listing = DarkList(parent, lambda i: self.jump(listing.points[i]), self.pin_image)
         return listing
 
-    def set_list(self, listing, points, labels, suffixes=None):
+    def set_list(self, listing, points, labels, suffixes=None, colors=None):
         selected = next((i for i, point in enumerate(points) if point == self.selected), None)
         listing.points = points
         suffixes = suffixes if suffixes is not None else ("",) * len(points)
-        listing.set_rows((Row(label, point.category, suffix)
-                          for point, label, suffix in zip(points, labels, suffixes)), selected)
+        colors = colors if colors is not None else (None,) * len(points)
+        listing.set_rows((Row(label, point.category, suffix, color=color)
+                          for point, label, suffix, color in zip(points, labels, suffixes, colors)), selected)
 
     def _paint_sidebar_edge(self):
         edge = getattr(self, "sidebar_edge", None)
@@ -625,15 +682,16 @@ class MapWindow(
         if self.store.data["collapsed"]:
             self.toggle_sidebar()
 
-    def jump(self, point):
+    def jump(self, point, *, min_zoom=0.4):
         if point is None:
             return
+        self.hide_teleport_popover()
         self.follow = False
         self.update_follow()
         if self.fix is None:
-            self.preview_zoom = max(.4, self.view_zoom())
+            self.preview_zoom = max(min_zoom, self.view_zoom())
         else:
-            self.zoom = max(.4, self.zoom)
+            self.zoom = max(min_zoom, self.zoom)
         self.center = self.clamped(point.x, point.y)
         self.select_point(point)
 
@@ -757,6 +815,8 @@ class MapWindow(
             self.store.data["zooms"]["main"][self.region] = self.zoom
         self.cancel_hotkey_capture()
         self.hide_lan_panel()
+        self.hide_teleport_popover()
+        self._hide_teleport_banner()
         self.hide_tooltip()
         self.overlay_banner.pack_forget()
         self.topbar.pack_forget()
@@ -765,6 +825,7 @@ class MapWindow(
         self.sidebar_edge.pack_forget()
         self.status_bar.pack_forget()
         self.mode = "compact"
+        self._layout_map_region_bar()
         if self.compact_topmost_timer is not None:
             self.root.after_cancel(self.compact_topmost_timer)
             self.compact_topmost_timer = None
@@ -823,6 +884,7 @@ class MapWindow(
         self.top_sep.pack(fill="x", before=self.body)
         self.status_bar.pack(side="bottom", fill="x", before=self.body)
         self.layout_sidebar()
+        self._layout_map_region_bar()
         try:
             self._apply_centered_expanded_geometry()
             if self._was_zoomed:
@@ -897,7 +959,7 @@ class MapWindow(
             self.loading_retry.pack_forget()
         self.loading_text.configure(text=text)
         if self.maps:
-            card.place(relx=1, rely=1, x=-12, y=-12, anchor="se")
+            card.place(relx=1, rely=1, x=-12, y=-54, anchor="se")
         else:
             card.place(relx=.5, rely=.5, anchor="center")
         card.lift()
@@ -906,11 +968,12 @@ class MapWindow(
         logging.error("界面错误", exc_info=(error_type, error, traceback))
         self.status.set("界面错误，请查看日志")
 
-    def set_region(self, region, *, remember_zoom=True):
+    def set_region(self, region, *, remember_zoom=True, preserve_search=False):
         if self.region != region:
             if remember_zoom:
                 self.swap_region_zoom(self.region, region)
             self.region = region
+            self.hide_teleport_popover()
             min_x, min_y, max_x, max_y = self._layer_bounds()
             self.center = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
             self.trail.clear()
@@ -918,6 +981,7 @@ class MapWindow(
             self.selected_route_segment = None
             self.route_version += 1
             self.refresh_pois()
+            self.update_region_switcher()
             self.lan_sweep_dirty = True
             self.refresh_sweep_ui(force_list=True)
             self.refresh_routes_ui()
@@ -1118,9 +1182,12 @@ class MapWindow(
     def _escape_pressed(self, _):
         if self.hotkey_capture is None:
             self.hide_lan_panel()
+            self.hide_teleport_popover()
+            if self.is_teleporting():
+                self.cancel_auto_teleport("检测到按下 Esc，已中止自动传送")
 
     def _next_poll_ms(self, animating):
-        if animating or self.drag_origin is not None:
+        if animating or self.drag_origin is not None or self.is_teleporting():
             return 40
         if getattr(self, "_update_downloading", False):
             return 60
@@ -1362,6 +1429,7 @@ class MapWindow(
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update_events()
+            self.poll_teleport_events()
             if self.current_tab == "sweep":
                 self.refresh_sweep_list()
             if self.mode == "expanded" and self.fix and self.follow:
@@ -1383,13 +1451,15 @@ class MapWindow(
             return
         for name in ("poll_timer", "draw_timer", "save_pending",
                      "hotkey_hint_timer", "startup_style_timer", "startup_guard_timer",
-                     "compact_topmost_timer", "update_check_timer"):
+                     "compact_topmost_timer", "update_check_timer", "_teleport_launch_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
                 self.root.after_cancel(timer)
                 setattr(self, name, None)
 
     def close(self):
+        self.cancel_auto_teleport()
+        self.hide_teleport_popover()
         self._close_target_picker()
         self._close_update_dialog()
         self._close_feedback_dialog()
