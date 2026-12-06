@@ -959,7 +959,7 @@ def main():
             pass
 
         import tkinter as tk
-        from bsm.hotkey import FALLBACK_OVERLAY_KEYS, GlobalHotkey, uses_foreground_scope
+        from bsm.hotkey import FALLBACK_OVERLAY_KEYS, GlobalHotkey
         from bsm.ui import MapWindow
 
         settings = load_config()
@@ -1035,9 +1035,8 @@ def main():
             ("auto_sprint_hotkey", sprint_hotkey),
         ):
             combo = window.overlay.settings.get(key, "")
-            if combo and not uses_foreground_scope(combo) and not binding.start(combo):
+            if combo and not binding.start(combo):
                 window.overlay_key_notice.set("快捷键被占用")
-        window._sync_foreground_hotkeys()
         if not startup_error:
             window.schedule_startup_update_check()
         root.mainloop()

@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 import cv2
 
 from . import fsutil
-from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
+from .mapdata import REGIONS, RESOURCES, ROOT, SIZE
 from .poi import CATEGORIES, FALLBACK, LANDMARKS
 from .render import pin, special_kibo_pin
 
@@ -148,10 +148,7 @@ def special_kibo_png():
 
 def encode_tile(data, level, tx, ty):
     if level == 0:
-        if hasattr(data, "read_raw_tile"):
-            image = data.read_raw_tile(tx - 16, ty - 16)
-        else:
-            image = read_tile(data.tiles / f"{tx-16}_{ty-16}.png")
+        image = data.read_raw_tile(tx - 16, ty - 16) if hasattr(data, "read_raw_tile") else None
     else:
         factor = 8 if level >= 3 else 2
         side = (256 << level) // factor
@@ -527,12 +524,24 @@ class Handler(BaseHTTPRequestHandler):
         jpeg = self.lan.tile(data, level, tx, ty)
         self.reply(200 if jpeg else 204, jpeg or b"", "image/jpeg", "private, max-age=86400")
 
+    def _drain_small_body(self, limit=8192):
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) == 1 and re.fullmatch(r"[0-9]+", lengths[0]):
+            n = int(lengths[0])
+            if 0 < n <= limit:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+
     def do_POST(self):
         self.close_connection = True
         auth = self.authorize()
         if auth is None:
+            self._drain_small_body()
             return
         if auth[0] != "/api/sweep":
+            self._drain_small_body()
             self.reply(404)
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -542,9 +551,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = lengths[0].lstrip("0") or "0"
         if len(length) > 4 or int(length) > MAX_BODY:
+            self._drain_small_body()
             self.reply(413)
             return
         if self.headers.get_content_type() != "application/json":
+            self._drain_small_body()
             self.reply(415)
             return
         try:

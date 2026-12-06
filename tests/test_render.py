@@ -33,13 +33,14 @@ class RenderTests(unittest.TestCase):
 
     def test_crop_joins_tiles_and_uses_d2_for_missing_tile(self):
         data = MapData.__new__(MapData)
-        data.tiles = Path("tiles")
+        data.tile_pack = Path("tiles.zip")
         data.display = {2: np.full((128, 256, 3), 20, np.uint8)}
         native = np.full((256, 256, 3), 70, np.uint8)
-        with patch("bsm.mapdata.read_tile", side_effect=(native, None)) as tile:
+        with patch.object(Path, "is_file", return_value=True), \
+             patch("bsm.mapdata.read_packed_tile", side_effect=(native, None)) as tile:
             crop = data.original_crop(254, 14, 259, 19)
-        self.assertEqual(tile.call_args_list[0].args[0].name, "-16_-16.png")
-        self.assertEqual(tile.call_args_list[1].args[0].name, "-15_-16.png")
+        self.assertEqual(tile.call_args_list[0].args[1:], (-16, -16))
+        self.assertEqual(tile.call_args_list[1].args[1:], (-15, -16))
         self.assertEqual(crop.shape, (5, 5, 3))
         self.assertTrue(np.all(crop[:, :2] == 70))
         self.assertTrue(np.all(crop[:, 2:] == 20))

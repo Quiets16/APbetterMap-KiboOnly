@@ -21,7 +21,6 @@ from .catch_gallery import CatchGalleryMixin
 from .config import DEFAULTS as CONFIG_DEFAULTS, save, valid_geometry
 from .feedback_dialog import FeedbackMixin
 from .help_dialog import HelpDialogMixin
-from .hotkey import ForegroundHotkeyWatcher, uses_foreground_scope
 from .kibo_catch import CatchMonitor
 from .lan_panel import LanPanelMixin
 from .mapdata import FOG_STATE, REGIONS, ROOT, SIZE, clear_tiles
@@ -69,7 +68,6 @@ class MapWindow(
         self.sprint_hotkey = sprint_hotkey
         self.sweep_hotkey = sweep_hotkey
         self.locate_hotkey = locate_hotkey
-        self.fg_hotkey_watcher = ForegroundHotkeyWatcher()
         self.mode = "expanded"
         self.overlay = FloatingController(root, self.store.data["overlay"],
                                           self.overlay_changed, self.on_handle_action)
@@ -214,7 +212,6 @@ class MapWindow(
         self.update_sweep_button()
         self.update_follow()
         self._refresh_hotkey_tips()
-        self._sync_foreground_hotkeys()
         self.tools = ttk.Frame(top)
         self.lan_photo = ImageTk.PhotoImage(
             phone_icon(round(17 * widgets.SCALE), C.TEXT), master=self.root
@@ -729,6 +726,7 @@ class MapWindow(
             self.root.lift()
         except tk.TclError:
             pass
+        self._flush_pending_update_popup()
 
     # —— 模式切换：展开态 <-> 紧凑小窗穿透态 ——
     def enter_compact(self, *, editing=False):
@@ -806,6 +804,7 @@ class MapWindow(
         if self.mode == "expanded":
             if tab:
                 self.show_tab(tab)
+            self._flush_pending_update_popup()
             return
         self.mode = "expanded"
         try:
@@ -835,6 +834,7 @@ class MapWindow(
         self.dirty_layers = True
         self.hud_chrome_key = None
         self.request_draw()
+        self._flush_pending_update_popup()
 
     def on_handle_action(self, action):
         if self.mode != "compact":
@@ -915,11 +915,11 @@ class MapWindow(
             self.refresh_sweep_ui(force_list=True)
             self.refresh_routes_ui()
 
-    REGION_ZOOM_FACTOR = {"xll": 2.0}
+    REGION_ZOOM_FACTOR = {}
     LOCATE_MIN_ZOOM = 0.75
 
     def _locate_zoom(self, region=None):
-        """点击「定位」时采用的最低放大倍率（村子按区域缩放系数同比放大）。"""
+        """点击「定位」时采用的最低放大倍率。"""
         reg = self.region if region is None else region
         return min(5.0, self.LOCATE_MIN_ZOOM * self.REGION_ZOOM_FACTOR.get(reg, 1.0))
 

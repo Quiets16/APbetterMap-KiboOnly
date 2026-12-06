@@ -1,10 +1,9 @@
-"""Windows thread-owned global hotkeys & foreground-scoped hotkey watcher."""
+"""Windows thread-owned global hotkeys & Ctrl+Alt hotkey normalization."""
 import ctypes as c
 from ctypes import wintypes as w
 import logging
 from queue import SimpleQueue
 import re
-import sys
 from threading import Event, Thread
 
 from . import capture
@@ -15,14 +14,6 @@ DEFAULT_OVERLAY_KEY = "Ctrl+M"
 DEFAULT_SWEEP_KEY = "Ctrl+Alt+S"
 DEFAULT_LOCATE_KEY = "Ctrl+Alt+F"
 FALLBACK_OVERLAY_KEYS = ("Ctrl+M", "Ctrl+Shift+M", "Alt+M", "Ctrl+Alt+M")
-# 常见系统级单 Ctrl 组合：改用游戏/本软件前台作用域监听，避免劫持其他软件的保存/查找等快捷键。
-SYSTEM_SCOPED_COMBOS = frozenset({
-    "Ctrl+S", "Ctrl+F", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+Z",
-    "Ctrl+Y", "Ctrl+A", "Ctrl+W", "Ctrl+N", "Ctrl+O", "Ctrl+P",
-    "Ctrl+R", "Ctrl+T",
-})
-_MOD_VK = {"Ctrl": 0x11, "Alt": 0x12, "Shift": 0x10}
-_WIN_VKS = (0x5B, 0x5C)
 
 
 def parse_hotkey(value):
@@ -63,72 +54,6 @@ def hotkey_hint(settings):
     if settings.get("auto_sprint_hotkey"):
         parts.append(f"{settings['auto_sprint_hotkey']} 冲刺")
     return " · ".join(parts)
-
-
-def uses_foreground_scope(combo):
-    """常见单 Ctrl 系统组合返回 True（仅在游戏/本软件前台触发，不注册系统级 RegisterHotKey）。"""
-    normalized = parse_hotkey(combo)
-    return bool(normalized and normalized in SYSTEM_SCOPED_COMBOS)
-
-
-def combo_vk_spec(combo):
-    """将标准化热键转为 (frozenset(modifiers), virtual_key)；非法组合返回 None。"""
-    normalized = parse_hotkey(combo)
-    if normalized is None:
-        return None
-    *mods, key = normalized.split("+")
-    vk = ord(key) if len(key) == 1 else 0x6F + int(key[1:])
-    return frozenset(mods), vk
-
-
-def _default_key_down(vk):
-    if sys.platform != "win32" or not hasattr(capture, "_key_state"):
-        return False
-    return bool(capture._key_state(vk) & 0x8000)
-
-
-class ForegroundHotkeyWatcher:
-    """只读前台作用域快捷键监听器：仅在游戏或本软件处于前台时触发上升沿，不劫持其他软件热键。"""
-
-    def __init__(self, key_reader=None):
-        self.key_reader = key_reader or _default_key_down
-        self._specs = {}
-        self._combos = {}
-        self._prev_down = {}
-
-    def set(self, name, combo):
-        spec = combo_vk_spec(combo) if combo else None
-        if spec is None:
-            self._specs.pop(name, None)
-            self._combos.pop(name, None)
-            self._prev_down.pop(name, None)
-            return False
-        self._specs[name] = spec
-        self._combos[name] = parse_hotkey(combo)
-        self._prev_down.setdefault(name, False)
-        return True
-
-    def combo_for(self, name):
-        return self._combos.get(name, "")
-
-    def clear(self):
-        self._specs.clear()
-        self._combos.clear()
-        self._prev_down.clear()
-
-    def poll(self, *, allowed):
-        if not self._specs:
-            return ()
-        win_down = any(bool(self.key_reader(vk)) for vk in _WIN_VKS)
-        cur_mods = frozenset(name for name, vk in _MOD_VK.items() if self.key_reader(vk))
-        triggered = []
-        for name, (want_mods, vk) in list(self._specs.items()):
-            active_now = (not win_down) and (cur_mods == want_mods) and bool(self.key_reader(vk))
-            prev = self._prev_down.get(name, False)
-            self._prev_down[name] = active_now
-            if allowed and active_now and not prev:
-                triggered.append(name)
-        return tuple(triggered)
 
 
 def _event_key_token(keycode, keysym=None):

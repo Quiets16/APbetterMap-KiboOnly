@@ -18,7 +18,11 @@ hiddenimports = [
     'winrt.windows.foundation.collections',
 ]
 tmp_ret = collect_all('winrt')
-datas += [d for d in tmp_ret[0] if not d[1].replace('\\', '/').lower().startswith('winrt/__pyinstaller')]
+datas += [
+    d for d in tmp_ret[0]
+    if not d[1].replace('\\', '/').lower().startswith('winrt/__pyinstaller')
+    and '.dist-info' not in d[1].replace('\\', '/').lower()
+]
 binaries += tmp_ret[1]
 hiddenimports += [h for h in tmp_ret[2] if not h.startswith('winrt.__pyinstaller')]
 
@@ -37,13 +41,38 @@ a = Analysis(
         'pydoc',
         'doctest',
         'difflib',
+        'pdb',
+        'bdb',
+        'sqlite3',
+        'xmlrpc',
+        'ftplib',
+        'imaplib',
+        'poplib',
+        'smtplib',
+        'venv',
+        'ensurepip',
+        'decimal',
+        '_decimal',
+        'bz2',
+        '_bz2',
+        'lzma',
+        '_lzma',
+        'xml',
+        'pyexpat',
+        '_elementtree',
         'tkinter.test',
         'numpy.testing',
         'numpy.f2py',
         'numpy.polynomial',
+        'numpy.random',
+        'numpy.fft',
+        'numpy.ma',
+        'numpy.ctypeslib',
         'psutil',
         'PIL._avif',
         'PIL.AvifImagePlugin',
+        'PIL._webp',
+        'PIL.WebPImagePlugin',
         'PIL._imagingcms',
         'PIL.ImageCms',
         'PIL._imagingft',
@@ -70,8 +99,12 @@ def _drop_binary(item):
     return (
         'opencv_videoio_ffmpeg' in dest
         or dest.startswith('pil/_avif')
+        or dest.startswith('pil/_webp')
         or dest.startswith('pil/_imagingcms')
         or dest.startswith('pil/_imagingft')
+        or dest.startswith('numpy/random/')
+        or dest.startswith('numpy/fft/')
+        or dest in ('_decimal.pyd', '_bz2.pyd', '_lzma.pyd', 'pyexpat.pyd', '_elementtree.pyd')
         or 'libcrypto-3' in dest
         or dest.startswith('_hashlib')
     )
@@ -82,6 +115,7 @@ def _drop_data(item):
         dest.endswith('.pyi')
         or dest.endswith('/py.typed')
         or dest == 'py.typed'
+        or '.dist-info/' in dest
         or dest.startswith('winrt/__pyinstaller/')
         or dest.startswith('_tcl_data/tzdata/')
         or dest.startswith('_tcl_data/msgs/')

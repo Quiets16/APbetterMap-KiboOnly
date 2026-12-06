@@ -9,7 +9,7 @@ ROUTE_VIDEO_TITLE = "《蓝色星原》闪光/异色奇波刷新扫图路线一�
 ROUTE_VIDEO_URL = "https://www.bilibili.com/video/BV1Db1rzeEpw/"
 
 # 与 render.METERS_PER_PIXEL 保持一致，避免模块循环导入。
-_METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
+_METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE}
 
 
 @dataclass(frozen=True)

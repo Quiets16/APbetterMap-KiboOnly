@@ -1,8 +1,5 @@
 """设置侧栏页面、悬浮小窗参数同步与全局快捷键绑定。"""
-import ctypes as c
-from ctypes import wintypes as w
 import logging
-import os
 from queue import Empty
 from pathlib import PureWindowsPath
 import sys
@@ -13,21 +10,19 @@ from tkinter import ttk
 from PIL import ImageTk
 
 from . import capture
-from .capture import (GameWindowPreference, ancestor, cloud_page, foreground, game_title_keyword,
-                      iconic, is_game_name, is_window_foreground, list_candidate_windows,
+from .capture import (GameWindowPreference, ancestor, cloud_page, game_title_keyword,
+                      iconic, is_game_name, list_candidate_windows,
                       web_browser, window_info)
 from .hotkey import (
     event_ctrl_alt_hotkey,
     event_hotkey,
     hotkey_hint,
     parse_ctrl_alt_hotkey,
-    uses_foreground_scope,
 )
-from .mapdata import FOG_STATE
 from .overlay import HANDLE_WIDTH, WARNING
 from .render import search_icon
 from .store import overlay_defaults
-from .theme import C, apply_window_chrome, dark_title, recolor
+from .theme import C, apply_window_chrome, dark_title
 from . import widgets
 from .widgets import DarkList, Pill, Row, ScrollFrame, ToggleSwitch
 
@@ -516,47 +511,6 @@ class SettingsPanelMixin:
             controls[key] = [], self.overlay_key_notice, bindings.get(key)
         return controls[key]
 
-    def _sync_foreground_hotkeys(self):
-        watcher = getattr(self, "fg_hotkey_watcher", None)
-        if watcher is None:
-            return
-        cfg = self.overlay.settings
-        for key, _label, required in HOTKEY_SPECS:
-            if required:
-                continue
-            combo = cfg.get(key, "")
-            if combo and uses_foreground_scope(combo):
-                watcher.set(key, combo)
-            else:
-                watcher.set(key, "")
-
-    def _is_own_window_foreground(self):
-        if sys.platform != "win32":
-            try:
-                return bool(self.root.focus_displayof())
-            except tk.TclError:
-                return False
-        fg = foreground()
-        if not fg:
-            return False
-        if self.overlay.hwnd and fg == self.overlay.hwnd:
-            return True
-        if hasattr(capture, "window_pid"):
-            try:
-                pid = w.DWORD()
-                capture.window_pid(fg, c.byref(pid))
-                return pid.value == os.getpid()
-            except OSError:
-                return False
-        return False
-
-    def _focus_is_text_input(self):
-        try:
-            focused = self.root.focus_get()
-        except (tk.TclError, KeyError):
-            return False
-        return isinstance(focused, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text))
-
     def add_hotkey_button(self, parent, key="hotkey", background=None):
         tag = "HotkeyCapture"
         if not getattr(self, "hotkey_tag_bound", False):
@@ -629,7 +583,6 @@ class SettingsPanelMixin:
     def apply_hotkey_combo(self, key, combo):
         cfg = self.overlay.settings
         buttons, notice, binding = self.hotkey_control(key)
-        watcher = getattr(self, "fg_hotkey_watcher", None)
         prev_btn = getattr(self, "hotkey_capture_button", None)
         if combo == "":
             self.hotkey_capture = None
@@ -642,8 +595,6 @@ class SettingsPanelMixin:
                 return
             if binding is not None:
                 binding.stop()
-            if watcher is not None:
-                watcher.set(key, "")
             label = "未设置"
             logging.info("已清空快捷键: key=%s", key)
         elif combo is None:
@@ -663,28 +614,18 @@ class SettingsPanelMixin:
             self.hotkey_capture_button = None
             self.overlay.capturing_hotkey = False
             conflict = any(other != key and cfg.get(other) == combo for other, _, _ in HOTKEY_SPECS)
-            fg_scoped = (key != "hotkey") and uses_foreground_scope(combo)
             if conflict:
                 if prev_btn is not None:
                     prev_btn.update_label(cfg.get(key) or "未设置")
                 notice.set("快捷键被占用")
                 logging.warning("快捷键冲突未生效: key=%s combo=%s", key, combo)
                 return
-            if fg_scoped:
-                if binding is not None:
-                    binding.stop()
-                if watcher is not None:
-                    watcher.set(key, combo)
-                logging.info("快捷键已绑定（前台作用域）: key=%s combo=%s", key, combo)
-            else:
-                if binding is not None and not binding.start(combo):
-                    if prev_btn is not None:
-                        prev_btn.update_label(cfg.get(key) or "未设置")
-                    notice.set("快捷键被占用")
-                    return
-                if watcher is not None:
-                    watcher.set(key, "")
-                logging.info("快捷键已绑定（全局热键）: key=%s combo=%s", key, combo)
+            if binding is not None and not binding.start(combo):
+                if prev_btn is not None:
+                    prev_btn.update_label(cfg.get(key) or "未设置")
+                notice.set("快捷键被占用")
+                return
+            logging.info("快捷键已绑定（全局热键）: key=%s combo=%s", key, combo)
             label = combo
         cfg[key] = combo
         for button in buttons:
@@ -741,18 +682,6 @@ class SettingsPanelMixin:
                     self.apply_hotkey_combo(self.hotkey_capture, self.overlay.settings.get(key, ""))
                 else:
                     self._dispatch_hotkey_action(key, now)
-
-        watcher = getattr(self, "fg_hotkey_watcher", None)
-        if watcher is not None:
-            game_hwnd = self.overlay_snapshot[0]
-            own_fg = self._is_own_window_foreground()
-            game_fg = bool(game_hwnd and is_window_foreground(game_hwnd))
-            fg_allowed = (
-                self.hotkey_capture is None
-                and (game_fg or (own_fg and not self._focus_is_text_input()))
-            )
-            for key in watcher.poll(allowed=fg_allowed):
-                self._dispatch_hotkey_action(key, now)
 
         if self.overlay.hwnd:
             is_min = bool(iconic(self.overlay.hwnd))

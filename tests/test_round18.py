@@ -65,7 +65,12 @@ class Round18Tests(unittest.TestCase):
             path.unlink()
 
     def test_03_corrupt_or_wrong_size_cache_rebuilds(self):
-        self.put("tiles/xysg/-16_-16.png", image_bytes())
+        from zipfile import ZIP_STORED, ZipFile
+        pack = self.root / "tiles" / "xysg.zip"
+        pack.parent.mkdir(parents=True, exist_ok=True)
+        with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
+            zf.writestr("-16_-16.png", image_bytes())
+        self.addCleanup(mapdata.clear_tiles)
         with patch.object(mapdata, "SIZE", 512):
             cache = self.root / "cache"
             mapdata.build_maps(self.root, regions=["xysg"])
@@ -107,25 +112,18 @@ class Round18Tests(unittest.TestCase):
         self.assertEqual([p.id for p in points["fls"].points], [POINT["id"]])
         track.assert_called_once()
 
-    def test_08_tile_miss_not_cached(self):
-        path = self.root / "tile.png"
-        self.assertIsNone(mapdata.read_tile(path))
-        path.write_bytes(b"wrong")
-        self.assertIsNone(mapdata.read_tile(path))
-        path.write_bytes(image_bytes())
-        self.assertEqual(mapdata.read_tile(path).shape, (256, 256, 3))
-
-    def test_09_native_tile_is_regenerated(self):
-        path = self.put("native/village.webp", image_bytes(kind="WEBP"))
-        mtime = path.stat().st_mtime_ns
-        with patch.dict(mapdata.NATIVE, {"xll": (path.name, 256, 4096)}):
-            for data in (b"broken", image_bytes((128, 128))):
-                tile = self.put("tiles/xll/0_0.png", data)
-                os.utime(tile, ns=(mtime, mtime))
-                self.put("cache/xll.json", b"stamp")
-                mapdata.ensure_native_tiles(self.root)
-                self.assertEqual(mapdata.read_tile(tile).shape, (256, 256, 3))
-                self.assertFalse((self.root / "cache/xll.json").exists())
+    def test_08_packed_tile_miss_not_cached(self):
+        from zipfile import ZIP_STORED, ZipFile
+        pack = self.root / "tiles.zip"
+        self.addCleanup(mapdata.clear_tiles)
+        self.assertIsNone(mapdata.read_packed_tile(pack, 0, 0))
+        with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
+            zf.writestr("0_0.png", b"wrong")
+        self.assertIsNone(mapdata.read_packed_tile(pack, 0, 0))
+        with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
+            zf.writestr("0_0.png", image_bytes())
+        mapdata.clear_tiles()
+        self.assertEqual(mapdata.read_packed_tile(pack, 0, 0).shape, (256, 256, 3))
 
     def test_10_truncated_pin_uses_fallback(self):
         with patch.object(render, "ICONS", self.root):

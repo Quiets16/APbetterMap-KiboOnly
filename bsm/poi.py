@@ -9,9 +9,9 @@ import logging
 import re
 import zlib
 
-from .mapdata import NATIVE, ROOT, SIZE
+from .mapdata import ROOT, SIZE
 
-FILES = {"xysg": "tc-100000.js", "fls": "tc-101000.js", "xll": "tc-200000.js"}
+FILES = {"xysg": "tc-100000.js", "fls": "tc-101000.js"}
 SLIM_FILES = {region: f"{region}.json" for region in FILES}
 ICONS = ROOT / "maps" / "poi" / "icons"
 
@@ -139,8 +139,6 @@ class POIIndex:
         if slim_path.is_file():
             return cls(_load_slim(slim_path))
         payload = decode(poi_dir / FILES[region])
-        # 瓦片区域：8192 画布，y = 8192 - lat；整图区域：先按自身边长翻转，再平移到画布中央。
-        _, height, offset = NATIVE.get(region, (None, SIZE, 0))
         points = []
         for p in point_entries(payload):
             if isinstance(p, dict) and p.get("markerType") == "spawner":
@@ -153,8 +151,8 @@ class POIIndex:
             if not keep_point(label, category):
                 continue
             points.append(Point(str(p["id"]), label,
-                                category, p["map"]["lng"] + offset,
-                                height - p["map"]["lat"] + offset))
+                                category, p["map"]["lng"],
+                                SIZE - p["map"]["lat"]))
         return cls(points)
 
     def visible(self, center, zoom, width, height, selected=None, sweep_mask=None, mask_scale=4):

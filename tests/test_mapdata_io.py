@@ -17,34 +17,45 @@ class MapImageIOTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.root = Path(directory) / "蓝原 地图" / "maps"
-        self.tile = self.root / "tiles" / "xysg" / "0_0.png"
-        self.tile.parent.mkdir(parents=True)
+        (self.root / "tiles").mkdir(parents=True)
+
+    def _write_pack(self, region, tiles):
+        pack = self.root / "tiles" / f"{region}.zip"
+        with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
+            for name, img in tiles.items():
+                if isinstance(img, bytes):
+                    zf.writestr(name, img)
+                else:
+                    ok, enc = cv2.imencode(".png" if name.endswith(".png") else ".webp", img)
+                    self.assertTrue(ok)
+                    zf.writestr(name, enc.tobytes())
+        return pack
 
     def test_unicode_map_roundtrip(self):
         expected = np.full((256, 256, 3), (23, 71, 113), np.uint8)
-        imwrite_any(self.tile, expected)
-        native = self.root / "native" / "village.webp"
-        native.parent.mkdir()
-        imwrite_any(native, expected)
-        with patch.dict(mapdata.NATIVE, {"xll": (native.name, 256, 4096)}):
-            for _ in range(2):
-                self.assertEqual(mapdata.build_maps(self.root), ["xysg", "xll"])
-                for region in ("xysg", "xll"):
-                    data = mapdata.MapData(region, self.root / "cache")
-                    patch_arr = data.display[2][2048:2176, 2048:2176]
-                    np.testing.assert_allclose(patch_arr[8:-8, 8:-8], expected[::2, ::2][8:-8, 8:-8], atol=2)
-                    self.assertLess(np.abs(patch_arr.astype(int) - expected[::2, ::2].astype(int)).mean(), 2.0)
-                    np.testing.assert_array_equal(data.original_crop(4096, 4096, 4352, 4352), expected)
+        self._write_pack("xysg", {"0_0.png": expected})
+        self._write_pack("fls", {"0_0.png": expected})
+        self.addCleanup(mapdata.clear_tiles)
+        for _ in range(2):
+            self.assertEqual(mapdata.build_maps(self.root), ["xysg", "fls"])
+            for region in ("xysg", "fls"):
+                data = mapdata.MapData(region, self.root / "cache")
+                patch_arr = data.display[2][2048:2176, 2048:2176]
+                np.testing.assert_allclose(patch_arr[8:-8, 8:-8], expected[::2, ::2][8:-8, 8:-8], atol=2)
+                self.assertLess(np.abs(patch_arr.astype(int) - expected[::2, ::2].astype(int)).mean(), 2.0)
+                np.testing.assert_array_equal(data.original_crop(4096, 4096, 4352, 4352), expected)
 
     def test_worker_explains_decode_and_cache_failures(self):
         for blocked_cache in (False, True):
             with self.subTest(blocked_cache=blocked_cache):
                 if blocked_cache:
-                    imwrite_any(self.tile, np.zeros((256, 256, 3), np.uint8))
-                    (self.root / "cache").rmdir()
-                    (self.root / "cache").touch()
+                    self._write_pack("xysg", {"0_0.png": np.zeros((256, 256, 3), np.uint8)})
+                    cache_dir = self.root / "cache"
+                    if cache_dir.is_dir():
+                        shutil.rmtree(cache_dir)
+                    cache_dir.touch()
                 else:
-                    self.tile.write_bytes(b"corrupt image")
+                    self._write_pack("xysg", {"0_0.png": b"corrupt image"})
                 worker = app.LiveWorker(5, "xysg")
                 def stop_waiting(_):
                     worker.stop.set()
@@ -72,7 +83,6 @@ class MapImageIOTests(unittest.TestCase):
             self.assertTrue(ok)
             with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
                 zf.writestr("0_0.webp", webp_bytes.tobytes())
-        shutil.rmtree(self.root / "tiles" / "xysg")
         self.addCleanup(mapdata.clear_tiles)
 
         self.assertEqual(mapdata.build_maps(self.root, regions=("xysg", "fls")), ["xysg", "fls"])
@@ -103,7 +113,7 @@ class MapImageIOTests(unittest.TestCase):
         import threading
 
         rng = np.random.default_rng(7)
-        for region in ("xysg", "fls", "xll"):
+        for region in ("xysg", "fls"):
             pack = self.root / "tiles" / f"{region}.zip"
             with ZipFile(pack, "w", compression=ZIP_STORED) as zf:
                 for idx in range(4):
@@ -111,7 +121,6 @@ class MapImageIOTests(unittest.TestCase):
                     ok, webp_bytes = cv2.imencode(".webp", tex, [int(cv2.IMWRITE_WEBP_QUALITY), 90])
                     self.assertTrue(ok)
                     zf.writestr(f"0_{idx}.webp", webp_bytes.tobytes())
-        shutil.rmtree(self.root / "tiles" / "xysg")
         self.addCleanup(mapdata.clear_tiles)
 
         # 并发 clear_tiles() 不得关闭 build_maps / read_packed_tile 使用中的 ZipFile
@@ -128,8 +137,8 @@ class MapImageIOTests(unittest.TestCase):
         thread = threading.Thread(target=hammer_clear, daemon=True)
         thread.start()
         try:
-            built = mapdata.build_maps(self.root, regions=("xysg", "fls", "xll"))
-            self.assertEqual(built, ["xysg", "fls", "xll"])
+            built = mapdata.build_maps(self.root, regions=("xysg", "fls"))
+            self.assertEqual(built, ["xysg", "fls"])
             data_xysg = mapdata.MapData("xysg", self.root / "cache", preload_d2=False)
             for idx in range(4):
                 self.assertIsNotNone(data_xysg.read_raw_tile(0, idx))
@@ -150,7 +159,6 @@ class MapImageIOTests(unittest.TestCase):
         self.assertTrue(stamp.is_file())
 
     def test_corrupt_zip_pack_raises_oserror(self):
-        shutil.rmtree(self.root / "tiles" / "xysg")
         (self.root / "tiles" / "xysg.zip").write_bytes(b"not-a-zip")
         with self.assertRaises(OSError):
             mapdata.build_maps(self.root, regions=("xysg",))

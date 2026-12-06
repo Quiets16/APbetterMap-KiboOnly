@@ -234,8 +234,8 @@ class UISmokeTests(unittest.TestCase):
                              [(str(widget), widget.winfo_reqwidth()) for widget in toolbar])
 
         # 自动跨区域识别（无需手动下拉/按钮切换）
-        self.emit(("frame", (w.generation, Fix("xll", 4000, 4000, 1.7, .8, .2), "已定位", 4, 5, 0)))
-        self.assertEqual(w.region, "xll")
+        self.emit(("frame", (w.generation, Fix("fls", 4000, 4000, 1.7, .8, .2), "已定位", 4, 5, 0)))
+        self.assertEqual(w.region, "fls")
         self.press(w.sidebar_button)
         self.assertFalse(w.sidebar.winfo_manager())
         self.press(w.sidebar_button)
@@ -253,7 +253,7 @@ class UISmokeTests(unittest.TestCase):
         w.set_region("xysg")
         w.center = (1000.0, 1000.0)
         self.press(w.follow_button)
-        self.assertEqual(w.region, "xll")
+        self.assertEqual(w.region, "fls")
         self.assertAlmostEqual(w.center[0], 4000.0, delta=2.0)
         self.assertAlmostEqual(w.center[1], 4000.0, delta=2.0)
         self.assertTrue(w.follow)
@@ -963,7 +963,7 @@ class UISmokeTests(unittest.TestCase):
         self.emit(("star_bond_state", False))
         self.assertFalse(w.star_bond_active)
 
-        # 9) 拖拽与缩放不允许越过当前地图图层边界（含普通全图与夏露露村局部图层）
+        # 9) 拖拽与缩放不允许越过当前地图图层边界（含普通全图与局部有效图层边界）
         w.set_region(REGION, remember_zoom=False)
         w.fix = None
         w.preview_zoom = 0.5
@@ -990,17 +990,17 @@ class UISmokeTests(unittest.TestCase):
         z_after = w.view_zoom()
         self.assertGreaterEqual(w.center[0] - cw / (2.0 * z_after), -1e-6)
         self.assertLessEqual(w.center[0] + cw / (2.0 * z_after), mapdata.SIZE + 1e-6)
-        # 切换至夏露露村（有效图层仅 [3072, 5120]）同样被准确钳位到真实图层边缘
-        w.set_region("xll", remember_zoom=False)
-        w.preview_zoom = 1.0
-        w.press(SimpleNamespace(x=200, y=200))
-        w.drag(SimpleNamespace(x=5000, y=5000))
-        self.assertAlmostEqual(w.center[0], 3072.0 + cw / 2.0, places=4)
-        self.assertAlmostEqual(w.center[1], 3072.0 + ch / 2.0, places=4)
-        w.drag(SimpleNamespace(x=-5000, y=-5000))
-        self.assertAlmostEqual(w.center[0], 5120.0 - cw / 2.0, places=4)
-        self.assertAlmostEqual(w.center[1], 5120.0 - ch / 2.0, places=4)
-        w.release(SimpleNamespace(x=-5000, y=-5000))
+        # 局部有效图层边界（模拟有效区域 [3072, 5120]）同样被准确钳位到真实图层边缘
+        with patch.object(w, "_layer_bounds", return_value=(3072.0, 3072.0, 5120.0, 5120.0)):
+            w.preview_zoom = 1.0
+            w.press(SimpleNamespace(x=200, y=200))
+            w.drag(SimpleNamespace(x=5000, y=5000))
+            self.assertAlmostEqual(w.center[0], 3072.0 + cw / 2.0, places=4)
+            self.assertAlmostEqual(w.center[1], 3072.0 + ch / 2.0, places=4)
+            w.drag(SimpleNamespace(x=-5000, y=-5000))
+            self.assertAlmostEqual(w.center[0], 5120.0 - cw / 2.0, places=4)
+            self.assertAlmostEqual(w.center[1], 5120.0 - ch / 2.0, places=4)
+            w.release(SimpleNamespace(x=-5000, y=-5000))
 
     def test_update_reminder_and_feedback_dialog_smoke(self):
         from bsm.updater import ReleaseInfo

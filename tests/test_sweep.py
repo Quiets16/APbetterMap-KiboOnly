@@ -75,7 +75,7 @@ class SweepDayTests(unittest.TestCase):
 
 class SweepRecordingTests(unittest.TestCase):
     def test_radius_pixels_match_hundred_meters(self):
-        for region in ("xysg", "fls", "xll"):
+        for region in ("xysg", "fls"):
             self.assertAlmostEqual(radius_px(region), SWEEP_RADIUS_METERS / METERS_PER_PIXEL[region])
 
     def test_scan_mode_cooldown_and_manual_trigger(self):

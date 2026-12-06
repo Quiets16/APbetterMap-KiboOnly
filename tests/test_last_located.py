@@ -180,17 +180,6 @@ class LastLocatedMarkerAndZoomTests(unittest.TestCase):
         w.toggle_follow()
         self.assertFalse(w.follow)
 
-        # 夏露露村按 REGION_ZOOM_FACTOR=2.0 同比放大
-        w.last_located_fix = ("xll", 4000.0, 4000.0)
-        w.set_region("xll", remember_zoom=False)
-        w.preview_zoom = 0.25
-        w.center = (3600.0, 3600.0)
-        w.follow = False
-        w.toggle_follow()
-        self.assertGreaterEqual(w.view_zoom(), w.LOCATE_MIN_ZOOM * 2.0)
-        self.assertAlmostEqual(w.center[0], 4000.0, delta=2.0)
-        self.assertAlmostEqual(w.center[1], 4000.0, delta=2.0)
-
     def test_click_and_hover_yellow_dot_zooms_in(self):
         w = self.win
         self._emit_frame(Fix("xysg", 2600.0, 3100.0, 1.7, 0.85, 0.25), "已定位", heading=0)

@@ -83,13 +83,18 @@ class FileLockAndStorageTests(unittest.TestCase):
             self.assertIn("存档已从备份恢复", recovered.notice)
 
     def test_mapdata_build_maps_uses_existing_cache_when_stamp_locked(self):
+        from zipfile import ZipFile
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            tiles = root / "tiles" / "xysg"
+            tiles = root / "tiles"
             cache = root / "cache"
             tiles.mkdir(parents=True)
             cache.mkdir(parents=True)
-            cv2.imwrite(str(tiles / "0_0.png"), np.full((256, 256, 3), 120, dtype=np.uint8))
+            ok, encoded = cv2.imencode(".png", np.full((256, 256, 3), 120, dtype=np.uint8))
+            self.assertTrue(ok)
+            with ZipFile(tiles / "xysg.zip", "w") as zf:
+                zf.writestr("0_0.png", encoded.tobytes())
             for factor in mapdata.LEVELS:
                 img_p, mask_p = mapdata.cache_paths(cache, "xysg", factor)
                 img_p.write_bytes(b"cached-img")
@@ -232,20 +237,20 @@ class CaptureAndManualWindowTests(unittest.TestCase):
             # DPI change invalidates cached circle and triggers fresh calibration
             cal.assert_called_once_with(0, 0, 1920, 1080, "1920x1080", recover=False)
 
-    def test_mapdata_read_build_tile_retries_transient_oserror(self):
-        img = np.full((256, 256, 3), 100, dtype=np.uint8)
+    def test_mapdata_read_stamp_retries_transient_oserror(self):
         calls = 0
 
-        def flaky(_path):
+        def flaky():
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise PermissionError("antivirus lock")
-            return img
+            return b"stamp-ok"
 
-        with patch.object(mapdata, "read_image", side_effect=flaky):
-            out = mapdata.read_build_tile(Path("0_0.png"))
-        self.assertIsNotNone(out)
+        fake_path = Mock()
+        fake_path.read_bytes.side_effect = flaky
+        out = mapdata._read_stamp(fake_path, sleep=lambda _s: None)
+        self.assertEqual(out, b"stamp-ok")
         self.assertEqual(calls, 2)
 
 

@@ -47,16 +47,15 @@ class RegionZoomTests(unittest.TestCase):
 
                 arrive("xysg")
                 self.assertAlmostEqual(win.zoom, 0.6)
-                arrive("xll")  # 第一次进村：默认放大
-                self.assertAlmostEqual(win.zoom, 1.2)
-                self.assertAlmostEqual(win.overlay.settings["zoom"], 1.0)
-                win.zoom, win.overlay.settings["zoom"] = 1.5, 0.8  # 在村里手动调整
-                arrive("fls")  # 回到野外：不受村子缩放影响
-                self.assertAlmostEqual(win.zoom, 0.6)
-                self.assertAlmostEqual(win.overlay.settings["zoom"], 0.5)
-                arrive("xll")  # 再进村：沿用刚才手动调的值
+                win.zoom, win.overlay.settings["zoom"] = 1.5, 0.8  # 在新芽山谷手动调整
+                arrive("fls")  # 切去弗利斯城邦：按区域各自保存
+                win.zoom, win.overlay.settings["zoom"] = 0.9, 0.45
+                arrive("xysg")  # 回到新芽山谷：恢复先前手动调的值
                 self.assertAlmostEqual(win.zoom, 1.5)
                 self.assertAlmostEqual(win.overlay.settings["zoom"], 0.8)
+                arrive("fls")
+                self.assertAlmostEqual(win.zoom, 0.9)
+                self.assertAlmostEqual(win.overlay.settings["zoom"], 0.45)
                 win.worker.stop.set()
             finally:
                 root.destroy()

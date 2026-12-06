@@ -35,7 +35,6 @@ class BuiltinRouteDataTests(unittest.TestCase):
         self.assertEqual(len(BUILTIN_PRESETS), 5)
         self.assertEqual(len(presets_for_region("xysg")), 3)
         self.assertEqual(len(presets_for_region("fls")), 2)
-        self.assertEqual(len(presets_for_region("xll")), 0)
 
         total_segments = sum(len(p.segments) for p in BUILTIN_PRESETS)
         self.assertEqual(total_segments, 40)
@@ -76,7 +75,7 @@ class RoutePersistenceTests(unittest.TestCase):
         self.assertEqual(cleaned, {
             "visible": False,
             "show_optional": True,
-            "selected": {"xysg": "xysg_butterfly", "xll": ""},
+            "selected": {"xysg": "xysg_butterfly"},
             "hidden": ["xysg_simple_1"],
         })
 

@@ -140,14 +140,18 @@ class StoreTests(unittest.TestCase):
 
 
 class ConfigRegionTests(unittest.TestCase):
-    def test_saved_village_region_survives_reload(self):
+    def test_saved_region_and_retired_xll_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             with mock.patch.object(config, "PATH", path):
-                config.save({**config.load(), "region": "xll"})
-                self.assertEqual(config.load()["region"], "xll")
-                path.write_text(json.dumps({"region": "nowhere"}), encoding="utf-8")
-                self.assertEqual(config.load()["region"], "auto")
+                config.save({**config.load(), "region": "fls", "last_region": "fls"})
+                self.assertEqual(config.load()["region"], "fls")
+                self.assertEqual(config.load()["last_region"], "fls")
+                # 旧配置若保存了已移除的 xll，安全回落到 auto / xysg
+                path.write_text(json.dumps({"region": "xll", "last_region": "xll"}), encoding="utf-8")
+                loaded = config.load()
+                self.assertEqual(loaded["region"], "auto")
+                self.assertEqual(loaded["last_region"], "xysg")
 
 
 if __name__ == "__main__":

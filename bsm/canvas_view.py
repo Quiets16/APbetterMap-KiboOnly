@@ -4,7 +4,7 @@ from time import perf_counter
 
 from PIL import ImageTk
 
-from .mapdata import FOG_STATE, NATIVE, REGIONS, SIZE
+from .mapdata import FOG_STATE, REGIONS, SIZE
 from .overlay import HANDLE_WIDTH, WARNING
 from .render import player_marker, scale_metrics, screen_point, viewport_image
 from .routes import active_segments
@@ -55,9 +55,6 @@ class CanvasViewMixin:
             bh, bw = bgr.shape[:2]
             if bw > 0 and bh > 0:
                 return float(ox * 8), float(oy * 8), float((ox + bw) * 8), float((oy + bh) * 8)
-        if self.region in NATIVE:
-            _, size, offset = NATIVE[self.region]
-            return float(offset), float(offset), float(offset + size), float(offset + size)
         return 0.0, 0.0, float(SIZE), float(SIZE)
 
     @staticmethod

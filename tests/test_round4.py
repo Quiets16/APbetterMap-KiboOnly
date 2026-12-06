@@ -8,7 +8,7 @@ import numpy as np
 
 from bsm.heading import estimate_heading
 from bsm.locator import CENTER, Fix, Matcher, Tracker
-from bsm.mapdata import NATIVE, ROOT, SIZE, MapData, read_image
+from bsm.mapdata import ROOT, SIZE, MapData, read_image
 from bsm.poi import (FILES, IGNORED_TELEPORT_NAMES, SWEEP_CATEGORIES,
                      TELEPORT_CATEGORIES, POIIndex, Point, decode, direction,
                      keep_point)
@@ -35,9 +35,8 @@ class PointTests(unittest.TestCase):
                     if keep_point(p.get("displayName") or p.get("categoryLabel"), p.get("categoryLabel"))
                 )
                 point = next(p for p in index.points if p.id == row["id"])
-                _, height, offset = NATIVE.get(region, (None, SIZE, 0))
                 self.assertEqual((point.x, point.y),
-                                 (row["map"]["lng"] + offset, height - row["map"]["lat"] + offset))
+                                 (row["map"]["lng"], SIZE - row["map"]["lat"]))
                 self.assertTrue(set(index.categories) <= SWEEP_CATEGORIES)
                 self.assertNotIn("宝箱", index.categories)
                 self.assertIn("传送设施", index.categories)
@@ -46,7 +45,7 @@ class PointTests(unittest.TestCase):
                     for p in index.points
                 ))
                 self.assertTrue(any(p.category in TELEPORT_CATEGORIES for p in index.points))
-                self.assertGreaterEqual(len(index.points), 2 if region in NATIVE else 600)
+                self.assertGreaterEqual(len(index.points), 600)
 
     def test_direction_and_visible_thins_preserving_selection(self):
         self.assertEqual(direction(0, 0), "当前位置")

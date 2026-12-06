@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 
 from PIL import Image
 
-from bsm.mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
+from bsm.mapdata import REGIONS, ROOT, TILE_REGIONS
 from bsm.poi import FILES, decode_text, point_entries, valid_point
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
@@ -32,8 +32,6 @@ def _tiles(root, region):
 
 
 def _pois(root):
-    for name, *_ in NATIVE.values():
-        yield root / "native" / name, f"{POI_BASE}/native/{name}"
     for name in FILES.values():
         yield root / "poi" / name, f"{POI_BASE}/data/cn-3217420/{name}"
     for name in (*(f"{icon}.png" for icon in ICONS), "boss.svg"):
@@ -55,10 +53,7 @@ def _valid(path, data):
         if path.suffix == ".svg":
             return ElementTree.fromstring(data).tag == "{http://www.w3.org/2000/svg}svg"
         with Image.open(BytesIO(data)) as image:
-            if path.suffix == ".webp":
-                size = next((size for name, size, _ in NATIVE.values() if path.name == name), 0)
-                correct = image.format == "WEBP" and image.size == (size, size)
-            elif path.parent.name == "icons":
+            if path.parent.name == "icons":
                 correct = image.format == "PNG" and max(image.size) == 81
             else:
                 correct = image.format == "PNG" and image.size == (256, 256)

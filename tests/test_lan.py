@@ -72,12 +72,15 @@ class LanTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
 
+        tile_bgr = np.full((256, 256, 3), (50, 100, 200), dtype=np.uint8)
+
         class FakeMap:
-            tiles = root
             display = {2: np.full((256, 256, 3), 120, dtype=np.uint8)}
             levels = {2: (display[2], np.ones((256, 256), dtype=np.uint8), 0, 0)}
 
-        Image.new("RGB", (256, 256), (200, 100, 50)).save(root / "-16_-16.png")
+            def read_raw_tile(self, tx, ty):
+                return tile_bgr if (tx, ty) == (-16, -16) else None
+
         maps = {"xysg": FakeMap()}
         self.server = LanServer(lambda: maps, root / "lan.json")
         self.server.publish_state(dict(region="xysg", fix=True, x=25, y=50, trail=[(20, 49)]))
