@@ -461,5 +461,130 @@ class UpdaterTests(unittest.TestCase):
                 self.assertFalse((root / "updates_bad" / "APbetterMap-KiboOnly-v2.0-win64.zip.part.meta").exists())
 
 
+class UpdateAutoPopupTests(unittest.TestCase):
+    def setUp(self):
+        import queue
+        import tkinter as tk
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import bsm.ui as ui
+        from bsm.store import UserStore
+
+        try:
+            self.root = tk.Tk()
+            self.root.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk unavailable: {err}")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self._cleanup_tk)
+
+        class _Worker:
+            def __init__(self):
+                self.events = queue.SimpleQueue()
+                self.stop = Event()
+
+            def drain(self):
+                return iter(())
+
+        class _NoHotkey:
+            events = queue.SimpleQueue()
+
+            def start(self, _):
+                pass
+
+        store_path = Path(self.tmp.name) / "user.json"
+        with patch.object(ui, "UserStore", lambda: UserStore(store_path)):
+            self.win = ui.MapWindow(
+                self.root,
+                {"region": "auto", "zoom": 1.0, "geometry": "980x760+0+0", "hz": 5},
+                _Worker(),
+                lambda *a, **k: Mock(),
+                _NoHotkey(),
+            )
+        self.SimpleNamespace = SimpleNamespace
+
+    def _cleanup_tk(self):
+        import tkinter as tk
+        try:
+            self.win.worker.stop.set()
+            self.win.cancel_timers(self.SimpleNamespace(widget=self.root))
+            self.win._close_update_dialog()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _release(tag="v9.9"):
+        return updater.ReleaseInfo(
+            tag=tag, version=tag.lstrip("v"), name=f"{tag} 测试版",
+            body="- 新功能测试", html_url="https://example.com/release",
+            asset_name=f"APbetterMap-KiboOnly-{tag}-win64.zip",
+            download_url=f"https://example.com/{tag}.zip", asset_size=10_000_000,
+        )
+
+    def test_auto_check_opens_popup_once_and_respects_ignored_version(self):
+        w = self.win
+        rel = self._release("v9.9")
+
+        # 1) 启动自动检查发现新版本：展开态下直接弹窗并展示状态栏提示
+        w._update_events.put(("check_ok", False, rel))
+        w.poll_update_events()
+        self.assertIsNotNone(w.update_dialog)
+        self.assertTrue(w.update_dialog.winfo_exists())
+        self.assertEqual(w.update_badge_btn.winfo_manager(), "pack")
+
+        # 2) 用户关闭弹窗后，当次会话再次自动检查到同一版本不重复打扰
+        w._close_update_dialog()
+        self.assertIsNone(w.update_dialog)
+        w._update_events.put(("check_ok", False, rel))
+        w.poll_update_events()
+        self.assertIsNone(w.update_dialog)
+
+        # 3) 忽略该版本后，即使重置会话标记自动检查也不再弹窗或展示角标，但手动检查仍可弹出
+        w._ignore_current_release()
+        w._auto_prompted_version = None
+        w._update_events.put(("check_ok", False, rel))
+        w.poll_update_events()
+        self.assertIsNone(w.update_dialog)
+        self.assertFalse(w.update_badge_btn.winfo_manager())
+
+        w._update_events.put(("check_ok", True, rel))
+        w.poll_update_events()
+        self.assertIsNotNone(w.update_dialog)
+        self.assertTrue(w.update_dialog.winfo_exists())
+        w._close_update_dialog()
+
+        # 4) 当前已是最新版时不弹窗
+        same = self._release(f"v{updater.VERSION}")
+        w._update_events.put(("check_ok", False, same))
+        w.poll_update_events()
+        self.assertIsNone(w.update_dialog)
+
+    def test_auto_check_defers_popup_in_compact_mode_until_expanded(self):
+        from unittest.mock import patch
+        from bsm import overlay
+
+        w = self.win
+        rel = self._release("v9.9")
+        with patch.object(overlay.capture, "window_client", return_value=None):
+            w.enter_compact()
+        self.assertEqual(w.mode, "compact")
+
+        w._update_events.put(("check_ok", False, rel))
+        w.poll_update_events()
+        self.assertIsNone(w.update_dialog)
+        self.assertEqual(w._pending_update_popup, "v9.9")
+
+        # 切回展开主窗口时自动弹出更新提示框
+        w.enter_expanded()
+        self.assertIsNotNone(w.update_dialog)
+        self.assertTrue(w.update_dialog.winfo_exists())
+        self.assertIsNone(w._pending_update_popup)
+
+
 if __name__ == "__main__":
     unittest.main()

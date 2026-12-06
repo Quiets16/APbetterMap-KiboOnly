@@ -558,7 +558,7 @@ class UISmokeTests(unittest.TestCase):
 
         # 顶栏「?」使用说明与刷新机制弹窗 + 作者主页与仓库链接跳转
         self.assertEqual(w.root.title(), f"蓝原更好的地图 · 一网打尽 v{help_dialog.VERSION}")
-        self.assertEqual(help_dialog.VERSION, "1.3.2")
+        self.assertEqual(help_dialog.VERSION, "1.4")
         # 扫图已扫过范围高亮显示开关（默认关闭，扫图栏与设置页双向同步）
         self.assertFalse(w.sweep.highlight_mask)
         self.press(w.sweep_highlight_pill)

@@ -58,6 +58,8 @@ class UpdateMixin:
         self._update_cancel = Event()
         self._latest_release = None
         self._downloaded_zip = None
+        self._auto_prompted_version = None
+        self._pending_update_popup = None
         self.update_dialog = None
         self.update_check_timer = None
         self._update_status_text = tk.StringVar(value=f"当前版本 v{VERSION}")
@@ -119,9 +121,19 @@ class UpdateMixin:
                     if manual or ignored != release.tag:
                         self._show_update_pill(release.tag)
                     if manual:
+                        self._pending_update_popup = None
+                        self._auto_prompted_version = release.tag
                         self.open_update_dialog()
+                    elif ignored != release.tag and getattr(self, "_auto_prompted_version", None) != release.tag:
+                        if self.mode == "expanded" and not getattr(self.overlay, "minimized", False):
+                            self._pending_update_popup = None
+                            self._auto_prompted_version = release.tag
+                            self.open_update_dialog()
+                        else:
+                            self._pending_update_popup = release.tag
                 else:
                     self._update_status_text.set(f"已是最新版 v{VERSION}")
+                    self._pending_update_popup = None
                     self._hide_update_pill()
                     if manual:
                         self.status.set(f"当前已是最新版本 v{VERSION}")
@@ -181,6 +193,8 @@ class UpdateMixin:
                 win = getattr(self, "update_dialog", None)
                 if win is not None and win.winfo_exists():
                     self._upd_dl_status.set(latest_status)
+        if getattr(self, "_pending_update_popup", None):
+            self._flush_pending_update_popup()
 
     def _show_update_pill(self, tag):
         pill = getattr(self, "update_badge_btn", None)
@@ -213,6 +227,20 @@ class UpdateMixin:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _flush_pending_update_popup(self):
+        """小窗或最小化期间检测到新版本时暂缓弹出，恢复展开主窗口后自动弹出一次。"""
+        tag = getattr(self, "_pending_update_popup", None)
+        if not tag or self.mode != "expanded" or getattr(self.overlay, "minimized", False):
+            return
+        release = getattr(self, "_latest_release", None)
+        self._pending_update_popup = None
+        if release is None or release.tag != tag:
+            return
+        if self._ignored_update_version() == tag or getattr(self, "_auto_prompted_version", None) == tag:
+            return
+        self._auto_prompted_version = tag
+        self.open_update_dialog()
+
     def open_update_dialog(self):
         release = getattr(self, "_latest_release", None)
         if release is None:
@@ -220,23 +248,44 @@ class UpdateMixin:
             return
         existing = getattr(self, "update_dialog", None)
         if existing is not None and existing.winfo_exists():
-            existing.deiconify()
-            existing.lift()
-            existing.focus_force()
+            try:
+                if self.root.state() != "withdrawn":
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+            except tk.TclError:
+                pass
             return
 
         win = self.update_dialog = tk.Toplevel(self.root)
         win.title(f"发现新版本 {release.tag}")
         win.configure(bg=C.PANEL)
         win.transient(self.root)
+        bounds = self.overlay.screen_bounds(work_area=True) if hasattr(self, "overlay") else None
+        if bounds is not None:
+            wx, wy, sw, sh = bounds
+        else:
+            wx, wy = 0, 0
+            try:
+                sw = max(640, self.root.winfo_screenwidth())
+                sh = max(520, self.root.winfo_screenheight())
+            except tk.TclError:
+                sw, sh = 1920, 1080
+        dw = min(round(560 * widgets.SCALE), max(360, sw - 60))
+        dh = min(round(460 * widgets.SCALE), max(320, sh - 80))
+        px = wx + max(0, (sw - dw) // 2)
+        py = wy + max(0, (sh - dh) // 2)
         try:
-            sw = max(640, self.root.winfo_screenwidth())
-            sh = max(520, self.root.winfo_screenheight())
+            if self.root.state() not in ("withdrawn", "iconic"):
+                self.root.update_idletasks()
+                rw, rh = self.root.winfo_width(), self.root.winfo_height()
+                if rw > 100 and rh > 100:
+                    rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+                    px = max(wx + 12, min(wx + sw - dw - 12, rx + (rw - dw) // 2))
+                    py = max(wy + 12, min(wy + sh - dh - 24, ry + (rh - dh) // 2))
         except tk.TclError:
-            sw, sh = 1920, 1080
-        dw = min(round(560 * widgets.SCALE), sw - 60)
-        dh = min(round(460 * widgets.SCALE), sh - 80)
-        win.geometry(f"{dw}x{dh}")
+            pass
+        win.geometry(f"{dw}x{dh}+{px}+{py}")
         win.minsize(min(round(480 * widgets.SCALE), dw), min(round(360 * widgets.SCALE), dh))
         if self.overlay.settings.get("expanded_topmost", True):
             win.wm_attributes("-topmost", True)
@@ -488,5 +537,6 @@ class UpdateMixin:
             upd["ignored_version"] = release.tag
             self.schedule_save()
             logging.info("用户忽略版本更新提醒: %s", release.tag)
+        self._pending_update_popup = None
         self._hide_update_pill()
         self._close_update_dialog()
