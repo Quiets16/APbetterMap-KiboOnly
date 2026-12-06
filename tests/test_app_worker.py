@@ -444,6 +444,26 @@ class WorkerTests(unittest.TestCase):
         view.release(Mock(x=10, y=10))
         self.assertFalse(view.dragged)
 
+    def test_capture_frame_tick_reuses_client_and_foreground_snapshot(self):
+        fake_screen = Mock()
+        fake_screen.grab.return_value = np.zeros((100, 300, 4), dtype=np.uint8)
+        cap = cap_mod.Capture()
+        cap.hwnd = 100
+        cap.screen = fake_screen
+        with (patch.object(cap_mod, "window_client", return_value=(0, 0, 1920, 1080)) as wc,
+              patch.object(cap_mod, "is_window_foreground", return_value=True) as fg):
+            with cap.frame_tick():
+                cap._tick_state = (100, (0, 0, 1920, 1080), True)
+                self.assertIsNotNone(cap.grab_mount_roi()[0])
+                self.assertIsNotNone(cap.grab_star_bond_br_roi()[0])
+                self.assertIsNotNone(cap.grab_catch_panel())
+            self.assertEqual(wc.call_count, 0)
+            self.assertEqual(fg.call_count, 0)
+            # 退出 frame_tick 后应恢复实时查询
+            self.assertIsNotNone(cap.grab_mount_roi()[0])
+            self.assertEqual(wc.call_count, 1)
+            self.assertEqual(fg.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

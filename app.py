@@ -271,7 +271,7 @@ class LiveWorker:
     def load_maps(self):
         """逐个区域准备地图：先上次所在的区域，准备好一个就立刻显示，不必等三张都好。"""
         _ensure_runtime_imports()
-        from bsm.mapdata import REGIONS, cache_paths
+        from bsm.mapdata import LEVELS, REGIONS, cache_paths
         first = self.region or getattr(self, "prefer", None)
         order = sorted(REGIONS, key=lambda region: region != first)
         cache = ROOT / "maps" / "cache"
@@ -280,7 +280,7 @@ class LiveWorker:
         for i, region in enumerate(order, 1):
             name = REGIONS[region]
             try:
-                cold = not all(path.is_file() for path in cache_paths(cache, region, 2))
+                cold = not all(path.is_file() for d in LEVELS for path in cache_paths(cache, region, d))
                 self.events.put(("loading", f"正在生成地图缓存 {i}/{len(order)}：{name}" if cold
                                  else f"正在读取地图 {i}/{len(order)}：{name}"))
                 for available in build_maps(regions=[region]):
@@ -422,6 +422,9 @@ class LiveWorker:
 
             previous_key = getattr(capture, "client_key", None)
             capture.overlay_rect = self.overlay_rect
+            tick_capture = capture if isinstance(capture, Capture) else None
+            if tick_capture is not None:
+                tick_capture.begin_tick()
             try:
                 previous_circle = capture.circle
                 defer = tracker.matchable and bool(pending or tracker.candidate)
@@ -492,7 +495,13 @@ class LiveWorker:
                                          tracker.prepared_clean)
                 pending = future, epoch, start, scope
             located = frame is not None and fix is not None and state == "已定位"
-            heading = estimate_heading(frame) if located else None
+            norm_frame = (
+                tracker.prepared_norm
+                if (getattr(tracker, "prepared_frame", None) is frame
+                    and isinstance(getattr(tracker, "prepared_norm", None), np.ndarray))
+                else frame
+            )
+            heading = estimate_heading(norm_frame) if located else None
             elapsed = (perf_counter()-start)*1000
             fps = 1/(start-last_time) if last_time is not None else 0
             last_time = start
@@ -504,7 +513,7 @@ class LiveWorker:
             if located:
                 if start >= next_kibo_check:
                     next_kibo_check = start + 0.25
-                    kibo_hits = self.sample_optional("小地图特殊奇波", detect_minimap_special_kibo, frame)
+                    kibo_hits = self.sample_optional("小地图特殊奇波", detect_minimap_special_kibo, norm_frame)
                     if kibo_hits:
                         kibo_tracking_active = True
                         kibo_last_hit = start
@@ -757,6 +766,8 @@ class LiveWorker:
                 mount_monitor.reset()
                 last_mount_state = MountState()
                 self.events.put(("mount_state", last_mount_state))
+            if tick_capture is not None:
+                tick_capture.end_tick()
             period = 1 if capture_state in ("未找到游戏", "已选窗口已关闭") else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 

@@ -48,3 +48,19 @@ class RenderTests(unittest.TestCase):
     def test_round_meter_scale(self):
         self.assertEqual(scale_length(.5/METERS_PER_PIXEL["fls"]), 50)
         self.assertEqual(scale_length(2/METERS_PER_PIXEL["fls"]), 10)
+
+    def test_composite_sweep_bgr_roi_lut_matches_reference(self):
+        import cv2
+        from bsm.render import composite_sweep_bgr
+
+        mask = np.zeros((2048, 2048), dtype=np.uint8)
+        cv2.circle(mask, (1040, 1020), 60, 255, -1)
+        base = np.full((240, 320, 3), (75, 125, 95), dtype=np.uint8)
+        out = composite_sweep_bgr(base.copy(), mask, 3200, 3400, 4800, 4600, "dark")
+        # 扫图圆心位于视口中心附近，应被绿色半透明覆盖且边界外像素保持原值
+        self.assertFalse(np.array_equal(out[120, 190], base[120, 190]))
+        np.testing.assert_array_equal(out[0, 0], base[0, 0])
+
+        # 扫图掩膜完全在视口外时应零改动快速返回
+        untouched = composite_sweep_bgr(base.copy(), mask, 0, 0, 1200, 900, "light", highlight_mask=True)
+        np.testing.assert_array_equal(untouched, base)

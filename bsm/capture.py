@@ -111,6 +111,9 @@ if sys.platform == "win32":
     def_subclass = bind(_comctl32, "DefSubclassProc", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
     dwm_set_window_attribute = bind(c.WinDLL("dwmapi"), "DwmSetWindowAttribute", w.LONG,
                                     w.HWND, w.DWORD, c.c_void_p, w.DWORD)
+    get_dpi_for_window = (
+        bind(user, "GetDpiForWindow", w.UINT, w.HWND) if hasattr(user, "GetDpiForWindow") else None
+    )
 
     def allow_window_message(hwnd, message):
         if not hwnd or not message or _change_msg_filter_ex is None:
@@ -519,8 +522,13 @@ class Capture:
         self.circle = None
         self.check_cache = False
         self.logged_calibration = None
+        self._manual_cloud_cache = (None, False)
+        self._tick_state = None
         self._last_grab_safe_warn = -1e9
         self._window_snapshot = (None, None, None)
+        self._manual_cloud_cache = (None, False)
+        self._tick_active = False
+        self._tick_state = None  # (hwnd, client, is_foreground)
         self.overlay_rect = None
         self.calibration = load()["calibration"]
 
@@ -543,6 +551,8 @@ class Capture:
         self.recovery_index = 0
         self.check_cache = False
         self.logged_calibration = None
+        self._manual_cloud_cache = (None, False)
+        self._tick_state = None
 
     def set_manual_hwnd(self, hwnd):
         hwnd = int(hwnd) if hwnd else None
@@ -576,12 +586,37 @@ class Capture:
         self._reset_target_state()
 
     def window_dpi(self):
-        if self.hwnd and sys.platform == "win32" and hasattr(user, "GetDpiForWindow"):
+        fn = globals().get("get_dpi_for_window")
+        if self.hwnd and sys.platform == "win32" and fn is not None:
             try:
-                return bind(user, "GetDpiForWindow", w.UINT, w.HWND)(self.hwnd) or None
+                return fn(self.hwnd) or None
             except OSError:
                 return None
         return None
+
+    def begin_tick(self):
+        self._tick_active = True
+        self._tick_state = None
+
+    def end_tick(self):
+        self._tick_active = False
+        self._tick_state = None
+
+    @contextmanager
+    def frame_tick(self):
+        """单帧采集上下文：本帧内复用 _grab_window 已获取的客户区矩形与前台状态，避免重复 Win32 查询。"""
+        self.begin_tick()
+        try:
+            yield
+        finally:
+            self.end_tick()
+
+    def _current_client_and_fg(self):
+        if not self.hwnd:
+            return None, False
+        if self._tick_active and self._tick_state is not None and self._tick_state[0] == self.hwnd:
+            return self._tick_state[1], self._tick_state[2]
+        return window_client(self.hwnd), is_window_foreground(self.hwnd)
 
     @property
     def window_snapshot(self):
@@ -637,9 +672,8 @@ class Capture:
             return None
 
     def _foreground_client(self):
-        if not self.hwnd or not is_window_foreground(self.hwnd):
-            return None
-        return window_client(self.hwnd)
+        client, fg = self._current_client_and_fg()
+        return client if fg else None
 
     def _roi_unobstructed(self, left, top, width, height):
         """在游戏非前台时检查右下角技能栏采样点是否未被其他窗口遮挡。"""
@@ -678,9 +712,7 @@ class Capture:
 
     def grab_mount_roi(self):
         """仅截取右下角技能栏区域（前台或右下角未被遮挡时均可用，避免整屏拷贝）。"""
-        if not self.hwnd:
-            return None, None
-        client = window_client(self.hwnd)
+        client, fg = self._current_client_and_fg()
         if client is None:
             return None, None
         left, top, width, height = client
@@ -689,15 +721,13 @@ class Capture:
         if roi is None:
             return None, None
         rx, ry, rw, rh = roi
-        if not is_window_foreground(self.hwnd) and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
+        if not fg and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
             return None, None
         return self._grab_safe(dict(left=left + rx, top=top + ry, width=rw, height=rh)), (width, height)
 
     def grab_star_bond_br_roi(self):
         """仅截取右下角星结靶心键小区域（约整屏 4–5% 像素），供星结界面快速预检。"""
-        if not self.hwnd:
-            return None, None
-        client = window_client(self.hwnd)
+        client, fg = self._current_client_and_fg()
         if client is None:
             return None, None
         left, top, width, height = client
@@ -706,15 +736,13 @@ class Capture:
         if roi is None:
             return None, None
         rx, ry, rw, rh = roi
-        if not is_window_foreground(self.hwnd) and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
+        if not fg and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
             return None, None
         return self._grab_safe(dict(left=left + rx, top=top + ry, width=rw, height=rh)), (width, height)
 
     def grab_star_bond_left_roi(self):
         """仅截取左侧 1/2/3... 星结卡纵列窄条（约整屏 7–8% 像素），供星结界面二次确认。"""
-        if not self.hwnd:
-            return None, None, None
-        client = window_client(self.hwnd)
+        client, fg = self._current_client_and_fg()
         if client is None:
             return None, None, None
         left, top, width, height = client
@@ -723,22 +751,22 @@ class Capture:
         if roi is None:
             return None, None, None
         rx, ry, rw, rh = roi
-        if not is_window_foreground(self.hwnd) and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
+        if not fg and not self._roi_unobstructed(left + rx, top + ry, rw, rh):
             return None, None, None
         return self._grab_safe(dict(left=left + rx, top=top + ry, width=rw, height=rh)), (width, height), (rx, ry)
 
     def grab_cloud_view(self):
         """在云游戏模式下截取已去除标题栏/黑边后的游戏画面，供手机版 UI 骑乘识别使用。"""
-        if not self.cloud or not self.viewport or not self.hwnd:
+        if not self.cloud or not self.viewport:
             return None
-        client = window_client(self.hwnd)
+        client, fg = self._current_client_and_fg()
         if client is None:
             return None
         left, top, width, height = client
         vx, vy, vw, vh = self.viewport
         if vx < 0 or vy < 0 or vx + vw > width or vy + vh > height or vw < 500 or vh < 300:
             return None
-        if not is_window_foreground(self.hwnd) and not self._roi_unobstructed(left + vx, top + vy, vw, vh):
+        if not fg and not self._roi_unobstructed(left + vx, top + vy, vw, vh):
             return None
         return self._grab_safe(dict(left=left + vx, top=top + vy, width=vw, height=vh))
 
@@ -839,9 +867,14 @@ class Capture:
             cls = str(preference.get("class") or "")
             return bool(cls and cls not in ENGINE_CLASSES)
         if self.manual_hwnd is not None and self.hwnd == self.manual_hwnd:
+            cached_hwnd, cached_val = self._manual_cloud_cache
+            if cached_hwnd == self.hwnd:
+                return cached_val
             info = window_info(self.hwnd)
+            result = bool(info is not None and info[1] and info[1] not in ENGINE_CLASSES)
             if info is not None and info[1]:
-                return info[1] not in ENGINE_CLASSES
+                self._manual_cloud_cache = (self.hwnd, result)
+            return result
         return False
 
     def _grab_window(self, now, calibrating, defer_recovery):
@@ -853,6 +886,7 @@ class Capture:
                 self.cloud = False
                 self.client_key = None
                 self._window_snapshot = (None, None, None)
+                self._tick_state = None
                 return None, "已选窗口已关闭"
             self.hwnd = self.manual_hwnd
         elif now >= self.next_find:
@@ -861,6 +895,8 @@ class Capture:
         cloud = self._detect_cloud(preference)
         self.is_foreground = is_window_foreground(self.hwnd)
         client = window_client(self.hwnd)
+        if self._tick_active:
+            self._tick_state = (self.hwnd, client, self.is_foreground)
         if client is None:
             self.client_key = None
             self._window_snapshot = (self.hwnd, None, None)

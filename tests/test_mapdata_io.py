@@ -108,6 +108,35 @@ class MapImageIOTests(unittest.TestCase):
         matcher = locator.Matcher({"xysg": d_xysg, "fls": d_fls})
         self.assertIsInstance(matcher.levels["fls"][2][0], np.ndarray)
 
+    def test_d2_gray_only_and_d4_lru_avoid_loading_d2_bgr(self):
+        from bsm import render
+
+        rng = np.random.default_rng(123)
+        for region in ("xysg", "fls"):
+            tex = rng.integers(30, 220, (256, 256, 3), dtype=np.uint8)
+            self._write_pack(region, {"0_0.webp": tex})
+        self.addCleanup(mapdata.clear_tiles)
+        self.assertEqual(mapdata.build_maps(self.root, regions=("xysg", "fls")), ["xysg", "fls"])
+
+        d_xysg = mapdata.MapData("xysg", self.root / "cache", preload_d2=True)
+        d_fls = mapdata.MapData("fls", self.root / "cache", preload_d2=False)
+        # preload_d2 只常驻单通道灰度与 d8 派生覆盖，不加载 48 MB d2 彩色画布
+        self.assertTrue(d_xysg.has_d2)
+        self.assertNotIn(2, d_xysg._levels)
+        self.assertIsInstance(d_xysg._d2_gray[1], mapdata._ScaledCoverage)
+
+        # 中倍率渲染使用 d4（LRU=1），同样不触发 d2 彩色画布加载
+        img1 = render.viewport_image(d_xysg, (4224, 4224), 0.35, 160, 120)
+        self.assertIsNotNone(img1)
+        self.assertTrue(d_xysg.has_d4)
+        self.assertNotIn(2, d_xysg._levels)
+
+        img2 = render.viewport_image(d_fls, (4224, 4224), 0.35, 160, 120)
+        self.assertIsNotNone(img2)
+        self.assertTrue(d_fls.has_d4)
+        self.assertFalse(d_xysg.has_d4)
+        self.assertNotIn(2, d_fls._levels)
+
     def test_webp_zip_pack_survives_mtime_change_and_concurrent_clear_tiles(self):
         import os
         import threading

@@ -38,13 +38,17 @@ def imwrite_any(path, image, params=()):
 
 # 瓦片区域（z7，8192² 画布，打包为 maps/tiles/<region>.zip）。
 TILE_REGIONS = ("xysg", "fls")
-# 缓存保留 1/2 和 1/8 缩小版；全分辨率直接读瓦片包。
-LEVELS = (2, 8)
+# 缓存保留 1/2（定位灰度）、1/4（中倍率彩色渲染）和 1/8（全图与粗搜）；全分辨率直接读瓦片包。
+LEVELS = (2, 4, 8)
 MAX_RESIDENT_D2 = 1
+MAX_RESIDENT_D4 = 1
 _D2_LOCK = Lock()
 _D2_RESIDENT = OrderedDict()
+_D4_LOCK = Lock()
+_D4_RESIDENT = OrderedDict()
 _PACK_LOCK = Lock()
 _PACK_CACHE = {}
+_FULL_COV_BYTE = None
 
 
 def tile_pixel(x, y, px=0, py=0):
@@ -210,8 +214,9 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
         stamp.unlink(missing_ok=True)
         import cv2
         import numpy as np
-        canvases = {f: np.zeros((SIZE // f, SIZE // f, 3), np.uint8) for f in LEVELS}
-        coverages = {f: np.zeros((SIZE // f, SIZE // f), np.uint8) for f in LEVELS}
+        d2_side = SIZE // 2
+        canvas2 = np.zeros((d2_side, d2_side, 3), np.uint8)
+        cov2 = np.zeros((d2_side, d2_side), np.uint8)
         any_valid = False
         complete = True
         try:
@@ -227,32 +232,74 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
                         continue
                     any_valid = True
                     left, top = tile_pixel(x, y)
-                    for factor in LEVELS:
-                        step = 256 // factor
-                        lx, ty = left // factor, top // factor
-                        canvases[factor][ty:ty + step, lx:lx + step] = cv2.resize(
-                            tile, (step, step), interpolation=cv2.INTER_AREA
+                    lx, ty = left // 2, top // 2
+                    if lx + 128 <= d2_side and ty + 128 <= d2_side:
+                        canvas2[ty:ty + 128, lx:lx + 128] = cv2.resize(
+                            tile, (128, 128), interpolation=cv2.INTER_AREA
                         )
-                        coverages[factor][ty:ty + step, lx:lx + step] = 255
+                        cov2[ty:ty + 128, lx:lx + 128] = 255
         except (OSError, BadZipFile) as error:
             raise OSError(f"无法读取瓦片包：{pack_path}") from error
         if not any_valid:
             raise OSError(f"{REGIONS.get(region, region)}的 {tile_count} 张瓦片均无法解码（{pack_path}）")
-        for factor in LEVELS:
+
+        d4_side = SIZE // 4
+        canvas4 = cv2.resize(canvas2, (d4_side, d4_side), interpolation=cv2.INTER_AREA)
+        cov4 = cov2[::2, ::2].copy()
+        d8_side = SIZE // 8
+        canvas8 = cv2.resize(canvas4, (d8_side, d8_side), interpolation=cv2.INTER_AREA)
+        cov8 = cov4[::2, ::2].copy()
+        level_outputs = ((2, canvas2, cov2), (4, canvas4, cov4), (8, canvas8, cov8))
+        for factor, canvas, coverage in level_outputs:
             img_path, mask_path = cache_paths(cache, region, factor)
             for array, path, params in (
-                (canvases[factor], img_path, [cv2.IMWRITE_JPEG_QUALITY, 90]),
-                (coverages[factor], mask_path, [cv2.IMWRITE_PNG_COMPRESSION, 6]),
+                (canvas, img_path, [cv2.IMWRITE_JPEG_QUALITY, 90]),
+                (coverage, mask_path, [cv2.IMWRITE_PNG_COMPRESSION, 6]),
             ):
                 try:
                     imwrite_any(path, array, params)
                 except OSError as error:
                     raise OSError(f"无法写入地图缓存 {path}（{error}）") from error
-        del canvases, coverages
+        del level_outputs, canvas2, cov2, canvas4, cov4, canvas8, cov8
         if complete:
             atomic_write(stamp, signature)
         available.append(region)
     return available
+
+
+class _ScaledCoverage:
+    """基于 d8 遮罩按需切片还原高倍率覆盖图，避免为 d2 常驻 16 MB 完整遮罩数组。"""
+
+    def __init__(self, base, scale, shape):
+        self._base = base
+        self._scale = int(scale)
+        self.shape = tuple(shape)
+        self.dtype = base.dtype
+
+    def min(self):
+        return int(self._base.min()) if self._base.size else 0
+
+    def __getitem__(self, key):
+        global _FULL_COV_BYTE
+        import numpy as np
+        ys, xs = key
+        h, w = self.shape
+        y1, y2, _ = ys.indices(h)
+        x1, x2, _ = xs.indices(w)
+        oh, ow = max(0, y2 - y1), max(0, x2 - x1)
+        if oh == 0 or ow == 0:
+            return np.zeros((oh, ow), np.uint8)
+        s = self._scale
+        by1, by2 = y1 // s, (y2 + s - 1) // s
+        bx1, bx2 = x1 // s, (x2 + s - 1) // s
+        sub = self._base[by1:by2, bx1:bx2]
+        if sub.size and int(sub.min()) == 255:
+            if _FULL_COV_BYTE is None:
+                _FULL_COV_BYTE = np.array(255, dtype=np.uint8)
+            return np.broadcast_to(_FULL_COV_BYTE, (oh, ow))
+        oy, ox = y1 - by1 * s, x1 - bx1 * s
+        expanded = np.repeat(np.repeat(sub, s, axis=0), s, axis=1)
+        return np.ascontiguousarray(expanded[oy:oy + oh, ox:ox + ow])
 
 
 class _CroppedCanvas:
@@ -325,6 +372,7 @@ class MapData:
     def _init_proxies(self):
         self._levels = {}
         self._grays = {}
+        self._d2_gray = None
         self.display = _DisplayProxy(self)
         self.levels = _LevelsProxy(self)
 
@@ -352,6 +400,36 @@ class MapData:
         # 复制为紧凑连续数组，立刻释放整张黑底大图
         return bgr[y:y+h, x:x+w].copy(), coverage[y:y+h, x:x+w].copy(), x, y
 
+    def _read_d2_gray(self):
+        """仅解码 d2 灰度通道并复用 d8 覆盖图，避免为定位常驻 48 MB BGR + 16 MB 遮罩。"""
+        import cv2
+        import numpy as np
+        image, mask = cache_paths(self.cache, self.region, 2)
+        size = SIZE // 2
+        gray = read_image(image, cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.shape != (size, size) or gray.dtype != np.uint8:
+            raise OSError(f"无法解码地图缓存：{image}")
+        coverage = read_image(mask, cv2.IMREAD_UNCHANGED)
+        if (coverage is None or coverage.shape != (size, size)
+                or coverage.dtype != np.uint8):
+            raise OSError(f"无法解码地图遮罩缓存：{mask}")
+        x, y, w, h = cv2.boundingRect(coverage)
+        if w <= 0 or h <= 0:
+            return gray, coverage, 0, 0
+        gray_crop = gray[y:y+h, x:x+w].copy()
+        cov_obj = None
+        level8 = self._levels.get(8)
+        if level8 is not None:
+            _, cov8, x8, y8 = level8
+            h8, w8 = cov8.shape
+            if (x, y, w, h) == (x8 * 4, y8 * 4, w8 * 4, h8 * 4):
+                cov_view = coverage[y:y+h, x:x+w].reshape(h8, 4, w8, 4)
+                if bool(np.all(cov_view == cov8[:, None, :, None])):
+                    cov_obj = _ScaledCoverage(cov8, 4, (h, w))
+        if cov_obj is None:
+            cov_obj = coverage[y:y+h, x:x+w].copy()
+        return gray_crop, cov_obj, x, y
+
     def _load_factor(self, factor):
         try:
             level = self._read_level_arrays(factor)
@@ -362,35 +440,89 @@ class MapData:
         self._levels[factor] = level
         return level
 
+    def _load_d2_gray(self):
+        try:
+            return self._read_d2_gray()
+        except OSError:
+            (self.cache / f"{self.region}.json").unlink(missing_ok=True)
+            build_maps(self.cache.parent, regions=[self.region])
+            return self._read_d2_gray()
+
+    def _touch_d2_lru_locked(self):
+        _D2_RESIDENT[self] = None
+        _D2_RESIDENT.move_to_end(self)
+        while len(_D2_RESIDENT) > MAX_RESIDENT_D2:
+            old, _ = _D2_RESIDENT.popitem(last=False)
+            if old is not self:
+                old.evict_d2()
+
     def ensure_d2(self):
+        """确保当前区域的 d2 灰度定位层驻留（仅 ~14–16 MB，按 LRU=1 淘汰旧区域）。"""
+        with _D2_LOCK:
+            d2_gray = self._d2_gray
+            if d2_gray is not None:
+                self._touch_d2_lru_locked()
+                return d2_gray
+        d2_gray = self._load_d2_gray()
+        with _D2_LOCK:
+            self._d2_gray = d2_gray
+            self._touch_d2_lru_locked()
+            return d2_gray
+
+    def _ensure_d2_color(self):
+        """兼容显式访问 display[2]/levels[2] 的旧路径：按需读取彩色 d2 并共用 d2 LRU。"""
         with _D2_LOCK:
             level = self._levels.get(2)
             if level is not None:
-                _D2_RESIDENT[self] = None
-                _D2_RESIDENT.move_to_end(self)
+                self._touch_d2_lru_locked()
                 return level
         level = self._load_factor(2)
         with _D2_LOCK:
             self._levels[2] = level
-            _D2_RESIDENT[self] = None
-            _D2_RESIDENT.move_to_end(self)
-            while len(_D2_RESIDENT) > MAX_RESIDENT_D2:
-                old, _ = _D2_RESIDENT.popitem(last=False)
+            self._touch_d2_lru_locked()
+            return level
+
+    def ensure_d4(self):
+        """按需加载中倍率 d4 彩色渲染层（~10 MB，按 LRU=1 淘汰旧区域）。"""
+        with _D4_LOCK:
+            level = self._levels.get(4)
+            if level is not None:
+                _D4_RESIDENT[self] = None
+                _D4_RESIDENT.move_to_end(self)
+                return level
+        level = self._load_factor(4)
+        with _D4_LOCK:
+            self._levels[4] = level
+            _D4_RESIDENT[self] = None
+            _D4_RESIDENT.move_to_end(self)
+            while len(_D4_RESIDENT) > MAX_RESIDENT_D4:
+                old, _ = _D4_RESIDENT.popitem(last=False)
                 if old is not self:
-                    old.evict_d2()
+                    old.evict_d4()
             return level
 
     def evict_d2(self):
+        self._d2_gray = None
         self._levels.pop(2, None)
         self._grays.pop(2, None)
 
+    def evict_d4(self):
+        self._levels.pop(4, None)
+        self._grays.pop(4, None)
+
     @property
     def has_d2(self):
-        return 2 in self._levels
+        return self._d2_gray is not None or 2 in self._levels
+
+    @property
+    def has_d4(self):
+        return 4 in self._levels
 
     def _get_level(self, factor):
         if factor == 2:
-            return self.ensure_d2()
+            return self._ensure_d2_color()
+        if factor == 4:
+            return self.ensure_d4()
         level = self._levels.get(factor)
         if level is None:
             level = self._load_factor(factor)
@@ -398,6 +530,8 @@ class MapData:
 
     def get_level_features(self, factor, kind):
         import cv2
+        if factor == 2 and kind == "gray":
+            return self.ensure_d2()
         bgr, cov, x, y = self._get_level(factor)
         if kind == "color":
             return bgr, cov, x, y
@@ -438,7 +572,10 @@ class MapData:
                 x1, x2 = max(left, x), min(right, x+256)
                 tile = read_packed_tile(pack, tx-16, ty-16) if has_pack else None
                 if tile is None:
-                    fallback = self.display[2][y//2:y//2+128, x//2:x//2+128]
+                    if 4 in self.display:
+                        fallback = self.display[4][y//4:y//4+64, x//4:x//4+64]
+                    else:
+                        fallback = self.display[2][y//2:y//2+128, x//2:x//2+128]
                     tile = cv2.resize(fallback, (256, 256), interpolation=cv2.INTER_LINEAR)
                 crop[y1-top:y2-top, x1-left:x2-left] = tile[y1-y:y2-y, x1-x:x2-x]
         return crop

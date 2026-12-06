@@ -20,12 +20,14 @@ FOG_MIN_PATCH = 800
 FOG_PADDING = (7, 7)
 FOG_LIMIT = .60
 MIN_USABLE_FRACTION = .30
+_FOG_KERNEL = np.ones(FOG_PADDING, np.uint8)
+_GLYPH_KERNEL = np.ones((7, 7), np.uint8)
 
 
 def features(bgr, kind):
     if kind == "color":
         return bgr
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = bgr if bgr.ndim == 2 else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     if kind == "gradient":
         return cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0),
                              cv2.Sobel(gray, cv2.CV_32F, 0, 1))
@@ -46,14 +48,25 @@ def base_mask(radius=113):
     return mask.astype(np.uint8)
 
 
-def fog_mask(frame):
-    """Find contiguous dark, locally flat patches in a normalized crop."""
-    disc = base_mask().astype(bool)
-    b, g, r = cv2.split(frame)
+@lru_cache(maxsize=2)
+def _base_mask_bool(radius=113):
+    return base_mask(radius).astype(bool)
+
+
+@lru_cache(maxsize=2)
+def _base_mask_area(radius=113):
+    return int(np.count_nonzero(base_mask(radius)))
+
+
+def _fog_mask_from_channels(frame, b, g, r, min_ch=None):
+    """基于已拆分的 BGR 通道计算迷雾掩膜，避免与 clean_mask 重复 split。"""
+    disc = _base_mask_bool()
     value = cv2.max(cv2.max(b, g), r)
-    spread = value - cv2.min(cv2.min(b, g), r)
+    if min_ch is None:
+        min_ch = cv2.min(cv2.min(b, g), r)
+    spread = value - min_ch
     dark = (value < FOG_VALUE) & (spread <= FOG_MAX_CHANNEL_SPREAD) & disc
-    if np.count_nonzero(dark) < FOG_MIN_PATCH:
+    if int(np.count_nonzero(dark)) < FOG_MIN_PATCH:
         return np.zeros_like(dark, dtype=np.uint8)
     pixels = frame.astype(np.float32)
     mean = cv2.blur(pixels, FOG_TEXTURE_WINDOW)
@@ -64,19 +77,29 @@ def fog_mask(frame):
     _, labels, stats, _ = cv2.connectedComponentsWithStats(flat.astype(np.uint8))
     large = stats[:, cv2.CC_STAT_AREA] >= FOG_MIN_PATCH
     large[0] = False
-    return cv2.dilate(large[labels].astype(np.uint8), np.ones(FOG_PADDING, np.uint8)) & disc
+    return cv2.dilate(large[labels].astype(np.uint8), _FOG_KERNEL) & disc
+
+
+def fog_mask(frame):
+    """Find contiguous dark, locally flat patches in a normalized crop."""
+    b, g, r = cv2.split(frame)
+    return _fog_mask_from_channels(frame, b, g, r)
 
 
 def fog_fraction(roi):
-    return np.count_nonzero(fog_mask(normalized(roi))) / np.count_nonzero(base_mask())
+    return np.count_nonzero(fog_mask(normalized(roi))) / _base_mask_area()
+
+
+def _clean_mask_from_channels(b, g, r, min_ch, fog, radius=113):
+    glyphs = ((min_ch > 210) | ((r > 215) & (g > 160) & (b < 140))).astype(np.uint8)
+    return base_mask(radius) & (1 - cv2.dilate(glyphs, _GLYPH_KERNEL)) & (1 - fog)
 
 
 def clean_mask(frame, fog, radius=113):
     # Bright HUD glyphs and gold quest markers can otherwise dominate NCC.
     b, g, r = cv2.split(frame)
-    glyphs = ((np.minimum(np.minimum(b, g), r) > 210) |
-              ((r > 215) & (g > 160) & (b < 140))).astype(np.uint8)
-    return base_mask(radius) & (1 - cv2.dilate(glyphs, np.ones((7, 7), np.uint8))) & (1 - fog)
+    min_ch = cv2.min(cv2.min(b, g), r)
+    return _clean_mask_from_channels(b, g, r, min_ch, fog, radius)
 
 
 @dataclass(frozen=True)
@@ -120,22 +143,23 @@ class Matcher:
         return self.maps[region].get_level_features(factor, self.kind)
 
     @staticmethod
-    def template(frame, scale, factor, kind, radius=113, *, clean=None):
+    def template(frame, scale, factor, kind, radius=113, *, clean=None, gray=None):
         # Resize around the exact minimap center.
         ratio = scale / factor
         half = round(114 * ratio)
         size = 2 * half + 1
         if clean is None:
             clean = clean_mask(frame, fog_mask(frame), radius)
-        if np.count_nonzero(clean) < MIN_USABLE_FRACTION * np.count_nonzero(base_mask(radius)):
+        if np.count_nonzero(clean) < MIN_USABLE_FRACTION * _base_mask_area(radius):
             clean = np.zeros_like(clean)
+        source = (gray if gray is not None else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)) if kind == "gray" else frame
         if ratio < 1:
-            frame = cv2.GaussianBlur(frame, (0, 0), max(.35, .45 / ratio))
+            source = cv2.GaussianBlur(source, (0, 0), max(.35, .45 / ratio))
         transform = np.float32([[ratio, 0, half - CENTER[0]*ratio],
                                 [0, ratio, half - CENTER[1]*ratio]])
-        warped = cv2.warpAffine(frame, transform, (size, size))
+        warped = cv2.warpAffine(source, transform, (size, size))
         mask = cv2.warpAffine(clean, transform, (size, size), flags=cv2.INTER_NEAREST)
-        return features(warped, kind), mask, half
+        return (warped if kind == "gray" else features(warped, kind)), mask, half
 
     def peaks(self, region, factor, scale, template, around=None, count=1, distinct=44):
         image, coverage, ox, oy = self._level_data(region, factor)
@@ -189,14 +213,16 @@ class Matcher:
         first = distinct[0]
         return replace(first, margin=first.score - distinct[1].score if len(distinct) > 1 else None)
 
-    def global_search(self, frame, scales, region=None, refine_scale=False, *, clean=None):
+    def global_search(self, frame, scales, region=None, refine_scale=False, *, clean=None, gray=None):
         frame = normalized(frame)
         if clean is None:
             clean = clean_mask(frame, fog_mask(frame))
+        if gray is None and self.kind == "gray":
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         regions = [region] if region in self.maps else list(self.maps) if not region else []
         hits = []
         for scale in scales:
-            template = self.template(frame, scale, 8, self.kind, clean=clean)
+            template = self.template(frame, scale, 8, self.kind, clean=clean, gray=gray)
             for name in regions:
                 hits.extend(self.peaks(name, 8, scale, template, count=3))
         candidates = self.distinct(hits, 6)
@@ -221,41 +247,48 @@ class Matcher:
                 scale = hit.scale * ratio
                 tpl = tpl_cache.get(scale)
                 if tpl is None:
-                    tpl = tpl_cache[scale] = self.template(frame, scale, 2, self.kind, clean=clean)
+                    tpl = tpl_cache[scale] = self.template(frame, scale, 2, self.kind, clean=clean, gray=gray)
                 refined.extend(self.peaks(hit.region, 2, scale, tpl, (hit.x, hit.y, 24)))
         return self.best(refined)
 
-    def reacquire(self, frame, last, radius, *, clean=None):
-        template = self.template(normalized(frame), last.scale, 2, self.kind, clean=clean)
+    def reacquire(self, frame, last, radius, *, clean=None, gray=None):
+        frame = normalized(frame)
+        if gray is None and self.kind == "gray":
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        template = self.template(frame, last.scale, 2, self.kind, clean=clean, gray=gray)
         hits = self.peaks(last.region, 2, last.scale, template,
                           (last.x, last.y, radius), count=2)
         return self.best(hits)
 
-    def continuity(self, frame, last, radius, ratios=(1,), *, clean=None):
+    def continuity(self, frame, last, radius, ratios=(1,), *, clean=None, gray=None):
         frame = normalized(frame)
         if clean is None:
             clean = clean_mask(frame, fog_mask(frame))
+        if gray is None and self.kind == "gray":
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         masks = (clean, clean & base_mask(CONTINUITY_TEMPLATE_RADII[1]))
         around = last.x, last.y, radius
         hits = []
         for ratio in ratios:
             scale = last.scale * ratio
             for template_radius, mask in zip(CONTINUITY_TEMPLATE_RADII, masks):
-                tpl = self.template(frame, scale, 2, self.kind, template_radius, clean=mask)
+                tpl = self.template(frame, scale, 2, self.kind, template_radius, clean=mask, gray=gray)
                 hits.extend(self.peaks(last.region, 2, scale, tpl, around, count=3))
         return self.best(hits)
 
-    def local(self, frame, last, radius, *, clean=None):
+    def local(self, frame, last, radius, *, clean=None, gray=None):
         frame = normalized(frame)
         if clean is None:
             clean = clean_mask(frame, fog_mask(frame))
+        if gray is None and self.kind == "gray":
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         scale = last.scale
-        tpl = self.template(frame, scale, 2, self.kind, clean=clean)
+        tpl = self.template(frame, scale, 2, self.kind, clean=clean, gray=gray)
         hit = next(iter(self.peaks(last.region, 2, scale, tpl, (last.x, last.y, radius))), None)
         if hit and hit.score < TRACK_SCORE:
             # Rim haze can move independently of the terrain. Retry inside the ring
             # with a higher confidence requirement and a tight local search.
-            interior = self.template(frame, scale, 2, self.kind, 95, clean=clean & base_mask(95))
+            interior = self.template(frame, scale, 2, self.kind, 95, clean=clean & base_mask(95), gray=gray)
             retry = self.peaks(last.region, 2, scale, interior, (last.x, last.y, min(radius, 28)))
             if retry and retry[0].score >= .55:
                 return retry[0]
@@ -320,18 +353,19 @@ def ring_coordinates():
             for r in (RADIUS-4, RADIUS-1, RADIUS, RADIUS+3)]
 
 
-def visibility_quadrants(frame):
-    gray = cv2.cvtColor(normalized(frame), cv2.COLOR_BGR2GRAY).astype(np.float32)
+def visibility_quadrants(frame, *, gray=None):
+    gray_f = (cv2.cvtColor(normalized(frame), cv2.COLOR_BGR2GRAY) if gray is None else gray).astype(np.float32)
     outer_left, ridge_left, ridge_right, outer_right = (
-        cv2.remap(gray, x, y, cv2.INTER_LINEAR) for x, y in ring_coordinates())
+        cv2.remap(gray_f, x, y, cv2.INTER_LINEAR) for x, y in ring_coordinates())
     ridge = np.maximum(ridge_left, ridge_right) - (outer_left+outer_right)*.5
     # A ring must span multiple quadrants, even when a HUD element interrupts it.
     quadrants = (ridge.reshape(4, -1) > 3).mean(axis=1)
     return tuple(map(float, quadrants))
 
 
-def minimap_visible(frame):
-    return sum(value >= .35 for value in visibility_quadrants(frame)) >= 3
+def minimap_visible(frame, *, gray=None):
+    quads = visibility_quadrants(frame) if gray is None else visibility_quadrants(frame, gray=gray)
+    return sum(value >= .35 for value in quads) >= 3
 
 
 class Tracker:
@@ -344,6 +378,7 @@ class Tracker:
         self.confirmed_fix = self.confirmed_fix_time = None
         self.matchable = False
         self.prepared_frame = self.prepared_clean = None
+        self.prepared_norm = self.prepared_gray = None
         # Provisional fixes keep global search active until it confirms a fix.
         self.provisional = False
         self.visible = None
@@ -397,7 +432,13 @@ class Tracker:
         if eligible(vote) or temporal_peak(vote):
             radius = 10 + MAX_SPEED * (now - captured)
             if self.prepared_clean is not None and frame is self.prepared_frame:
-                hit = self.matcher.local(frame, vote, radius, clean=self.prepared_clean)
+                if isinstance(self.matcher, Matcher) and self.prepared_gray is not None:
+                    hit = self.matcher.local(
+                        self.prepared_norm if self.prepared_norm is not None else frame,
+                        vote, radius, clean=self.prepared_clean, gray=self.prepared_gray,
+                    )
+                else:
+                    hit = self.matcher.local(frame, vote, radius, clean=self.prepared_clean)
             else:
                 hit = self.matcher.local(frame, vote, radius)
             if (hit and hit.score >= TRACK_SCORE
@@ -525,8 +566,22 @@ class Tracker:
         return hit
 
     def step(self, frame, now):
-        self.prepared_frame, self.prepared_clean = frame, None
-        visible = frame is not None and minimap_visible(frame)
+        self.prepared_frame = frame
+        self.prepared_clean = self.prepared_norm = self.prepared_gray = None
+        norm_frame = None
+        gray = None
+        if isinstance(frame, np.ndarray):
+            norm_frame = normalized(frame)
+            gray = cv2.cvtColor(norm_frame, cv2.COLOR_BGR2GRAY)
+            self.prepared_norm = norm_frame
+            self.prepared_gray = gray
+            try:
+                visible = minimap_visible(norm_frame, gray=gray)
+            except TypeError:
+                # 兼容单测直接 patch minimap_visible 为仅接收单参数的替身函数
+                visible = minimap_visible(norm_frame)
+        else:
+            visible = frame is not None and minimap_visible(frame)
         interrupted = getattr(self, "interrupted_anchor", None)
         self.interrupted_anchor = None
         if (frame is not None and not visible and self.matchable and self.anchor
@@ -541,16 +596,20 @@ class Tracker:
         fogged = False
         matchable = visible
         prepared = {}
-        if visible and isinstance(frame, np.ndarray):
-            frame = normalized(frame)
-            fog = fog_mask(frame)
-            area = np.count_nonzero(base_mask())
-            fogged = np.count_nonzero(fog) >= FOG_LIMIT * area
+        if visible and norm_frame is not None:
+            frame = norm_frame
+            b, g, r = cv2.split(frame)
+            min_ch = cv2.min(cv2.min(b, g), r)
+            fog = _fog_mask_from_channels(frame, b, g, r, min_ch)
+            area = _base_mask_area()
+            fogged = int(np.count_nonzero(fog)) >= FOG_LIMIT * area
             if not fogged:
-                clean = clean_mask(frame, fog)
+                clean = _clean_mask_from_channels(b, g, r, min_ch, fog)
                 self.prepared_clean = clean
                 prepared = {"clean": clean}
-                matchable = np.count_nonzero(clean) >= MIN_USABLE_FRACTION * area
+                if isinstance(self.matcher, Matcher):
+                    prepared["gray"] = gray
+                matchable = int(np.count_nonzero(clean)) >= MIN_USABLE_FRACTION * area
         matchable = matchable and not fogged
         if fogged != self.fogged or (self.matchable and not matchable):
             self.lose(preserve_global=False)

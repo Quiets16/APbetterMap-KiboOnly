@@ -149,17 +149,39 @@ def special_kibo_png():
 def encode_tile(data, level, tx, ty):
     if level == 0:
         image = data.read_raw_tile(tx - 16, ty - 16) if hasattr(data, "read_raw_tile") else None
+    elif level == 1 and hasattr(data, "read_raw_tile") and 2 not in getattr(data, "_levels", {}):
+        # 由 2x2 原始瓦片直接拼接缩放，避免为手机同步额外常驻 48 MB d2 彩色画布。
+        import numpy as np
+        canvas = None
+        base_x, base_y = tx * 2 - 16, ty * 2 - 16
+        for dy in (0, 1):
+            for dx in (0, 1):
+                tile = data.read_raw_tile(base_x + dx, base_y + dy)
+                if tile is not None:
+                    if canvas is None:
+                        canvas = np.zeros((512, 512, 3), dtype=np.uint8)
+                    canvas[dy * 256:(dy + 1) * 256, dx * 256:(dx + 1) * 256] = tile
+        image = cv2.resize(canvas, (256, 256), interpolation=cv2.INTER_AREA) if canvas is not None else None
     else:
-        factor = 8 if level >= 3 else 2
+        if level >= 3:
+            factor = 8
+        elif level == 2 and 4 in data.display:
+            factor = 4
+        else:
+            factor = 2
         side = (256 << level) // factor
         left, top = tx * side, ty * side
-        if factor in data.levels:
-            _, coverage, x, y = data.levels[factor]
-            right, bottom = min(left + side - x, coverage.shape[1]), min(top + side - y, coverage.shape[0])
-            if not cv2.countNonZero(coverage[max(0, top-y):max(0, bottom),
-                                             max(0, left-x):max(0, right)]):
+        cov_factor = 8 if 8 in data.levels else (factor if factor in data.levels else None)
+        if cov_factor is not None:
+            _, coverage, x, y = data.levels[cov_factor]
+            cov_side = (256 << level) // cov_factor
+            cov_left, cov_top = tx * cov_side, ty * cov_side
+            right = min(cov_left + cov_side - x, coverage.shape[1])
+            bottom = min(cov_top + cov_side - y, coverage.shape[0])
+            if not cv2.countNonZero(coverage[max(0, cov_top - y):max(0, bottom),
+                                             max(0, cov_left - x):max(0, right)]):
                 return None
-        image = data.display[factor][top:top+side, left:left+side]
+        image = data.display[factor][top:top + side, left:left + side]
         if image.size and side != 256:
             image = cv2.resize(image, (256, 256), interpolation=cv2.INTER_AREA)
     if image is None or not image.size:

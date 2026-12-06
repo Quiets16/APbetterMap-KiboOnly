@@ -14,6 +14,40 @@ SPECIAL_KIBO_BASE_SIZE = 26
 # RMS residuals: 1.06e-5 m for xysg and 1.23e-5 m for fls.
 METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE}
 _EDGE_KERNEL = None
+_SWEEP_LUTS = {}
+
+
+def _sweep_luts(theme_name, highlight_mask):
+    key = (theme_name, bool(highlight_mask))
+    cached = _SWEEP_LUTS.get(key)
+    if cached is not None:
+        return cached
+    import numpy as np
+    if highlight_mask:
+        if theme_name == "light":
+            fill_bgr, edge_bgr = (215, 38, 198), (185, 22, 168)
+            fill_alpha, edge_alpha = 0.32, 0.88
+        else:
+            fill_bgr, edge_bgr = (245, 72, 224), (255, 138, 250)
+            fill_alpha, edge_alpha = 0.34, 0.90
+    elif theme_name == "light":
+        fill_bgr, edge_bgr = (120, 168, 24), (96, 138, 16)
+        fill_alpha, edge_alpha = 0.22, 0.75
+    else:
+        fill_bgr, edge_bgr = (164, 216, 63), (195, 240, 101)
+        fill_alpha, edge_alpha = 0.24, 0.72
+    ramp = np.arange(256, dtype=np.float32)
+
+    def _make_lut(color, alpha):
+        lut = np.empty((256, 1, 3), dtype=np.uint8)
+        inv = 1.0 - alpha
+        for ch, col in enumerate(color):
+            lut[:, 0, ch] = (ramp * inv + col * alpha).astype(np.uint8)
+        return lut
+
+    pair = (_make_lut(fill_bgr, fill_alpha), _make_lut(edge_bgr, edge_alpha))
+    _SWEEP_LUTS[key] = pair
+    return pair
 
 
 def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, map_bottom,
@@ -31,42 +65,44 @@ def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, ma
         return scaled_bgr
 
     if sweep_mask is not None and sweep_mask.size:
-        mask_scale = SIZE / sweep_mask.shape[0]
-        sx = span_x / (out_w * mask_scale)
-        sy = span_y / (out_h * mask_scale)
-        matrix = np.array([[sx, 0.0, map_left / mask_scale],
-                           [0.0, sy, map_top / mask_scale]], dtype=np.float32)
-        warped = cv2.warpAffine(sweep_mask, matrix, (out_w, out_h),
-                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        binary = (warped > 127).astype(np.uint8)
-        if np.any(binary):
-            edge = cv2.morphologyEx(binary, cv2.MORPH_GRADIENT, _EDGE_KERNEL) > 0
-            interior = (binary > 0) & ~edge
-            if highlight_mask:
-                # 醒目的品红紫高亮覆盖（绿地底图的互补色，在草地、沙土、水域及明暗主题上均高对比易辨）
-                if theme_name == "light":
-                    fill_bgr = np.array((215, 38, 198), dtype=np.float32)
-                    edge_bgr = np.array((185, 22, 168), dtype=np.float32)
-                    fill_alpha, edge_alpha = 0.32, 0.88
-                else:
-                    fill_bgr = np.array((245, 72, 224), dtype=np.float32)
-                    edge_bgr = np.array((255, 138, 250), dtype=np.float32)
-                    fill_alpha, edge_alpha = 0.34, 0.90
-            elif theme_name == "light":
-                fill_bgr = np.array((120, 168, 24), dtype=np.float32)
-                edge_bgr = np.array((96, 138, 16), dtype=np.float32)
-                fill_alpha, edge_alpha = 0.22, 0.75
-            else:
-                fill_bgr = np.array((164, 216, 63), dtype=np.float32)
-                edge_bgr = np.array((195, 240, 101), dtype=np.float32)
-                fill_alpha, edge_alpha = 0.24, 0.72
-            if np.any(interior):
-                vals = scaled_bgr[interior].astype(np.float32)
-                scaled_bgr[interior] = (vals * (1.0 - fill_alpha) + fill_bgr * fill_alpha).astype(np.uint8)
-            if np.any(edge):
-                vals = scaled_bgr[edge].astype(np.float32)
-                scaled_bgr[edge] = (vals * (1.0 - edge_alpha) + edge_bgr * edge_alpha).astype(np.uint8)
+        mh, mw = sweep_mask.shape[:2]
+        mask_scale = SIZE / mh
+        mx1 = max(0, math.floor(map_left / mask_scale) - 1)
+        my1 = max(0, math.floor(map_top / mask_scale) - 1)
+        mx2 = min(mw, math.ceil(map_right / mask_scale) + 1)
+        my2 = min(mh, math.ceil(map_bottom / mask_scale) + 1)
+        if mx2 > mx1 and my2 > my1:
+            bx, by, bw, bh = cv2.boundingRect(sweep_mask[my1:my2, mx1:mx2])
+            if bw > 0 and bh > 0:
+                scale_x = out_w / span_x
+                scale_y = out_h / span_y
+                vx1 = max(0, math.floor(((mx1 + bx) * mask_scale - map_left) * scale_x) - 3)
+                vy1 = max(0, math.floor(((my1 + by) * mask_scale - map_top) * scale_y) - 3)
+                vx2 = min(out_w, math.ceil(((mx1 + bx + bw) * mask_scale - map_left) * scale_x) + 3)
+                vy2 = min(out_h, math.ceil(((my1 + by + bh) * mask_scale - map_top) * scale_y) + 3)
+                roi_w, roi_h = vx2 - vx1, vy2 - vy1
+                if roi_w > 0 and roi_h > 0:
+                    sx = span_x / (out_w * mask_scale)
+                    sy = span_y / (out_h * mask_scale)
+                    matrix = np.array([
+                        [sx, 0.0, map_left / mask_scale + sx * vx1],
+                        [0.0, sy, map_top / mask_scale + sy * vy1],
+                    ], dtype=np.float32)
+                    warped = cv2.warpAffine(
+                        sweep_mask, matrix, (roi_w, roi_h),
+                        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+                    )
+                    _, binary = cv2.threshold(warped, 127, 255, cv2.THRESH_BINARY)
+                    if cv2.countNonZero(binary):
+                        edge = cv2.morphologyEx(binary, cv2.MORPH_GRADIENT, _EDGE_KERNEL)
+                        interior = cv2.subtract(binary, edge)
+                        fill_lut, edge_lut = _sweep_luts(theme_name, highlight_mask)
+                        roi = scaled_bgr[vy1:vy2, vx1:vx2]
+                        if cv2.countNonZero(interior):
+                            cv2.copyTo(cv2.LUT(roi, fill_lut), interior, roi)
+                        if cv2.countNonZero(edge):
+                            cv2.copyTo(cv2.LUT(roi, edge_lut), edge, roi)
 
     if uncovered:
         border = (255, 255, 255) if theme_name == "light" else (24, 29, 40)
@@ -197,9 +233,14 @@ def composite_routes_bgr(scaled_bgr, routes, map_left, map_top, map_right, map_b
 def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=(),
                    routes=(), highlight_route_id=None, sweep_highlight=False):
     import cv2
-    factor = 8 if zoom <= .125 else 2
-    if zoom >= .75 and hasattr(data, "original_crop"):
+    if zoom <= .125:
+        factor = 8
+    elif zoom >= .75 and hasattr(data, "original_crop"):
         factor = 1
+    elif 4 in data.display:
+        factor = 4
+    else:
+        factor = 2
     z = zoom*factor
     limit = SIZE//factor
     left = center[0]/factor-width/(2*z)
