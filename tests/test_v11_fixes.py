@@ -455,7 +455,7 @@ assert.equal(category({category:"unknown"}).color, "#586577");
 
 class SmallBoundaryAndUITests(unittest.TestCase):
     def test_version_is_1_3_2(self):
-        self.assertEqual(version.VERSION, "1.4")
+        self.assertEqual(version.VERSION, "1.4.1")
 
     def test_scale_length_float_rounding_edge(self):
         # Previously raised ValueError: max() iterable argument is empty

@@ -51,8 +51,6 @@ a = Analysis(
         'smtplib',
         'venv',
         'ensurepip',
-        'decimal',
-        '_decimal',
         'bz2',
         '_bz2',
         'lzma',
@@ -66,7 +64,6 @@ a = Analysis(
         'numpy.polynomial',
         'numpy.random',
         'numpy.fft',
-        'numpy.ma',
         'numpy.ctypeslib',
         'psutil',
         'PIL._avif',
@@ -104,7 +101,7 @@ def _drop_binary(item):
         or dest.startswith('pil/_imagingft')
         or dest.startswith('numpy/random/')
         or dest.startswith('numpy/fft/')
-        or dest in ('_decimal.pyd', '_bz2.pyd', '_lzma.pyd', 'pyexpat.pyd', '_elementtree.pyd')
+        or dest in ('_bz2.pyd', '_lzma.pyd', 'pyexpat.pyd', '_elementtree.pyd')
         or 'libcrypto-3' in dest
         or dest.startswith('_hashlib')
     )

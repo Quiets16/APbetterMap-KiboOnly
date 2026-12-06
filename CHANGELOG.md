@@ -4,6 +4,15 @@
 
 ---
 
+## v1.4.1（2026-12-07）
+
+### 🛠️ 打包版定位与图像插件紧急修复
+- **修复打包版定位循环报错（`ModuleNotFoundError: No module named 'numpy.ma'`）**：v1.4 打包裁剪误排除 `numpy.ma`，导致 NumPy 2.x 的 `np.unique` / `np.percentile` 懒加载失败，进而引发航向估计（定位线程连续出错停摆）、小地图校准抓屏失败、骑乘识别与星结识别异常；现已从 `APbetterMap-KiboOnly.spec` 恢复 `numpy.ma`。
+- **修复打包版 Pillow PNG/ICO 插件加载失败**：v1.4 误排除 `decimal` / `_decimal`（`PIL.PngImagePlugin` 通过 `fractions` 依赖 `decimal`），导致打包版无法读取 `assets/special_kibo.png`、POI 图标 PNG 与手机同步页 PNG 输出；现已恢复 `decimal` / `_decimal` 及 `_decimal.pyd`。
+- **新增打包裁剪防回归单测**：在 `tests/test_bundle.py` 解析 `APbetterMap-KiboOnly.spec` 的 `excludes` 并在模拟禁用环境下校验 NumPy 与 Pillow PNG/ICO 关键运行时路径，避免后续裁剪再次误删必需依赖。
+
+---
+
 ## v1.4（2026-12-06）
 
 ### 🔍 扫图页奇波筛选定位 & 右下角地图切换
