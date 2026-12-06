@@ -3,13 +3,13 @@ from pathlib import Path
 import tempfile
 from time import perf_counter
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
-from bsm.calibrate import (calibrate_cloud_minimap, crop_roi, detect_minimap, game_viewport,
-                           mobile_prior_circle, prior_circle, roi_bounds, search_size)
+from bsm.calibrate import (calibrate_cloud_minimap, calibrate_minimap, crop_roi, detect_minimap,
+                           game_viewport, mobile_prior_circle, prior_circle, roi_bounds, search_size)
 from bsm.capture import Capture, capture_roi
 from bsm import config
 from bsm.mapdata import read_image
@@ -246,6 +246,43 @@ class CalibrationTests(unittest.TestCase):
         self.assertIsNotNone(det)
         self.assertEqual(source, "prior")
         self.assertLessEqual(math.hypot(det[0] - cx, det[1] - (cy + 80)), 8.0)
+
+    def test_ultrawide_shifted_minimap_detected_by_band_search(self):
+        w, h = 3440, 1440
+        sw, sh = search_size(w, h)
+        px, py, pr = prior_circle(w, h)
+        # 21:9 带鱼屏小地图圆心右移 ~42px，超出默认 prior 0.05 容差
+        cx, cy, r = px + 42.0, py, pr
+        frame = np.full((sh, sw, 3), 90, dtype=np.uint8)
+        cv2.circle(frame, (round(cx), round(cy)), round(r), (235, 235, 235), 2)
+        with patch("bsm.calibrate.minimap_visible", return_value=True):
+            det, source = calibrate_minimap(frame, (w, h))
+        self.assertIsNotNone(det)
+        self.assertEqual(source, "band")
+        self.assertLessEqual(math.hypot(det[0] - cx, det[1] - cy), 4.0)
+
+    def test_capture_calibrate_clips_around_adjacent_overlay(self):
+        cap = Capture()
+        w, h = 1920, 1080
+        px, py, pr = prior_circle(w, h)
+        _, _, expected_right, _ = roi_bounds(px, py, pr)
+        # 模拟未隐身的悬浮窗紧贴小地图右侧边缘，挡住 search_size 右半部但不挡小地图本身
+        cap.overlay_rect = (expected_right + 16, 0, 300, 300)
+        grabbed = []
+
+        def fake_grab(roi):
+            grabbed.append(roi)
+            img = np.full((roi["height"], roi["width"], 3), 85, dtype=np.uint8)
+            cv2.circle(img, (round(px), round(py)), round(pr), (235, 235, 235), 2)
+            return img
+
+        cap._grab = fake_grab
+        with patch("bsm.calibrate.minimap_visible", return_value=True):
+            cap._calibrate(0, 0, w, h, f"{w}x{h}")
+        self.assertIsNotNone(cap.circle)
+        self.assertTrue(grabbed)
+        self.assertLessEqual(grabbed[0]["width"], expected_right + 16)
+        self.assertLessEqual(math.hypot(cap.circle[0] - px, cap.circle[1] - py), 4.0)
 
 
 if __name__ == "__main__":

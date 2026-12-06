@@ -30,7 +30,7 @@ from .mount import MountState
 from .overlay import FloatingController
 from .render import (METERS_PER_PIXEL, SPECIAL_KIBO_BASE_SIZE, camera_icon, compact_window_icon,
                      follow_icon, help_icon, hud_minus_icon, hud_plus_icon,
-                     menu_icon, phone_icon, pin, special_kibo_pin, sweep_icon, theme_icon)
+                     last_located_marker, menu_icon, phone_icon, pin, special_kibo_pin, sweep_icon, theme_icon)
 from .route_panel import RoutePanelMixin
 from .settings_panel import SettingsPanelMixin
 from .store import SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, UserStore
@@ -82,6 +82,7 @@ class MapWindow(
         self.trail = deque(maxlen=35)
         self.center = (SIZE / 2, SIZE / 2)
         self.drag_origin = self.preview_zoom = None
+        self.dragged = False
         self._was_zoomed = False
         self._pre_collapse_zoom = None
         self._pre_collapse_preview_zoom = None
@@ -134,6 +135,7 @@ class MapWindow(
         self.last_located_fix = None
         self.special_spot_items = {}
         self._special_kibo_photo = None
+        self._last_player_photo = None
         self.catch_gallery = None
         self._gallery_source = None
         self._gallery_photo = None
@@ -351,6 +353,7 @@ class MapWindow(
         self.map_item = c.create_image(0, 0, anchor="nw")
         self.trail_items = []
         self.ring = c.create_oval(0, 0, 0, 0, outline=C.ACCENT, width=2, state="hidden")
+        self.last_player = c.create_image(0, 0, state="hidden")
         self.player = c.create_image(0, 0, state="hidden")
         self.player_photos = {}
         self.scale_font = tkfont.Font(c, family="Microsoft YaHei UI", size=10)
@@ -449,6 +452,12 @@ class MapWindow(
             size = round(SPECIAL_KIBO_BASE_SIZE * max(1.0, widgets.SCALE))
             self._special_kibo_photo = ImageTk.PhotoImage(special_kibo_pin(size), master=self.root)
         return self._special_kibo_photo
+
+    def last_located_image(self):
+        if self._last_player_photo is None:
+            size = round(48 * max(1.0, widgets.SCALE))
+            self._last_player_photo = ImageTk.PhotoImage(last_located_marker(size), master=self.root)
+        return self._last_player_photo
 
     def make_list(self, parent):
         listing = DarkList(parent, lambda i: self.jump(listing.points[i]), self.pin_image)
@@ -907,6 +916,12 @@ class MapWindow(
             self.refresh_routes_ui()
 
     REGION_ZOOM_FACTOR = {"xll": 2.0}
+    LOCATE_MIN_ZOOM = 0.75
+
+    def _locate_zoom(self, region=None):
+        """点击「定位」时采用的最低放大倍率（村子按区域缩放系数同比放大）。"""
+        reg = self.region if region is None else region
+        return min(5.0, self.LOCATE_MIN_ZOOM * self.REGION_ZOOM_FACTOR.get(reg, 1.0))
 
     def swap_region_zoom(self, old, new):
         """每张地图分别记住展开态和小窗态的缩放；没调过的区域用按区域调整后的默认值。"""
@@ -949,9 +964,16 @@ class MapWindow(
             region, tx, ty, is_live = target
             if region != self.region and region in REGIONS:
                 self.set_region(region)
-            if not is_live and self.preview_zoom is None:
-                self.preview_zoom = self.zoom
-            self.center = self.clamped(tx, ty)
+            locate_z = self._locate_zoom(region)
+            if is_live:
+                self.zoom = max(self.zoom, locate_z)
+                self.preview_zoom = None
+                target_z = self.zoom
+            else:
+                target_z = max(self._expanded_view_zoom(), locate_z)
+                self.preview_zoom = target_z
+                self.zoom = max(self.zoom, target_z)
+            self.center = self.clamped(tx, ty, zoom=target_z)
         else:
             self.preview_zoom = None
             min_x, min_y, max_x, max_y = self._layer_bounds()
@@ -967,7 +989,7 @@ class MapWindow(
             self.sweep_button.tip = f"开启或暂停今日奇波扫图（{sw_key}）"
         if hasattr(self, "follow_button"):
             loc_key = cfg.get("locate_hotkey") or "F"
-            self.follow_button.tip = f"定位并跟随当前/最后一次位置（{loc_key}）"
+            self.follow_button.tip = f"放大定位并跟随当前/最后一次位置（{loc_key}）"
         if hasattr(self, "compact_button"):
             self.compact_button.tip = f"收起为穿透小窗 ({cfg['hotkey']})"
 
@@ -1050,7 +1072,7 @@ class MapWindow(
         self.request_draw()
 
     def toggle_follow(self):
-        """智能合一的定位/跟随控制：未跟随时回中并开启跟随；已在跟随时若视角偏离或跨区先飞回目标，否则解除跟随。"""
+        """智能合一的定位/跟随控制：未跟随时放大回中并开启跟随；已在跟随时若视角偏离、跨区或缩放过小先飞回并放大，否则解除跟随。"""
         if not self.follow:
             self.recenter()
             return
@@ -1058,8 +1080,10 @@ class MapWindow(
         if target is not None:
             region, tx, ty, _is_live = target
             cx, cy = self.center
-            dist_px = math.hypot(cx - tx, cy - ty) * self.view_zoom()
-            if region != self.region or dist_px > 6.0:
+            cur_z = self._expanded_view_zoom()
+            clx, cly = self.clamped(tx, ty, zoom=cur_z)
+            dist_px = min(math.hypot(cx - tx, cy - ty), math.hypot(cx - clx, cy - cly)) * cur_z
+            if region != self.region or dist_px > 6.0 or cur_z < self._locate_zoom(region) - 1e-6:
                 self.recenter()
                 return
         self.follow = False
@@ -1091,6 +1115,8 @@ class MapWindow(
     def _next_poll_ms(self, animating):
         if animating or self.drag_origin is not None:
             return 40
+        if getattr(self, "_update_downloading", False):
+            return 60
         if self.lan is not None and self.lan_clients > 0:
             return 40
         if self.overlay_snapshot[0] is None and (self.overlay.minimized or not self.maps):
@@ -1212,6 +1238,11 @@ class MapWindow(
                     self.autosprint.pause_for(2.5, now_event)
                     action = self.catch_monitor.evaluate(cf_payload, now_event, shot=catch_bgr)
                     self._apply_catch_action(action)
+                elif event == "catch_pause":
+                    if self.sweep.catch_screenshot:
+                        self._apply_catch_action(self.catch_monitor.flush_pending(perf_counter()))
+                    else:
+                        self.catch_monitor.reset()
                 elif event == "catch_clear":
                     if self.sweep.catch_screenshot:
                         self._apply_catch_action(self.catch_monitor.flush_on_exit(perf_counter()))

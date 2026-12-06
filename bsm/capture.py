@@ -521,6 +521,7 @@ class Capture:
         self.logged_calibration = None
         self._last_grab_safe_warn = -1e9
         self._window_snapshot = (None, None, None)
+        self.overlay_rect = None
         self.calibration = load()["calibration"]
 
     def close(self):
@@ -741,6 +742,13 @@ class Capture:
             return None
         return self._grab_safe(dict(left=left + vx, top=top + vy, width=vw, height=vh))
 
+    def occluded(self, left, top, width, height):
+        """检查给定屏幕区域是否与当前未隐身的悬浮小窗重叠。"""
+        if not self.overlay_rect:
+            return False
+        from .overlay import intersects_roi
+        return intersects_roi(self.overlay_rect, (left, top, width, height), margin=0)
+
     def _calibrate(self, left, top, width, height, size, *, recover=False, cloud_frame=None):
         if self.cloud:
             frame = (cloud_frame if cloud_frame is not None
@@ -761,21 +769,46 @@ class Capture:
                 self.circle_source = "default"
                 self.check_cache = False
                 return
-        from .calibrate import search_size
+        from .calibrate import prior_circle, roi_bounds, search_size
         sw, sh = search_size(width, height)
-        if min(sw, sh) < 20:
-            return
-        frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+        clipped_search = self.occluded(left, top, sw, sh)
+        search_areas = [(sw, sh)]
+        if clipped_search:
+            # 保留客户区左上角原点，避开邻近悬浮小窗尝试左侧/上方未遮挡子区域继续校准。
+            ox, oy, _, _ = self.overlay_rect
+            clear_width = max(0, ox - left)
+            clear_height = max(0, oy - top)
+            _, _, expected_right, expected_bottom = roi_bounds(
+                *(self.circle or prior_circle(width, height))
+            )
+            search_areas = sorted(
+                [(clear_width, sh), (sw, clear_height)],
+                key=lambda area: (area[0] >= expected_right and area[1] >= expected_bottom,
+                                  area[0] * area[1]),
+                reverse=True,
+            )
         cached = self.circle if self.check_cache and not recover else None
         cal_fn = globals().get("calibrate_minimap")
         if cal_fn is None:
             from .calibrate import calibrate_minimap as cal_fn
             globals()["calibrate_minimap"] = cal_fn
-        detection, source = cal_fn(frame, (width, height), cached,
-                                   prefer_hough=recover and mode == 0)
-        self.check_cache = False
-        if detection is not None:
+        for area_w, area_h in search_areas:
+            if min(area_w, area_h) < 20:
+                continue
+            frame = self._grab(dict(left=left, top=top, width=area_w, height=area_h))
+            detection, source = cal_fn(frame, (width, height), cached,
+                                       prefer_hough=recover and mode == 0)
+            if detection is None:
+                continue
+            if clipped_search:
+                _, _, right, bottom = roi_bounds(*detection[:3])
+                if right > area_w or bottom > area_h:
+                    continue
+            self.check_cache = False
             self._use_circle(size, detection[:3], source)
+            return
+        if not clipped_search and min(sw, sh) >= 20:
+            self.check_cache = False
 
     def grab(self, now, calibrating=lambda: None, *, defer_recovery=False):
         from mss.exception import ScreenShotError

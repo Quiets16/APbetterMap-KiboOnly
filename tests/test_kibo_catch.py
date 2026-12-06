@@ -205,6 +205,55 @@ class KiboCatchTests(unittest.TestCase):
         self.assertIsNone(monitor.evaluate(f_weak, now=30.0, shot=shot_fast))
         self.assertIsNone(monitor.flush_on_exit(now=30.15))
 
+    def test_catch_monitor_blocks_duplicate_after_pause_and_fingerprint_across_reset(self):
+        def _make_numbered_catch(title_text, stat_rows, bg_shift=0):
+            img = _make_catch_canvas(w=1280, h=720, rainbow=False, gold_only=True,
+                                     bg=(170 + bg_shift, 140, 150))
+            cv2.putText(img, title_text, (45, 78), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (250, 250, 250), 2)
+            cv2.rectangle(img, (480, 462), (800, 550), (242, 242, 245), -1)
+            for idx, text in enumerate(stat_rows):
+                cv2.putText(img, text, (495, 488 + idx * 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (55, 65, 80), 2)
+            return img
+
+        mon = CatchMonitor(cooldown_seconds=5.0, stable_diff_threshold=3.2, settle_frames=2)
+        shot_a1 = _make_numbered_catch("66 YISE-A", ("HP 6947  ATK 418", "DEF 238  BRK 288", "CR 16.8  EX 138"), 0)
+        shot_a2 = _make_numbered_catch("66 YISE-A", ("HP 6947  ATK 418", "DEF 238  BRK 288", "CR 16.8  EX 138"), 4)
+        shot_b = _make_numbered_catch("42 XING-B", ("HP 3576  ATK 159", "DEF 204  BRK 160", "CR 14.9  EX 54"), 0)
+
+        fa = CatchFrame(True, True, prefix="异色", name="异色布鲁达", shiny=False, strong_anchor=True,
+                        frame_diff=1.1, sharpness=16.0)
+        self.assertIsNone(mon.evaluate(fa, now=10.0, shot=shot_a1))
+        act1 = mon.evaluate(fa, now=10.15, shot=shot_a1)
+        self.assertIsNotNone(act1)
+        self.assertEqual(act1[0], "new")
+        mon.bind_id("cid_1")
+
+        # 场景 1：结算页停留超过 5 秒冷却期间切窗/查看详情触发 flush_pending，切回同一结算页不得再截第二张
+        self.assertIsNone(mon.flush_pending(now=12.0))
+        self.assertIsNone(mon.evaluate(fa, now=17.5, shot=shot_a2))
+        self.assertIsNone(mon.evaluate(fa, now=17.65, shot=shot_a2))
+        # 但若延迟识别出三星闪光，仍应原地 upgrade 同一条记录 cid_1
+        fa_shiny = CatchFrame(True, True, prefix="异色", name="异色布鲁达", shiny=True, strong_anchor=True,
+                              frame_diff=0.6, sharpness=17.0)
+        up = mon.evaluate(fa_shiny, now=17.8, shot=shot_a2)
+        self.assertIsNotNone(up)
+        self.assertEqual(up[:2], ("upgrade", "cid_1"))
+
+        # 场景 2：即使意外触发了硬 reset (flush_on_exit)，45s 内同一只奇波的相同属性指纹仍应被拦截
+        self.assertIsNone(mon.flush_on_exit(now=18.0))
+        self.assertIsNone(mon.evaluate(fa, now=24.0, shot=shot_a2))
+        self.assertIsNone(mon.evaluate(fa, now=24.15, shot=shot_a2))
+        self.assertIsNone(mon.flush_on_exit(now=24.3))
+
+        # 场景 3：真正抓到另一只不同奇波（属性/名称不同），正常记录新条目
+        fb = CatchFrame(True, True, prefix="星彩", name="星彩雷灵苞", shiny=False, strong_anchor=True,
+                        frame_diff=1.0, sharpness=17.0)
+        self.assertIsNone(mon.evaluate(fb, now=30.0, shot=shot_b))
+        act_b = mon.evaluate(fb, now=30.15, shot=shot_b)
+        self.assertIsNotNone(act_b)
+        self.assertEqual(act_b[0], "new")
+        self.assertEqual(act_b[1].name, "星彩雷灵苞")
+
     def test_frame_quality_metrics_and_text_enhancers(self):
         img1 = _make_catch_canvas(w=1280, h=720, rainbow=True, bg=(185, 130, 160))
         img2 = img1.copy()

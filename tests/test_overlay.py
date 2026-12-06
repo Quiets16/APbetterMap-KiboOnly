@@ -121,7 +121,7 @@ class OverlayMathTests(unittest.TestCase):
         ctrl.mode = "compact"
         ctrl.handle.show_at = Mock()
         client = (0, 0, 2560, 1440)
-        hint = "Ctrl+M 展开/小窗 · Ctrl+S 扫图"
+        hint = "Ctrl+M 展开/小窗 · Ctrl+Alt+S 扫图"
         with patch.object(ctrl, "screen_bounds", return_value=(0, 0, 2560, 1440)), \
              patch.object(capture, "window_client", return_value=client):
             ctrl.sync_compact_geometry(1, (1, client, None))
@@ -138,7 +138,7 @@ class OverlayMathTests(unittest.TestCase):
             ctrl.settings["auto_sprint_hotkey"] = "Ctrl+Alt+E"
             self.assertEqual(
                 ctrl.shortcut_reminder(20),
-                ("Ctrl+M 展开/小窗 · Ctrl+S 扫图 · Ctrl+Alt+Q 切人 · Ctrl+Alt+E 冲刺", False),
+                ("Ctrl+M 展开/小窗 · Ctrl+Alt+S 扫图 · Ctrl+Alt+Q 切人 · Ctrl+Alt+E 冲刺", False),
             )
 
         # No game running defaults to top-right corner at max 600x600 size and stays on screen

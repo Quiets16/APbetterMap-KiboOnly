@@ -152,9 +152,56 @@ def default_ocr_notice():
     return _DEFAULT_OCR.notice
 
 
+def default_ocr_available():
+    """返回进程内默认 WinRT OCR 当前是否可用（不主动触发重初始化，供骑乘识别零阻塞判断）。"""
+    return not _DEFAULT_OCR.unavailable
+
+
 def ensure_default_ocr():
     _DEFAULT_OCR.initialize()
     return _DEFAULT_OCR.notice
+
+
+def _catch_stat_fingerprint(frame_bgr):
+    """提取结算页中央属性数值栏与左上角等级名称区的高通文本指纹，用于跨中断防重截。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return None
+    h, w = frame_bgr.shape[:2]
+    if h < 120 or w < 200:
+        return None
+    import cv2
+    import numpy as np
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    cx = w * 0.5
+    sx1 = max(0, int(round(cx - 0.22 * h)))
+    sx2 = min(w, int(round(cx + 0.22 * h)))
+    sy1 = max(0, int(round(0.64 * h)))
+    sy2 = min(h, int(round(0.77 * h)))
+    if sy2 - sy1 < 16 or sx2 - sx1 < 32:
+        return None
+    stat_crop = cv2.resize(gray[sy1:sy2, sx1:sx2], (160, 48), interpolation=cv2.INTER_AREA)
+    hp_stat = stat_crop.astype(np.float32) - cv2.GaussianBlur(stat_crop, (0, 0), 3.0).astype(np.float32)
+    tx1 = max(0, int(round(0.02 * h)))
+    tx2 = min(w, int(round(0.45 * h)))
+    ty1 = max(0, int(round(0.06 * h)))
+    ty2 = min(h, int(round(0.15 * h)))
+    if ty2 - ty1 >= 10 and tx2 - tx1 >= 24:
+        tl_crop = cv2.resize(gray[ty1:ty2, tx1:tx2], (120, 24), interpolation=cv2.INTER_AREA)
+        hp_tl = tl_crop.astype(np.float32) - cv2.GaussianBlur(tl_crop, (0, 0), 2.5).astype(np.float32)
+        vec = np.concatenate([hp_stat.ravel(), hp_tl.ravel()])
+    else:
+        vec = hp_stat.ravel()
+    norm = float(np.linalg.norm(vec))
+    if norm < 20.0:
+        return None
+    return vec / norm
+
+
+def _fingerprint_similarity(fp_a, fp_b):
+    if fp_a is None or fp_b is None or fp_a.shape != fp_b.shape:
+        return 0.0
+    import numpy as np
+    return float(np.dot(fp_a, fp_b))
 
 
 def _is_rainbow_circle(patch_bgr, cx, cy, radius):
@@ -447,11 +494,14 @@ class CatchMonitor:
     - 已落盘后若继续停留并识别出新属性或更稳静止帧，仅升级覆盖当前记录。"""
 
     def __init__(self, cooldown_seconds=5.0, *, stable_diff_threshold=3.2,
-                 settle_frames=2, max_buffer_seconds=0.9):
+                 settle_frames=2, max_buffer_seconds=0.9, dedup_window_seconds=45.0,
+                 dedup_similarity=0.985):
         self.cooldown_seconds = float(cooldown_seconds)
         self.stable_diff_threshold = float(stable_diff_threshold)
         self.settle_frames = max(1, int(settle_frames))
         self.max_buffer_seconds = max(0.2, float(max_buffer_seconds))
+        self.dedup_window_seconds = max(self.cooldown_seconds, float(dedup_window_seconds))
+        self.dedup_similarity = float(dedup_similarity)
         self._active = False
         self._absent_count = 0
         self._recorded_special = False
@@ -461,6 +511,12 @@ class CatchMonitor:
         self._recorded_stable = False
         self._current_id = None
         self._last_record_mono = -1e9
+        self._last_committed_id = None
+        self._last_committed_prefix = ""
+        self._last_committed_name = ""
+        self._last_committed_shiny = False
+        self._last_committed_stable = False
+        self._last_committed_fp = None
         self._first_special_mono = None
         self._special_hits = 0
         self._stable_streak = 0
@@ -468,6 +524,14 @@ class CatchMonitor:
         self._best_shot = None
         self._best_score = None
         self.last_commit_reason = ""
+
+    def _clear_buffer(self):
+        self._first_special_mono = None
+        self._special_hits = 0
+        self._stable_streak = 0
+        self._best_frame = None
+        self._best_shot = None
+        self._best_score = None
 
     def reset(self):
         self._active = False
@@ -478,15 +542,11 @@ class CatchMonitor:
         self._recorded_name = ""
         self._recorded_stable = False
         self._current_id = None
-        self._first_special_mono = None
-        self._special_hits = 0
-        self._stable_streak = 0
-        self._best_frame = None
-        self._best_shot = None
-        self._best_score = None
+        self._clear_buffer()
 
     def bind_id(self, catch_id):
         self._current_id = catch_id
+        self._last_committed_id = catch_id
 
     def _is_stable(self, frame):
         return frame.frame_diff is not None and frame.frame_diff <= self.stable_diff_threshold
@@ -507,6 +567,17 @@ class CatchMonitor:
             round(float(frame.sharpness or 0.0), 2),
         )
 
+    def _is_duplicate_of_last(self, best, shot, now):
+        """兜底跨会话防重：短时间内若属性数值与名称文本指纹高度一致且前缀无冲突，则判定为同一只奇波。"""
+        if self._last_committed_fp is None or now - self._last_record_mono > self.dedup_window_seconds:
+            return False
+        if best.prefix and self._last_committed_prefix and best.prefix != self._last_committed_prefix:
+            return False
+        fp = _catch_stat_fingerprint(shot)
+        if fp is None:
+            return False
+        return _fingerprint_similarity(fp, self._last_committed_fp) >= self.dedup_similarity
+
     def _commit_buffered(self, now, reason):
         if self._recorded_special or self._best_frame is None:
             return None
@@ -516,20 +587,77 @@ class CatchMonitor:
         if not (best.strong_anchor or self._special_hits >= 2):
             return None
         shot = self._best_shot
+        if self._is_duplicate_of_last(best, shot, now):
+            # 确认仍是同一只奇波结算界面：恢复绑定到原记录，仅在属性/稳定性提升时原地升级，绝不新建第二条。
+            self._recorded_special = True
+            self._recorded_shiny = self._last_committed_shiny
+            self._recorded_prefix = self._last_committed_prefix
+            self._recorded_name = self._last_committed_name
+            self._recorded_stable = self._last_committed_stable
+            self._current_id = self._last_committed_id
+            self._clear_buffer()
+            return self._try_upgrade(best, shot)
         self._recorded_special = True
         self._recorded_shiny = best.shiny
         self._recorded_prefix = best.prefix
         self._recorded_name = best.name
         self._recorded_stable = self._is_stable(best)
         self._last_record_mono = now
+        self._last_committed_prefix = best.prefix
+        self._last_committed_name = best.name
+        self._last_committed_shiny = best.shiny
+        self._last_committed_stable = self._recorded_stable
+        self._last_committed_fp = _catch_stat_fingerprint(shot)
         self.last_commit_reason = reason
-        self._best_frame = None
-        self._best_shot = None
-        self._best_score = None
+        self._clear_buffer()
         return ("new", best, shot)
 
+    def _try_upgrade(self, frame, shot):
+        attr_improved = (
+            (frame.shiny and not self._recorded_shiny)
+            or (frame.prefix and frame.prefix != self._recorded_prefix)
+            or (len(frame.name) > len(self._recorded_name))
+        )
+        no_regress = (
+            (not self._recorded_shiny or frame.shiny)
+            and (not self._recorded_prefix or frame.prefix == self._recorded_prefix)
+        )
+        stability_improved = (
+            not self._recorded_stable
+            and self._stable_streak >= self.settle_frames
+            and no_regress
+            and shot is not None
+        )
+        if (attr_improved or stability_improved) and self._current_id:
+            if frame.shiny:
+                self._recorded_shiny = True
+                self._last_committed_shiny = True
+            if frame.prefix:
+                self._recorded_prefix = frame.prefix
+                self._last_committed_prefix = frame.prefix
+            if len(frame.name) > len(self._recorded_name):
+                self._recorded_name = frame.name
+                self._last_committed_name = frame.name
+            if self._is_stable(frame):
+                self._recorded_stable = True
+                self._last_committed_stable = True
+            new_fp = _catch_stat_fingerprint(shot)
+            if new_fp is not None:
+                self._last_committed_fp = new_fp
+            self.last_commit_reason = "upgrade_attr" if attr_improved else "upgrade_stable"
+            return ("upgrade", self._current_id, frame, shot)
+        return None
+
+    def flush_pending(self, now):
+        """结算页内短暂中断（切窗失焦、点查看详情、偶发 OCR 漏检）：
+        若尚未落盘则保底提交最佳候选帧，但保留已记录会话锁与 _current_id，防止切回后重复截第二张。"""
+        action = self._commit_buffered(now, reason="early_exit")
+        self._clear_buffer()
+        self._absent_count = 0
+        return action
+
     def flush_on_exit(self, now):
-        """在界面提前关闭或小地图恢复瞬间（如玩家秒点跳过）将未落盘的最佳候选帧保底提交。"""
+        """真正退出本次结算会话（小地图恢复/已定位/进入星结/关闭功能）：保底提交并彻底重置会话。"""
         action = self._commit_buffered(now, reason="early_exit")
         self.reset()
         return action
@@ -538,7 +666,7 @@ class CatchMonitor:
         if not frame.is_catch_screen:
             self._absent_count += 1
             if self._absent_count >= 2:
-                return self.flush_on_exit(now)
+                return self.flush_pending(now)
             return None
 
         self._absent_count = 0
@@ -567,30 +695,4 @@ class CatchMonitor:
                     return self._commit_buffered(now, reason="timeout")
             return None
 
-        attr_improved = (
-            (frame.shiny and not self._recorded_shiny)
-            or (frame.prefix and frame.prefix != self._recorded_prefix)
-            or (len(frame.name) > len(self._recorded_name))
-        )
-        no_regress = (
-            (not self._recorded_shiny or frame.shiny)
-            and (not self._recorded_prefix or frame.prefix == self._recorded_prefix)
-        )
-        stability_improved = (
-            not self._recorded_stable
-            and self._stable_streak >= self.settle_frames
-            and no_regress
-            and shot is not None
-        )
-        if (attr_improved or stability_improved) and self._current_id:
-            if frame.shiny:
-                self._recorded_shiny = True
-            if frame.prefix:
-                self._recorded_prefix = frame.prefix
-            if len(frame.name) > len(self._recorded_name):
-                self._recorded_name = frame.name
-            if self._is_stable(frame):
-                self._recorded_stable = True
-            self.last_commit_reason = "upgrade_attr" if attr_improved else "upgrade_stable"
-            return ("upgrade", self._current_id, frame, shot)
-        return None
+        return self._try_upgrade(frame, shot)

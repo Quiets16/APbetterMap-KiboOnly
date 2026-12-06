@@ -12,8 +12,8 @@ from . import capture
 WM_QUIT, WM_HOTKEY = 0x12, 0x312
 MODIFIERS = {"Ctrl": 0x0002, "Alt": 0x0001, "Shift": 0x0004}
 DEFAULT_OVERLAY_KEY = "Ctrl+M"
-DEFAULT_SWEEP_KEY = "Ctrl+S"
-DEFAULT_LOCATE_KEY = "Ctrl+F"
+DEFAULT_SWEEP_KEY = "Ctrl+Alt+S"
+DEFAULT_LOCATE_KEY = "Ctrl+Alt+F"
 FALLBACK_OVERLAY_KEYS = ("Ctrl+M", "Ctrl+Shift+M", "Alt+M", "Ctrl+Alt+M")
 # 常见系统级单 Ctrl 组合：改用游戏/本软件前台作用域监听，避免劫持其他软件的保存/查找等快捷键。
 SYSTEM_SCOPED_COMBOS = frozenset({
@@ -38,6 +38,20 @@ def parse_hotkey(value):
             or not re.fullmatch(r"[A-Z0-9]|F(?:[1-9]|1[0-2])", key)):
         return None
     return "+".join([mod for mod in MODIFIERS if mod.upper() in modifiers] + [key])
+
+
+def parse_ctrl_alt_hotkey(value):
+    """将输入标准化为固定 Ctrl+Alt+<键> 全局热键（支持直接给单键、Ctrl+Alt+键或旧版单 Ctrl/Alt 迁移）。"""
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    *modifiers, key = (part.strip().upper() for part in value.split("+"))
+    if not re.fullmatch(r"[A-Z0-9]|F(?:[1-9]|1[0-2])", key):
+        return None
+    if len(set(modifiers)) != len(modifiers):
+        return None
+    if modifiers and (set(modifiers) - {"CTRL", "ALT"}):
+        return None
+    return f"Ctrl+Alt+{key}"
 
 
 def hotkey_hint(settings):
@@ -117,17 +131,28 @@ class ForegroundHotkeyWatcher:
         return tuple(triggered)
 
 
+def _event_key_token(keycode, keysym=None):
+    if 0x30 <= keycode <= 0x39 or 0x41 <= keycode <= 0x5A:
+        return chr(keycode)
+    if 0x70 <= keycode <= 0x7B:
+        return f"F{keycode - 0x6F}"
+    if isinstance(keysym, str) and keysym.isascii() and re.fullmatch(r"[A-Za-z0-9]|F(?:[1-9]|1[0-2])", keysym):
+        return keysym.upper()
+    return None
+
+
+def event_ctrl_alt_hotkey(keycode, keysym=None):
+    """按键录入时固定生成 Ctrl+Alt+<键>（直接按目标键或 Ctrl+Alt+目标键均可）。"""
+    key = _event_key_token(keycode, keysym=keysym)
+    return f"Ctrl+Alt+{key}" if key else None
+
+
 def event_hotkey(keycode, state, keysym=None):
     """Tk on Windows supplies a virtual-key code, even for shifted digits.
     Alt is 0x20000; 0x8 is NumLock on Windows and must not count as Alt.
     Fallback to keysym when Windows IME sends VK_PROCESSKEY (229)."""
-    if 0x30 <= keycode <= 0x39 or 0x41 <= keycode <= 0x5A:
-        key = chr(keycode)
-    elif 0x70 <= keycode <= 0x7B:
-        key = f"F{keycode - 0x6F}"
-    elif isinstance(keysym, str) and keysym.isascii() and re.fullmatch(r"[A-Za-z0-9]|F(?:[1-9]|1[0-2])", keysym):
-        key = keysym.upper()
-    else:
+    key = _event_key_token(keycode, keysym=keysym)
+    if key is None:
         return None
     mods = [name for name, mask in (("Ctrl", 0x4), ("Alt", 0x20000), ("Shift", 0x1))
             if state & mask]

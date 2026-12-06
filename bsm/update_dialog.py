@@ -3,7 +3,8 @@ import logging
 import os
 from queue import Empty, SimpleQueue
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+from time import monotonic
 import tkinter as tk
 from tkinter import messagebox
 import webbrowser
@@ -19,6 +20,7 @@ from .updater import (
     download_release_zip,
     is_newer_version,
     launch_overwrite_updater,
+    release_zip_filename,
 )
 from .version import VERSION
 from . import widgets
@@ -34,6 +36,17 @@ def _format_bytes(size):
     return f"{val} B"
 
 
+def _format_speed(bps):
+    val = float(bps or 0.0)
+    if val <= 0:
+        return ""
+    if val >= 1024 * 1024:
+        return f"{val / (1024 * 1024):.1f} MB/s"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KB/s"
+    return f"{val:.0f} B/s"
+
+
 class UpdateMixin:
     """软件启动静默查更新、状态栏轻量提示、内置下载与一键解压覆盖更新。"""
 
@@ -41,6 +54,7 @@ class UpdateMixin:
         self._update_events = SimpleQueue()
         self._update_checking = False
         self._update_downloading = False
+        self._update_dl_seq = 0
         self._update_cancel = Event()
         self._latest_release = None
         self._downloaded_zip = None
@@ -85,11 +99,14 @@ class UpdateMixin:
         queue = getattr(self, "_update_events", None)
         if queue is None:
             return
-        for _ in range(32):
+        cur_seq = getattr(self, "_update_dl_seq", 0)
+        latest_progress = None
+        latest_status = None
+        for _ in range(512):
             try:
                 item = queue.get_nowait()
             except Empty:
-                return
+                break
             kind = item[0]
             if kind == "check_ok":
                 _, manual, release = item
@@ -115,20 +132,55 @@ class UpdateMixin:
                     self._update_status_text.set("检查更新失败，请稍后重试")
                     self.status.set(f"检查更新失败：{err_msg}")
             elif kind == "dl_progress":
-                _, done, total = item
-                self._update_download_progress_ui(done, total)
+                done = item[1]
+                total = item[2]
+                speed = item[3] if len(item) > 3 else 0.0
+                seq = item[4] if len(item) > 4 else None
+                if seq is not None and seq != cur_seq:
+                    continue
+                latest_progress = (done, total, speed)
+                latest_status = None
+            elif kind == "dl_status":
+                msg = item[1]
+                seq = item[2] if len(item) > 2 else None
+                if seq is not None and seq != cur_seq:
+                    continue
+                latest_status = msg
             elif kind == "dl_ok":
-                _, zip_path = item
+                zip_path = item[1]
+                seq = item[2] if len(item) > 2 else None
+                if seq is not None and seq != cur_seq:
+                    continue
+                latest_progress = None
+                latest_status = None
                 self._update_downloading = False
                 self._downloaded_zip = zip_path
                 self._sync_update_dialog_buttons(f"下载完成：{zip_path.name}，可点击「一键解压并重启更新」")
             elif kind == "dl_cancelled":
+                seq = item[1] if len(item) > 1 else None
+                if seq is not None and seq != cur_seq:
+                    continue
+                latest_progress = None
+                latest_status = None
                 self._update_downloading = False
-                self._sync_update_dialog_buttons("已取消下载")
+                self._sync_update_dialog_buttons("已取消下载（已保留断点缓存，下次可继续下载）")
             elif kind == "dl_err":
-                _, err_msg = item
+                err_msg = item[1]
+                seq = item[2] if len(item) > 2 else None
+                if seq is not None and seq != cur_seq:
+                    continue
+                latest_progress = None
+                latest_status = None
                 self._update_downloading = False
-                self._sync_update_dialog_buttons(f"下载失败：{err_msg}（可改用浏览器或云盘下载）")
+                self._sync_update_dialog_buttons(f"下载失败：{err_msg}（可再次点击断点续传，或改用浏览器/云盘下载）")
+
+        if getattr(self, "_update_downloading", False):
+            if latest_progress is not None:
+                self._update_download_progress_ui(*latest_progress)
+            if latest_status is not None:
+                win = getattr(self, "update_dialog", None)
+                if win is not None and win.winfo_exists():
+                    self._upd_dl_status.set(latest_status)
 
     def _show_update_pill(self, tag):
         pill = getattr(self, "update_badge_btn", None)
@@ -218,7 +270,15 @@ class UpdateMixin:
         footer.pack(side="bottom", fill="x", pady=(6, 0))
         self._upd_progress_bar = FluentProgressBar(footer, background=C.PANEL)
         self._upd_progress_bar.pack(fill="x", pady=(0, 4))
-        self._upd_dl_status = tk.StringVar(value="可直接下载并一键解压覆盖（自动保留 data/ 与 config.json），或手动跳转下载")
+        default_hint = "可直接下载并一键解压覆盖（自动保留 data/ 与 config.json），或手动跳转下载"
+        try:
+            updates_dir = self._root_dir() / "updates"
+            safe_name = release_zip_filename(release)
+            if (updates_dir / f"{safe_name}.part").is_file() and (updates_dir / f"{safe_name}.part.meta").is_file():
+                default_hint = "检测到上次未完成的断点缓存，点击「下载更新」将继续续传"
+        except Exception:  # noqa: BLE001
+            pass
+        self._upd_dl_status = tk.StringVar(value=default_hint)
         tk.Label(
             footer, textvariable=self._upd_dl_status, bg=C.PANEL, fg=C.MUTED,
             anchor="w", justify="left", font=("Microsoft YaHei UI", 8),
@@ -263,16 +323,18 @@ class UpdateMixin:
 
         self._sync_update_dialog_buttons()
 
-    def _update_download_progress_ui(self, done, total):
+    def _update_download_progress_ui(self, done, total, speed=0.0):
         win = getattr(self, "update_dialog", None)
         if win is None or not win.winfo_exists():
             return
+        speed_text = _format_speed(speed)
+        speed_suffix = f" · {speed_text}" if speed_text else ""
         if total and total > 0:
             self._upd_progress_bar.set_progress(done, total)
             pct = min(100.0, done * 100.0 / total)
-            self._upd_dl_status.set(f"正在下载：{_format_bytes(done)} / {_format_bytes(total)} ({pct:.0f}%)")
+            self._upd_dl_status.set(f"正在下载：{_format_bytes(done)} / {_format_bytes(total)} ({pct:.0f}%){speed_suffix}")
         else:
-            self._upd_dl_status.set(f"正在下载：{_format_bytes(done)}…")
+            self._upd_dl_status.set(f"正在下载：{_format_bytes(done)}{speed_suffix}…")
 
     def _sync_update_dialog_buttons(self, status_msg=None):
         win = getattr(self, "update_dialog", None)
@@ -314,32 +376,67 @@ class UpdateMixin:
             if release is not None:
                 webbrowser.open(release.html_url or GITHUB_RELEASES_URL)
             return
+        self._update_dl_seq = getattr(self, "_update_dl_seq", 0) + 1
+        dl_seq = self._update_dl_seq
         self._update_downloading = True
-        self._update_cancel.clear()
+        cancel_event = Event()
+        self._update_cancel = cancel_event
         self._downloaded_zip = None
         self._sync_update_dialog_buttons("正在连接下载服务器…")
         target_dir = self._root_dir() / "updates"
 
+        prog_lock = Lock()
+        prog_state = {
+            "last_emit": 0.0,
+            "win_t": None,
+            "win_bytes": 0,
+            "speed": 0.0,
+        }
+
         def _on_progress(done, total):
-            self._update_events.put(("dl_progress", done, total))
+            now = monotonic()
+            with prog_lock:
+                if prog_state["win_t"] is None:
+                    prog_state["win_t"] = now
+                    prog_state["win_bytes"] = done
+                else:
+                    dt = now - prog_state["win_t"]
+                    if dt >= 0.4:
+                        delta = done - prog_state["win_bytes"]
+                        if delta >= 0:
+                            inst = delta / dt
+                            prev = prog_state["speed"]
+                            prog_state["speed"] = inst if prev <= 0 else (prev * 0.55 + inst * 0.45)
+                        prog_state["win_t"] = now
+                        prog_state["win_bytes"] = done
+                is_edge = (done == 0) or (total is not None and total > 0 and done >= total)
+                if not is_edge and (now - prog_state["last_emit"]) < 0.08:
+                    return
+                prog_state["last_emit"] = now
+                speed = prog_state["speed"]
+            self._update_events.put(("dl_progress", done, total, speed, dl_seq))
+
+        def _on_status(msg):
+            self._update_events.put(("dl_status", str(msg), dl_seq))
 
         def _worker():
             try:
                 path = download_release_zip(
                     release, target_dir,
                     progress_cb=_on_progress,
-                    cancel_event=self._update_cancel,
+                    cancel_event=cancel_event,
+                    status_cb=_on_status,
                 )
-                self._update_events.put(("dl_ok", path))
+                self._update_events.put(("dl_ok", path, dl_seq))
             except DownloadCancelled:
                 logging.info("用户取消下载更新包")
-                self._update_events.put(("dl_cancelled",))
+                self._update_events.put(("dl_cancelled", dl_seq))
             except (NetworkError, UpdateError, OSError) as error:
                 logging.warning("下载更新包失败: %s", error)
-                self._update_events.put(("dl_err", str(error)))
+                self._update_events.put(("dl_err", str(error), dl_seq))
             except Exception as error:  # noqa: BLE001
                 logging.exception("下载更新包发生未预期异常")
-                self._update_events.put(("dl_err", str(error)))
+                self._update_events.put(("dl_err", str(error), dl_seq))
 
         Thread(target=_worker, name="下载更新", daemon=True).start()
 

@@ -23,7 +23,7 @@ _RUNTIME_SYMBOLS = None
 _LAZY_EXPORTS = frozenset({
     "cv2", "np", "Capture", "configure_process", "load", "setup_logging",
     "estimate_heading", "analyze_catch_frame", "compute_frame_quality",
-    "default_ocr_notice", "is_bottom_white_panel",
+    "default_ocr", "default_ocr_available", "default_ocr_notice", "is_bottom_white_panel",
     "detect_minimap_special_kibo", "MountMonitor", "MountState",
     "detect_mount_state", "inspect_mobile_mount_state", "inspect_mount_state",
     "StarBondMonitor", "StarBondObservation", "inspect_star_bond_button",
@@ -75,6 +75,8 @@ def _load_runtime_symbols():
         from bsm.kibo_catch import (
             analyze_catch_frame as _analyze_catch_frame,
             compute_frame_quality as _compute_frame_quality,
+            default_ocr as _default_ocr,
+            default_ocr_available as _default_ocr_available,
             default_ocr_notice as _default_ocr_notice,
             is_bottom_white_panel as _is_bottom_white_panel,
         )
@@ -122,6 +124,8 @@ def _load_runtime_symbols():
             "estimate_heading": _estimate_heading,
             "analyze_catch_frame": _analyze_catch_frame,
             "compute_frame_quality": _compute_frame_quality,
+            "default_ocr": _default_ocr,
+            "default_ocr_available": _default_ocr_available,
             "default_ocr_notice": _default_ocr_notice,
             "is_bottom_white_panel": _is_bottom_white_panel,
             "detect_minimap_special_kibo": _detect_minimap_special_kibo,
@@ -186,6 +190,7 @@ class LiveWorker:
         self._target_dirty = Event()
         self.manual_hwnd = None
         self.preferred_window = None
+        self.overlay_rect = None
         self.sampling_paused = set()
         self.sampling_errors = defaultdict(deque)
         for _feat in ("抓捕识别", "骑乘识别", "小地图特殊奇波", "星结识别"):
@@ -361,6 +366,8 @@ class LiveWorker:
         previous_window = (None, None, None)
         next_catch_check = 0.0
         catch_screen_active = False
+        catch_session_open = False
+        catch_absent_frames = 0
         catch_fast_until = 0.0
         prev_catch_thumb = None
         last_catch_reject = ("", -1e9)
@@ -414,6 +421,7 @@ class LiveWorker:
                 self.status("正在校准小地图")
 
             previous_key = getattr(capture, "client_key", None)
+            capture.overlay_rect = self.overlay_rect
             try:
                 previous_circle = capture.circle
                 defer = tracker.matchable and bool(pending or tracker.candidate)
@@ -554,7 +562,9 @@ class LiveWorker:
                     else:
                         prev_catch_thumb = None
                     if catch_result is not None and catch_result.is_catch_screen:
+                        catch_absent_frames = 0
                         catch_screen_active = True
+                        catch_session_open = True
                         shot = full_frame.copy() if catch_result.is_special else None
                         self.events.put(("catch_frame", (catch_result, shot)))
                     else:
@@ -564,19 +574,30 @@ class LiveWorker:
                                 logging.info("自动截图拦截非结算界面: reason=%s", reason)
                                 last_catch_reject = (reason, start)
                         if catch_screen_active:
-                            catch_screen_active = False
-                            self.events.put(("catch_clear", None))
-                elif (minimap_vis or located or last_star_bond) and (catch_screen_active or prev_catch_thumb is not None):
+                            # 小地图仍未恢复期间（切窗失焦/点查看详情/单帧 OCR 漏检）：连续 2 帧缺失才发软暂停，
+                            # 仅保底提交未落盘缓冲帧而不清空会话锁，彻底防止返回同一结算页后重复截第二张。
+                            catch_absent_frames += 1
+                            if catch_absent_frames >= 2:
+                                catch_screen_active = False
+                                catch_absent_frames = 0
+                                self.events.put(("catch_pause", None))
+                elif ((minimap_vis or located or last_star_bond
+                       or capture_state in ("未找到游戏", "已选窗口已关闭", "目标窗口不可见"))
+                      and (catch_screen_active or catch_session_open or prev_catch_thumb is not None)):
                     prev_catch_thumb = None
                     catch_fast_until = 0.0
-                    if catch_screen_active:
+                    catch_absent_frames = 0
+                    if catch_screen_active or catch_session_open:
                         catch_screen_active = False
+                        catch_session_open = False
                         self.events.put(("catch_clear", None))
-            elif catch_screen_active or prev_catch_thumb is not None:
+            elif catch_screen_active or catch_session_open or prev_catch_thumb is not None:
                 prev_catch_thumb = None
                 catch_fast_until = 0.0
-                if catch_screen_active:
+                catch_absent_frames = 0
+                if catch_screen_active or catch_session_open:
                     catch_screen_active = False
+                    catch_session_open = False
                     self.events.put(("catch_clear", None))
             star_bond_eligible = (
                 self.sweep_active.is_set()
@@ -692,8 +713,15 @@ class LiveWorker:
                             roi_frame, client_size = capture.grab_mount_roi()
                             if roi_frame is None:
                                 return None
+                            use_ocr = default_ocr_available()
                             obs = inspect_mount_state(
-                                roi_frame, client_size, preferred_layout=mount_monitor.preferred_layout
+                                roi_frame,
+                                client_size,
+                                preferred_layout=mount_monitor.preferred_layout,
+                                ocr_fn=default_ocr if use_ocr else None,
+                                ocr_available_fn=default_ocr_available if use_ocr else None,
+                                preferred_text_band=mount_monitor.preferred_text_band,
+                                minimap_visible=minimap_vis,
                             )
                         if start < dismount_suppress_until:
                             if obs.kind == "on_foot":
@@ -709,11 +737,12 @@ class LiveWorker:
                             m = obs.metrics
                             logging.info(
                                 "骑乘状态变化: %s -> %s (kind=%s, reason=%s, layout=%s, "
-                                "s2_v=%s, bg_v=%s, dc=%s, rx=%s, k2=%s, k3=%s, k4=%s, keycaps=%s)",
+                                "s2_v=%s, bg_v=%s, dc=%s, rx=%s, k2=%s, k3=%s, k4=%s, keycaps=%s, ocr=%s)",
                                 last_mount_state.mounted, mstate.mounted, obs.kind, obs.reason, obs.layout,
                                 m.get("s2_v", "-"), m.get("bg_v", "-"), m.get("s2_dc", "-"),
                                 m.get("s2_rx", "-"), m.get("k2", "-"), m.get("k3", "-"), m.get("k4", "-"),
                                 m.get("keycaps", "-"),
+                                f"b{m['ocr_band']}:{m.get('ocr_text', '')}" if "ocr_band" in m else "-",
                             )
                         last_mount_state = mstate
                         self.events.put(("mount_state", mstate))

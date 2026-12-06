@@ -3,9 +3,10 @@ import unittest
 import cv2
 import numpy as np
 
-from bsm.mount import (MOBILE_MAIN_BUTTON, MOBILE_SKILL_BUTTONS, MountMonitor, MountObservation,
-                       MountState, detect_mount_state,
-                       inspect_mobile_mount_state, inspect_mount_state, mount_roi)
+from bsm.mount import (MOBILE_MAIN_BUTTON, MOBILE_SKILL_BUTTONS, MOUNT_TEXT_BANDS, MountMonitor,
+                       MountObservation, MountState, detect_flight_keycaps, detect_mount_state,
+                       inspect_mobile_mount_state, inspect_mount_state, mount_from_text, mount_roi,
+                       mount_text_bands, mount_text_scale)
 
 
 def _draw_circle_slot(img, dx_h, cy_h, *, dark_bg=40, ring_v=None, icon=None,
@@ -342,7 +343,8 @@ class MountTests(unittest.TestCase):
         obs_glare = inspect_mount_state(glare)
         self.assertFalse(obs_glare.state.mounted)
 
-        # 2) Flush right-edge 3-blob row (dx=0.014 like non-HUD UI) must NOT match keycap_triple.
+        # 2) Flush right-edge 3-blob row (dx=0.014 NVIDIA overlay icon + Space/Shift two-button mount)
+        #    must NOT match keycap_triple, and MUST still recognize the genuine two-button mount as keycap_pair!
         edge_ui = np.full((h, w, 3), (85, 115, 70), dtype=np.uint8)
         _draw_circle_slot(edge_ui, 0.144, 0.925, dark_bg=45, ring_v=None, icon="bright")
         _draw_circle_slot(edge_ui, 0.074, 0.925, dark_bg=40, ring_v=None, icon="wing")
@@ -353,6 +355,8 @@ class MountTests(unittest.TestCase):
         cv2.rectangle(edge_ui, (x_edge - 4, y_k - 10), (x_edge + 4, y_k + 2), (250, 250, 250), -1)
         obs_edge = inspect_mount_state(edge_ui)
         self.assertNotEqual(obs_edge.reason, "keycap_triple")
+        self.assertEqual(obs_edge.reason, "keycap_pair")
+        self.assertEqual(obs_edge.state, MountState(True, True))
 
         # 3) Two wide labels over textured bright terrain with NO genuine dark discs must NOT match keycap_pair.
         nodisc = np.full((h, w, 3), (175, 180, 170), dtype=np.uint8)
@@ -364,6 +368,115 @@ class MountTests(unittest.TestCase):
             _draw_keycap(nodisc, dx, "Shift", shadow=True)
         obs_nodisc = inspect_mount_state(nodisc)
         self.assertFalse(obs_nodisc.state.mounted)
+
+    def test_butterfly_two_button_with_right_edge_overlay_icon_16x9_and_4k(self):
+        # 复现 v1.3.1 回归：16:9 下蝴蝶双按钮 Space(0.160)/Shift(0.082) + 右下角 0.016 窄白块（NVIDIA 浮标）
+        for w, h in ((1920, 1080), (2560, 1440), (3840, 2160)):
+            for dash_ready in (True, False):
+                with self.subTest(size=(w, h), dash=dash_ready):
+                    canvas = _make_two_button_flying_canvas(w, h, dash_ready=dash_ready)
+                    y_k = int(round(h - 0.025 * h))
+                    x_edge = int(round(w - 0.016 * h))
+                    half_w = max(2, int(round(0.0045 * h)))
+                    half_h = max(4, int(round(0.008 * h)))
+                    cv2.rectangle(canvas, (x_edge - half_w, y_k - half_h), (x_edge + half_w, y_k + half_h),
+                                  (250, 250, 250), -1)
+                    obs = inspect_mount_state(canvas)
+                    self.assertEqual(obs.kind, "mounted")
+                    self.assertEqual(obs.reason, "keycap_pair")
+                    self.assertEqual(obs.state, MountState(True, dash_ready))
+
+    def test_detects_vertical_flight_keycaps_for_pure_flying_mounts(self):
+        for w, h in ((1920, 1080), (2560, 1440), (3840, 2160)):
+            with self.subTest(size=(w, h)):
+                rx, ry, rw, rh = mount_roi(w, h)
+                full = np.full((h, w, 3), (85, 115, 70), dtype=np.uint8)
+                right = w - round(0.06 * h)
+                base_y = round(0.73 * h)
+                step = round(0.035 * h)
+                key_h = round(0.020 * h)
+                for idx, frac in enumerate((0.061, 0.044, 0.020, 0.020, 0.020, 0.020)):
+                    top = base_y + idx * step
+                    full[top:top + key_h, right - round(frac * h):right] = 245
+                crop = full[ry:ry + rh, rx:rx + rw]
+                obs = inspect_mount_state(crop, (w, h))
+                self.assertEqual(obs.kind, "mounted")
+                self.assertEqual(obs.reason, "flight_keycaps")
+                self.assertEqual(obs.state, MountState(True, False))
+
+                # 裁去下方 4 枚单字母键帽后不得误判飞行 HUD
+                broken = crop.copy()
+                broken[round(0.86 * h) - ry:] = 80
+                self.assertFalse(detect_flight_keycaps(broken, w, h, w - rw, h - rh))
+
+    def test_ocr_text_priority_hot_band_menu_guard_and_fallback(self):
+        # 1) 文字规则：正常骑乘、低分错字步行、骑乘优先于步行、菜单退出与交互词不误触发
+        for txt in ("退出骑乘 T", "出骑乘", "Space Shift", "space"):
+            self.assertEqual(mount_from_text(txt), MountState(True, False), txt)
+        for txt in ("骑乘 开启骑乘轮盘 长按", "开启乘轮盘长按", "开启轮长按 星结奇波", "廾启骑乘轮盘"):
+            self.assertEqual(mount_from_text(txt), MountState(False, False), txt)
+        self.assertEqual(mount_from_text("退出骑乘 开启骑乘轮盘"), MountState(True, False))
+        for txt in ("", None, "退出游戏", "退出登录", "开启宝箱", "编队 F3 F5"):
+            self.assertIsNone(mount_from_text(txt), txt)
+
+        # 2) 分辨率缩放与条带切片覆盖 720p–4K 及带鱼屏
+        for w, h in ((1280, 720), (1920, 1080), (2560, 1600), (3440, 1440), (3840, 2160)):
+            self.assertTrue(1080.0 <= h * mount_text_scale(h) <= 2160.0, (w, h))
+            rx, ry, rw, rh = mount_roi(w, h)
+            bands = list(mount_text_bands(np.zeros((rh, rw, 3), np.uint8), w, h, w - rw, h - rh))
+            self.assertEqual(len(bands), len(MOUNT_TEXT_BANDS), (w, h))
+
+        # 3) OCR 优先识别骑乘 + 同步检测底部 Shift 冲刺状态 + 热条带记忆短路
+        w, h = 2560, 1440
+        rx, ry, rw, rh = mount_roi(w, h)
+        ground_ready = _make_upstream_three_button_ground_canvas(w, h, dash_ready=True)[ry:ry + rh, rx:rx + rw]
+        calls = []
+
+        def ocr_band1(band):
+            calls.append(band.shape)
+            return "退出骑乘 T" if len(calls) == 2 else ""
+
+        obs1 = inspect_mount_state(ground_ready, (w, h), ocr_fn=ocr_band1, minimap_visible=True)
+        self.assertEqual(obs1.kind, "mounted")
+        self.assertEqual(obs1.reason, "ocr_mount")
+        self.assertEqual(obs1.state, MountState(True, True))
+        self.assertEqual(obs1.metrics["ocr_band"], 1)
+        self.assertEqual(len(calls), 2)
+
+        mon = MountMonitor(enter_frames=1)
+        mon.update_observation(obs1)
+        self.assertEqual(mon.preferred_text_band, 1)
+
+        # 下一帧优先扫热条带 1，1 次 OCR 立即短路返回
+        calls.clear()
+        obs2 = inspect_mount_state(
+            ground_ready, (w, h),
+            ocr_fn=lambda band: (calls.append(band.shape) or "退出骑乘"),
+            preferred_text_band=mon.preferred_text_band,
+            minimap_visible=True,
+        )
+        self.assertEqual(obs2.reason, "ocr_mount")
+        self.assertEqual(len(calls), 1)
+
+        # 4) 小地图不可见 + OCR 全无字（打开菜单/大地图/对话）-> 返回 no_hud 安全退场防误按
+        obs_menu = inspect_mount_state(
+            ground_ready, (w, h),
+            ocr_fn=lambda _band: "",
+            ocr_available_fn=lambda: True,
+            minimap_visible=False,
+        )
+        self.assertEqual(obs_menu.kind, "no_hud")
+        self.assertEqual(obs_menu.reason, "ocr_no_hud")
+
+        # 5) 若 OCR 不可用（ocr_available_fn=False），必须无缝回退 CV 而非误判 ocr_no_hud
+        obs_fallback = inspect_mount_state(
+            ground_ready, (w, h),
+            ocr_fn=lambda _band: "",
+            ocr_available_fn=lambda: False,
+            minimap_visible=False,
+        )
+        self.assertEqual(obs_fallback.kind, "mounted")
+        self.assertEqual(obs_fallback.reason, "keycap_triple")
 
 
 if __name__ == "__main__":

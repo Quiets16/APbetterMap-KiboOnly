@@ -92,6 +92,26 @@ class TrackerTest(unittest.TestCase):
         self.assertTrue(tracker.search_due(8.2))
         self.assertEqual(tracker.search_region, "xysg")
 
+    def test_brief_hud_interruption_relocks_locally_on_first_visible_frame(self):
+        anchor = Fix("xysg", 100, 200, 1.74, 0.80, 0.20)
+        relocked = Fix("xysg", 112, 204, 1.74, 0.56, 0.12)
+        matcher = Mock()
+        matcher.local.return_value = anchor
+        matcher.continuity.return_value = relocked
+        matcher.reacquire.return_value = None
+        tracker = Tracker(matcher)
+        tracker.offer_global(anchor, 0.0)
+        with patch("bsm.locator.minimap_visible", return_value=True):
+            self.assertEqual(tracker.step(object(), 0.2)[:2], (anchor, "已定位"))
+        # HUD 短暂消失 1 帧（0.2s）：不吐旧坐标
+        with patch("bsm.locator.minimap_visible", return_value=False):
+            self.assertEqual(tracker.step(object(), 0.4)[:2], (None, "小地图不可见"))
+        # 恢复首帧（距上次定位 0.4s <= 0.5s）：无需 strong 或双帧，直接通过 interrupted_anchor 局部重锁
+        with patch("bsm.locator.minimap_visible", return_value=True):
+            self.assertEqual(tracker.step(object(), 0.6)[:2], (relocked, "已定位"))
+        matcher.continuity.assert_called_once()
+        matcher.reacquire.assert_not_called()
+
 
 class LocalizationTest(unittest.TestCase):
     @classmethod

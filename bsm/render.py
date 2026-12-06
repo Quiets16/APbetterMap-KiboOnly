@@ -362,6 +362,37 @@ def player_marker(heading_step):
 
 
 @lru_cache(maxsize=16)
+def last_located_marker(size=48):
+    """定位丢失后保留在地图上的最后一次定位黄点（高对比描边与柔和暖黄光晕，全图缩放也醒目）。"""
+    out_px = max(24, int(round(size)))
+    k = 4
+    big = out_px * k
+    c = big / 2.0
+    image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+
+    halo = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    halo_r = big * 0.34
+    ImageDraw.Draw(halo).ellipse((c - halo_r, c - halo_r, c + halo_r, c + halo_r), fill=(250, 204, 21, 78))
+    image.alpha_composite(halo.filter(ImageFilter.GaussianBlur(big * 0.075)))
+
+    shadow = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    sh_r = big * 0.175
+    sh_dy = big * 0.025
+    ImageDraw.Draw(shadow).ellipse((c - sh_r, c - sh_r + sh_dy, c + sh_r, c + sh_r + sh_dy),
+                                   fill=(15, 20, 30, 155))
+    image.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(big * 0.032)))
+
+    draw = ImageDraw.Draw(image)
+    outer_r = big * 0.175
+    draw.ellipse((c - outer_r, c - outer_r, c + outer_r, c + outer_r), fill="#3B2B08")
+    core_r = big * 0.155
+    outline_w = max(2, round(big * 0.036))
+    draw.ellipse((c - core_r, c - core_r, c + core_r, c + core_r),
+                 fill="#FACC15", outline="#FFFBEB", width=outline_w)
+    return image.resize((out_px, out_px), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=16)
 def location_pin_icon(size=20, color="#E8ECF3"):
     """绘制顶栏「回到当前位置」单色简图定位图标。"""
     k = 8

@@ -366,20 +366,20 @@ class UISmokeTests(unittest.TestCase):
         self.key("Escape")
         self.assertIsNone(w.hotkey_capture)
 
-        # 自定义自动切人/自动冲刺快捷键（默认未设置，可绑定与清空）
+        # 自定义自动切人/自动冲刺快捷键（默认未设置，直接按单键或 Ctrl+Alt 均自动固定为 Ctrl+Alt+<键>）
         sw_btn = w.hotkey_control("auto_switch_hotkey")[0][0]
         sp_btn = w.hotkey_control("auto_sprint_hotkey")[0][0]
         self.assertEqual((sw_btn.label, sp_btn.label), ("未设置", "未设置"))
         self.press(sw_btn)
-        self.key("a", ord("A"), 0x20004)
+        self.key("a", ord("A"), 0)
         self.assertEqual((sw_btn.label, cfg["auto_switch_hotkey"], w.switch_hotkey.combo), ("Ctrl+Alt+A",) * 3)
         # 冲突提示：自动冲刺不能绑与自动切人相同的键
         self.press(sp_btn)
         self.key("a", ord("A"), 0x20004)
         self.assertEqual(w.overlay_key_notice.get(), "快捷键被占用")
-        # 为自动冲刺绑定可用快捷键
+        # 为自动冲刺绑定可用快捷键（按单键 B 也自动存为 Ctrl+Alt+B）
         self.press(sp_btn)
-        self.key("b", ord("B"), 0x20004)
+        self.key("b", ord("B"), 0)
         self.assertEqual((sp_btn.label, cfg["auto_sprint_hotkey"], w.sprint_hotkey.combo), ("Ctrl+Alt+B",) * 3)
         # 按 Delete 清空
         self.press(sp_btn)
@@ -1016,6 +1016,9 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(w.update_badge_btn.winfo_manager(), "pack")
         self.assertIn("v9.9", w.update_badge_btn.label)
 
+        # 未先在画布 press 时直接 release（例如点击更新弹窗后松手落在主画布上）不得报 AttributeError
+        w.release(SimpleNamespace(x=10, y=10))
+
         w.open_update_dialog()
         self.assertIsNotNone(w.update_dialog)
         self.assertTrue(w.update_dialog.winfo_exists())
@@ -1023,6 +1026,22 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(w._upd_primary_btn.winfo_manager(), "pack")
         self.assertGreater(w._upd_primary_btn.winfo_reqheight(), 10)
         self.assertEqual(w._upd_primary_btn.master.master.pack_info()["side"], "bottom")
+
+        # 突发大量 dl_progress 事件与 dl_ok 一起到达时，单次 poll 应合并进度且不得饥饿终态事件
+        with TemporaryDirectory() as dl_tmp:
+            done_zip = Path(dl_tmp) / "APbetterMap-KiboOnly-v9.9-win64.zip"
+            done_zip.write_bytes(b"PK")
+            w._update_downloading = True
+            w._update_dl_seq = 7
+            for step in range(1, 201):
+                w._update_events.put(("dl_progress", step * 1000, 200_000, 1_500_000.0, 7))
+            w._update_events.put(("dl_ok", done_zip, 7))
+            w.poll_update_events()
+            self.assertFalse(w._update_downloading)
+            self.assertEqual(w._downloaded_zip, done_zip)
+            self.assertIn("下载完成", w._upd_dl_status.get())
+            w._downloaded_zip = None
+
         w._ignore_current_release()
         self.assertEqual(w.store.data["update"]["ignored_version"], "v9.9")
         self.assertFalse(w.update_badge_btn.winfo_manager())

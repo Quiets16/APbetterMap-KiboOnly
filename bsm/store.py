@@ -10,7 +10,13 @@ import shutil
 import tempfile
 
 from . import fsutil
-from .hotkey import DEFAULT_LOCATE_KEY, DEFAULT_OVERLAY_KEY, DEFAULT_SWEEP_KEY, parse_hotkey
+from .hotkey import (
+    DEFAULT_LOCATE_KEY,
+    DEFAULT_OVERLAY_KEY,
+    DEFAULT_SWEEP_KEY,
+    parse_ctrl_alt_hotkey,
+    parse_hotkey,
+)
 from .mapdata import ROOT, SIZE
 from .routes import clean_route_state, route_defaults
 
@@ -244,24 +250,33 @@ def sanitize(raw):
         if combo:
             target["hotkey"] = combo
         used = {target["hotkey"]}
-        for key in ("sweep_hotkey", "locate_hotkey", "auto_switch_hotkey", "auto_sprint_hotkey"):
-            if key in overlay:
-                raw_combo = overlay.get(key)
-                if raw_combo == "":
-                    target[key] = ""
-                else:
-                    combo = parse_hotkey(raw_combo)
-                    if combo and combo not in used:
-                        target[key] = combo
-                        used.add(combo)
-                    else:
-                        target[key] = ""
+        extra_keys = ("sweep_hotkey", "locate_hotkey", "auto_switch_hotkey", "auto_sprint_hotkey")
+        # 优先保留/迁移用户显式配置过的快捷键，再补齐缺失项的默认值，避免新默认键顶掉旧自定义键
+        for key in extra_keys:
+            if key not in overlay:
+                continue
+            raw_combo = overlay.get(key)
+            if raw_combo == "":
+                target[key] = ""
             else:
-                default_combo = target.get(key, "")
-                if default_combo and default_combo not in used:
-                    used.add(default_combo)
+                raw_parsed = parse_hotkey(raw_combo)
+                if raw_parsed and raw_parsed in used:
+                    target[key] = ""
+                    continue
+                combo = parse_ctrl_alt_hotkey(raw_combo)
+                if combo and combo not in used:
+                    target[key] = combo
+                    used.add(combo)
                 else:
                     target[key] = ""
+        for key in extra_keys:
+            if key in overlay:
+                continue
+            default_combo = target.get(key, "")
+            if default_combo and default_combo not in used:
+                used.add(default_combo)
+            else:
+                target[key] = ""
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):
         for view in ("main", "overlay"):

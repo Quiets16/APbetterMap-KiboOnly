@@ -182,16 +182,34 @@ function center(x, y) {
   cx = Math.max(0, Math.min(SIZE, x));
   cy = Math.max(0, Math.min(SIZE, y));
 }
+function locateTarget() {
+  if (state.fix && state.x != null && state.y != null) return {x:state.x, y:state.y, live:true};
+  if (state.last_x != null && state.last_y != null) return {x:state.last_x, y:state.last_y, live:false};
+  return null;
+}
+function locateZoom() {
+  return state.region === "xll" ? 1.5 : .75;
+}
 function follow(value) {
   following = value;
   $("follow").setAttribute("aria-pressed", String(value));
   if (value) {
-    center(state.fix ? state.x : SIZE / 2, state.fix ? state.y : SIZE / 2);
-    if (state.fix && zoom < .35) zoom = .55;
+    const target = locateTarget();
+    center(target ? target.x : SIZE / 2, target ? target.y : SIZE / 2);
+    if (target && zoom < locateZoom()) zoom = locateZoom();
   }
   needsDraw = true;
 }
-$("follow").onclick = () => follow(!following);
+$("follow").onclick = () => {
+  if (following) {
+    const target = locateTarget();
+    if (target && (Math.hypot(cx - target.x, cy - target.y) * zoom > 6 || zoom < locateZoom() - 1e-6)) {
+      follow(true);
+      return;
+    }
+  }
+  follow(!following);
+};
 function zoomAt(scale, oldX, oldY, x = oldX, y = oldY) {
   const next = Math.max(minZoom(), Math.min(5, zoom * scale));
   center(cx + (oldX - width / 2) / zoom - (x - width / 2) / next,
@@ -880,7 +898,24 @@ function drawPlayer(marker) {
     ctx.strokeStyle = "rgba(235,197,122," + i / trail.length + ")";
     ctx.beginPath(); ctx.moveTo(...screen(...trail[i-1])); ctx.lineTo(...screen(...end)); ctx.stroke();
   }
-  if (!marker) return;
+  if (!marker) {
+    if (state.last_x == null || state.last_y == null) return;
+    ctx.save();
+    try {
+      ctx.translate(...screen(state.last_x, state.last_y));
+      ctx.fillStyle = "rgba(250,204,21,0.28)";
+      ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowColor = "rgba(15,20,30,0.6)"; ctx.shadowBlur = 4;
+      ctx.fillStyle = "#3b2b08";
+      ctx.beginPath(); ctx.arc(0, 0, 8.5, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#facc15"; ctx.strokeStyle = "#fffbeb"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, 6.8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    } finally {
+      ctx.restore();
+    }
+    return;
+  }
   ctx.save();
   try {
     ctx.translate(...screen(marker.x, marker.y));
@@ -1000,6 +1035,16 @@ canvas.addEventListener("pointerup", event => {
   }
   tap = {x, y, now, timer:setTimeout(() => {
     tap = null;
+    const lt = !player ? locateTarget() : null;
+    let hitLast = false;
+    if (lt) {
+      const [lx, ly] = screen(lt.x, lt.y);
+      hitLast = Math.hypot(lx - x, ly - y) <= 15;
+    }
+    if (hitLast && (!nearest || zoom < locateZoom() - 1e-6)) {
+      follow(true);
+      return;
+    }
     select(nearest);
   }, DOUBLE_TAP_MS)};
 });

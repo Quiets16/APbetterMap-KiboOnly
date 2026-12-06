@@ -380,6 +380,70 @@ class WorkerTests(unittest.TestCase):
         sb_events = [payload for evt, payload in worker.drain() if evt == "star_bond_state"]
         self.assertEqual(sb_events, [True, False])
 
+    def test_catch_transient_miss_emits_pause_and_only_minimap_return_emits_clear(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, False, False, False, True]
+
+        capture = Mock(cloud=False, is_foreground=True)
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        full_frame = np.full((120, 200, 3), 180, dtype=np.uint8)
+        capture.grab.side_effect = [(roi_frame, None)] * 4
+        capture.grab_client.return_value = full_frame
+        capture.grab_mount_roi.return_value = (None, None)
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        tracker = Mock(matchable=False, region="xysg")
+        tracker.visible = False
+        vis_seq = [False, False, False, True]
+        step_seq = [
+            (None, "小地图不可见", None),
+            (None, "小地图不可见", None),
+            (None, "小地图不可见", None),
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
+        ]
+        idx_box = [0]
+
+        def fake_step(*_args):
+            i = idx_box[0]
+            idx_box[0] += 1
+            tracker.visible = vis_seq[i]
+            return step_seq[i]
+
+        tracker.step.side_effect = fake_step
+        # Frame 1: 结算页命中；Frame 2 & 3: 小地图仍不可见期间连续 2 帧失焦/非结算 -> catch_pause（非 catch_clear）；
+        # Frame 4: 回到大世界已定位 -> catch_clear 真正结束会话。
+        cf_hit = CatchFrame(True, True, prefix="异色", name="异色布鲁达", shiny=False, strong_anchor=True)
+        cf_miss = CatchFrame(False, reject_reason="no_catch_anchor")
+        times = []
+        for idx in range(4):
+            base = 1.0 + idx * 0.35
+            times.extend([base, base + 0.01, base + 0.02])
+
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "analyze_catch_frame", side_effect=[cf_hit, cf_miss, cf_miss]),
+              patch.object(app, "estimate_heading", return_value=0.0),
+              patch.object(app, "perf_counter", side_effect=times)):
+            worker.track(capture, Mock(), Mock())
+
+        catch_evts = [evt for evt, _ in worker.drain() if evt.startswith("catch_")]
+        self.assertEqual(catch_evts, ["catch_frame", "catch_pause", "catch_clear"])
+
+    def test_canvas_release_handles_uninitialized_dragged_attribute(self):
+        from bsm.canvas_view import CanvasViewMixin
+
+        class DummyView(CanvasViewMixin):
+            def __init__(self):
+                self.mode = "expanded"
+                self.drag_origin = None
+                self.current_tab = "sweep"
+
+        view = DummyView()
+        # 未经历 press() 直接触发 release() 不应抛出 AttributeError: 'dragged'
+        view.release(Mock(x=10, y=10))
+        self.assertFalse(view.dragged)
+
 
 if __name__ == "__main__":
     unittest.main()

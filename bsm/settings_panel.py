@@ -16,7 +16,13 @@ from . import capture
 from .capture import (GameWindowPreference, ancestor, cloud_page, foreground, game_title_keyword,
                       iconic, is_game_name, is_window_foreground, list_candidate_windows,
                       web_browser, window_info)
-from .hotkey import event_hotkey, hotkey_hint, uses_foreground_scope
+from .hotkey import (
+    event_ctrl_alt_hotkey,
+    event_hotkey,
+    hotkey_hint,
+    parse_ctrl_alt_hotkey,
+    uses_foreground_scope,
+)
 from .mapdata import FOG_STATE
 from .overlay import HANDLE_WIDTH, WARNING
 from .render import search_icon
@@ -129,7 +135,7 @@ class SettingsPanelMixin:
                  muted=True).pack(anchor="w")
 
         key_box = section("快捷键")
-        text_lbl(key_box, "点按钮后按下新组合（须含 Ctrl 或 Alt），Esc 取消，Delete 清空", muted=True).pack(
+        text_lbl(key_box, "点按钮后按新键，Esc 取消，Delete 清空", muted=True).pack(
             anchor="w", pady=(0, 4))
         for key, label, _required in HOTKEY_SPECS:
             k_row = tk.Frame(key_box, bg=C.FIELD)
@@ -137,7 +143,7 @@ class SettingsPanelMixin:
             tk.Label(k_row, text=label, bg=C.FIELD, fg=C.TEXT,
                      font=("Microsoft YaHei UI", 9)).pack(side="left")
             self.add_hotkey_button(k_row, key, background=C.FIELD).pack(side="right")
-        text_lbl(key_box, "Ctrl+S / Ctrl+F 等常用组合仅在游戏或本软件前台生效，不影响其他软件", muted=True).pack(
+        text_lbl(key_box, "扫图/定位/切人/冲刺按单键即存为 Ctrl+Alt+<键>（全局可用）", muted=True).pack(
             anchor="w", pady=(3, 0))
         text_lbl(key_box, variable=self.overlay_key_notice, muted=True).pack(anchor="w")
 
@@ -578,7 +584,10 @@ class SettingsPanelMixin:
         self.hotkey_capture = key
         self.overlay.capturing_hotkey = True
         buttons, notice, _ = self.hotkey_control(key)
-        notice.set("请按下新的快捷键…（Esc 取消，Delete 清空）")
+        if key == "hotkey":
+            notice.set("请按下新的快捷键（须含 Ctrl 或 Alt，Esc 取消）")
+        else:
+            notice.set("请直接按下目标键（自动保存为 Ctrl+Alt+<键>，Esc 取消，Delete 清空）")
         self.hotkey_capture_button = button or buttons[0]
         self.hotkey_capture_button.update_label("请按键…", True)
         self.hotkey_capture_button.focus_set()
@@ -610,7 +619,10 @@ class SettingsPanelMixin:
                     state |= 0x20000
                 if capture._key_state(0x10) & 0x8000:
                     state |= 0x1
-            combo = event_hotkey(event.keycode, state, keysym=getattr(event, "keysym", None))
+            if self.hotkey_capture == "hotkey":
+                combo = event_hotkey(event.keycode, state, keysym=getattr(event, "keysym", None))
+            else:
+                combo = event_ctrl_alt_hotkey(event.keycode, keysym=getattr(event, "keysym", None))
             self.apply_hotkey_combo(self.hotkey_capture, combo)
         return "break"
 
@@ -635,9 +647,18 @@ class SettingsPanelMixin:
             label = "未设置"
             logging.info("已清空快捷键: key=%s", key)
         elif combo is None:
-            notice.set("请使用 Ctrl 或 Alt 搭配字母、数字或 F1–F12")
+            if key == "hotkey":
+                notice.set("请使用 Ctrl 或 Alt 搭配字母、数字或 F1–F12")
+            else:
+                notice.set("请直接按下字母、数字或 F1–F12（将自动绑定为 Ctrl+Alt+<键>）")
             return
         else:
+            if key != "hotkey":
+                normalized = parse_ctrl_alt_hotkey(combo)
+                if normalized is None:
+                    notice.set("请直接按下字母、数字或 F1–F12（将自动绑定为 Ctrl+Alt+<键>）")
+                    return
+                combo = normalized
             self.hotkey_capture = None
             self.hotkey_capture_button = None
             self.overlay.capturing_hotkey = False
@@ -748,6 +769,8 @@ class SettingsPanelMixin:
 
         if self.mode == "compact" and not self.overlay.minimized:
             self.overlay.sync_compact_geometry(now, self.overlay_snapshot)
+            visible_to_cap = not self.overlay.settings["exclude_capture"] or self.overlay.affinity_error
+            self.worker.overlay_rect = self.overlay.rect if visible_to_cap else None
             handle_w = (self.overlay.handle.rect[2] if self.overlay.handle.rect
                         else round(HANDLE_WIDTH * widgets.SCALE))
             loc_text = self._hud_loc_text()
@@ -762,6 +785,8 @@ class SettingsPanelMixin:
                           self.has_admin_auto_warning())
             if chrome_key != self.hud_chrome_key:
                 self.request_draw()
+        else:
+            self.worker.overlay_rect = None
 
         if self.startup_hotkey_pending:
             self.startup_hotkey_pending = False

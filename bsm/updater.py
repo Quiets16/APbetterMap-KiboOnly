@@ -121,7 +121,7 @@ def _clean_zip_entry(name):
     return parts
 
 
-def validate_update_zip(zip_path, exe_name=DEFAULT_EXE_NAME):
+def validate_update_zip(zip_path, exe_name=DEFAULT_EXE_NAME, *, verify_crc=False):
     """校验下载的更新压缩包完整性与目录布局，返回需要剥离的单层顶层目录前缀（如 'APbetterMap-KiboOnly' 或 ''）。"""
     path = Path(zip_path)
     if not path.is_file():
@@ -138,6 +138,10 @@ def validate_update_zip(zip_path, exe_name=DEFAULT_EXE_NAME):
                     file_parts.append(parts)
             if not file_parts:
                 raise UpdateError("更新压缩包中没有有效文件")
+            if verify_crc:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise UpdateError(f"更新压缩包内容损坏 ({bad})，请重新下载")
     except zipfile.BadZipFile as error:
         raise UpdateError("更新压缩包已损坏，请重新下载") from error
 
@@ -152,37 +156,109 @@ def validate_update_zip(zip_path, exe_name=DEFAULT_EXE_NAME):
     raise UpdateError(f"更新压缩包内未找到主程序 {exe_name}")
 
 
-def download_release_zip(release, target_dir, *, progress_cb=None, cancel_event=None, downloader=None):
-    """下载并校验发布压缩包，返回最终保存路径。"""
+def release_zip_filename(release):
+    """生成发布压缩包在本地 updates/ 目录下的安全文件名。"""
+    safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", release.asset_name or f"APbetterMap-KiboOnly-{release.tag}.zip")
+    if not safe_name.lower().endswith(".zip"):
+        safe_name += ".zip"
+    return safe_name
+
+
+def _cleanup_stale_partials(target_dir, keep_part_name):
+    keep_meta = f"{keep_part_name}.meta"
+    try:
+        for entry in Path(target_dir).iterdir():
+            name = entry.name
+            if not entry.is_file():
+                continue
+            if name.endswith(".tmp") or (
+                (name.endswith(".part") or name.endswith(".part.meta"))
+                and name not in (keep_part_name, keep_meta)
+            ):
+                fsutil.discard(entry)
+    except OSError:
+        pass
+
+
+def download_release_zip(
+    release,
+    target_dir,
+    *,
+    progress_cb=None,
+    cancel_event=None,
+    downloader=None,
+    status_cb=None,
+):
+    """下载并校验发布压缩包，支持跨重试断点续传与已校验本地包复用，返回最终保存路径。"""
     if not release.download_url:
         raise UpdateError("该版本未提供可直接下载的压缩包，请前往发布页手动下载")
     target_dir = Path(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", release.asset_name or f"APbetterMap-KiboOnly-{release.tag}.zip")
-    if not safe_name.lower().endswith(".zip"):
-        safe_name += ".zip"
+    safe_name = release_zip_filename(release)
     final_path = target_dir / safe_name
-    tmp_path = target_dir / f"{safe_name}.{os.getpid()}.tmp"
+    part_path = target_dir / f"{safe_name}.part"
+    meta_path = target_dir / f"{safe_name}.part.meta"
+    _cleanup_stale_partials(target_dir, part_path.name)
+
+    if downloader is None and final_path.is_file():
+        try:
+            existing_size = final_path.stat().st_size
+            size_ok = (not release.asset_size) or (existing_size == int(release.asset_size))
+            if size_ok:
+                if status_cb is not None:
+                    status_cb("检测到本地已下载更新包，正在校验…")
+                validate_update_zip(final_path, verify_crc=True)
+                if progress_cb is not None:
+                    progress_cb(existing_size, existing_size)
+                logging.info("复用已校验的本地更新包: %s (%d bytes)", final_path, existing_size)
+                return final_path
+        except (UpdateError, OSError):
+            fsutil.discard(final_path)
+
     logging.info("开始下载更新包: %s -> %s", release.download_url, final_path)
     try:
         if downloader is not None:
             downloader(
-                release.download_url, tmp_path,
+                release.download_url, part_path,
                 progress_cb=progress_cb, cancel_event=cancel_event,
             )
         else:
             http_download_file(
-                release.download_url, tmp_path,
-                progress_cb=progress_cb, cancel_event=cancel_event,
+                release.download_url,
+                part_path,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                expected_size=release.asset_size or None,
+                status_cb=status_cb,
             )
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelled("用户取消下载")
-        validate_update_zip(tmp_path)
-        fsutil.replace(tmp_path, final_path)
+        if downloader is None and release.asset_size and part_path.is_file():
+            got_size = part_path.stat().st_size
+            if got_size != int(release.asset_size):
+                raise UpdateError(f"更新压缩包大小不完整 ({got_size}/{release.asset_size})，请重新下载")
+        if status_cb is not None:
+            status_cb("下载完成，正在校验压缩包完整性…")
+        validate_update_zip(part_path, verify_crc=True)
+        fsutil.replace(part_path, final_path)
+        fsutil.discard(meta_path)
         logging.info("更新包下载并校验完成: %s (%d bytes)", final_path, final_path.stat().st_size)
         return final_path
+    except UpdateError:
+        fsutil.discard(part_path)
+        fsutil.discard(meta_path)
+        raise
     except Exception:
-        fsutil.discard(tmp_path)
+        # 仅在存在有效断点元数据时保留 .part 以供下次续传，否则清理空/残留临时文件
+        keep_partial = (
+            downloader is None
+            and meta_path.is_file()
+            and part_path.is_file()
+            and part_path.stat().st_size > 0
+        )
+        if not keep_partial:
+            fsutil.discard(part_path)
+            fsutil.discard(meta_path)
         raise
 
 
@@ -220,12 +296,45 @@ def _ps_quote(value):
 def build_overwrite_script(staging_dir, app_root, current_pid, exe_name=DEFAULT_EXE_NAME):
     """生成用于等待主进程退出、保留用户数据安全覆盖并重启新版的 PowerShell 5.1 脚本。"""
     protected_list = ", ".join(_ps_quote(name) for name in PROTECTED_TOP_ENTRIES)
+    resolved_staging = Path(staging_dir).resolve()
+    resolved_root = Path(app_root).resolve()
+    log_path = resolved_staging.parent / "apply_update.log"
     return f"""$ErrorActionPreference = 'Stop'
 $targetPid = {int(current_pid)}
-$staging = {_ps_quote(Path(staging_dir).resolve())}
-$appRoot = {_ps_quote(Path(app_root).resolve())}
+$staging = {_ps_quote(resolved_staging)}
+$appRoot = {_ps_quote(resolved_root)}
 $exeName = {_ps_quote(exe_name)}
+$logFile = {_ps_quote(log_path)}
 $protected = @({protected_list})
+
+function Write-UpdLog([string]$msg) {{
+    try {{
+        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
+        Add-Content -LiteralPath $logFile -Value "[$ts] $msg" -Encoding UTF8
+    }} catch {{}}
+}}
+
+function Invoke-WithRetry([scriptblock]$action, [int]$maxTries = 15, [int]$delayMs = 300) {{
+    for ($try = 0; $try -lt $maxTries; $try++) {{
+        try {{
+            & $action
+            return
+        }} catch {{
+            if ($try -eq ($maxTries - 1)) {{ throw }}
+            Start-Sleep -Milliseconds $delayMs
+        }}
+    }}
+}}
+
+function Copy-FileWithRetry([string]$src, [string]$dst) {{
+    $parent = Split-Path -Parent $dst
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {{
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }}
+    Invoke-WithRetry {{ Copy-Item -LiteralPath $src -Destination $dst -Force }}
+}}
+
+Write-UpdLog "开始执行覆盖更新: pid=$targetPid staging=$staging appRoot=$appRoot"
 
 for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
@@ -239,29 +348,53 @@ $bakInternal = Join-Path $appRoot '_internal.old'
 $swappedInternal = $false
 
 try {{
-    if (Test-Path $newInternal) {{
-        if (Test-Path $bakInternal) {{ Remove-Item -LiteralPath $bakInternal -Recurse -Force }}
-        if (Test-Path $curInternal) {{ Move-Item -LiteralPath $curInternal -Destination $bakInternal -Force }}
-        Move-Item -LiteralPath $newInternal -Destination $curInternal -Force
+    if (Test-Path -LiteralPath $newInternal) {{
+        if (Test-Path -LiteralPath $bakInternal) {{
+            Invoke-WithRetry {{ Remove-Item -LiteralPath $bakInternal -Recurse -Force }}
+        }}
+        if (Test-Path -LiteralPath $curInternal) {{
+            Invoke-WithRetry {{ Move-Item -LiteralPath $curInternal -Destination $bakInternal -Force }}
+        }}
+        Invoke-WithRetry {{ Move-Item -LiteralPath $newInternal -Destination $curInternal -Force }}
         $swappedInternal = $true
+        Write-UpdLog "已原子替换 _internal 目录"
     }}
     Get-ChildItem -LiteralPath $staging -Force | ForEach-Object {{
         if ($_.Name -eq '_internal' -or $protected -contains $_.Name) {{ return }}
-        $dest = Join-Path $appRoot $_.Name
-        Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
+        if ($_.PSIsContainer) {{
+            $baseDir = $_.FullName
+            $destDir = Join-Path $appRoot $_.Name
+            if (-not (Test-Path -LiteralPath $destDir)) {{
+                New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+            }}
+            Get-ChildItem -LiteralPath $baseDir -Recurse -File -Force | ForEach-Object {{
+                $rel = $_.FullName.Substring($baseDir.Length).TrimStart('\\', '/')
+                Copy-FileWithRetry $_.FullName (Join-Path $destDir $rel)
+            }}
+        }} else {{
+            Copy-FileWithRetry $_.FullName (Join-Path $appRoot $_.Name)
+        }}
     }}
-    if (Test-Path $bakInternal) {{ Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $bakInternal) {{
+        Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    Write-UpdLog "文件覆盖完成"
 }} catch {{
-    if ($swappedInternal -and (Test-Path $bakInternal)) {{
-        if (Test-Path $curInternal) {{ Remove-Item -LiteralPath $curInternal -Recurse -Force -ErrorAction SilentlyContinue }}
-        Move-Item -LiteralPath $bakInternal -Destination $curInternal -Force -ErrorAction SilentlyContinue
+    Write-UpdLog "覆盖失败，准备回滚: $($_.Exception.Message)"
+    if ($swappedInternal -and (Test-Path -LiteralPath $bakInternal)) {{
+        if (Test-Path -LiteralPath $curInternal) {{
+            Remove-Item -LiteralPath $curInternal -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+        Invoke-WithRetry {{ Move-Item -LiteralPath $bakInternal -Destination $curInternal -Force }} 6 300
+        Write-UpdLog "已回滚 _internal 目录"
     }}
     exit 1
 }}
 
 Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
 $exePath = Join-Path $appRoot $exeName
-if (Test-Path $exePath) {{
+if (Test-Path -LiteralPath $exePath) {{
+    Write-UpdLog "重启新版主程序: $exePath"
     Start-Process -FilePath $exePath -ArgumentList '--wait-single' -WorkingDirectory $appRoot
 }}
 Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
@@ -287,9 +420,9 @@ def launch_overwrite_updater(zip_path, app_root, current_pid=None, *,
         build_overwrite_script(staging, root, pid, exe_name=exe_name),
         encoding="utf-8-sig",
     )
+    # 不可与 DETACHED_PROCESS 同时使用：Windows 11 下 DETACHED_PROCESS 会导致 powershell.exe 静默退出不执行脚本
     flags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
     subprocess.Popen(
@@ -298,6 +431,9 @@ def launch_overwrite_updater(zip_path, app_root, current_pid=None, *,
             "-WindowStyle", "Hidden", "-File", str(script_path),
         ],
         cwd=str(updates_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=flags,
         close_fds=True,
     )

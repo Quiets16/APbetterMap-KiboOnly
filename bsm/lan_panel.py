@@ -282,9 +282,13 @@ class LanPanelMixin:
             self.lan_sweep_dirty = False
         if now - self.lan_published >= .2:
             fix = self.fix
+            last = getattr(self, "last_located_fix", None)
+            same_last = last is not None and last[0] == self.region
             mstate = getattr(self, "mount_state", None)
             state = dict(region=self.region, region_name=REGIONS[self.region],
                          x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
+                         last_x=float(last[1]) if same_last else None,
+                         last_y=float(last[2]) if same_last else None,
                          heading=float(self.heading) if self.heading is not None else None,
                          score=float(fix.score) if fix else None, state=self.chip.text,
                          fix=fix is not None, trail=[(float(x), float(y)) for x, y in self.trail],

@@ -18,9 +18,7 @@ TRAIL_COLORS = ("#5B4A35", "#7D6440", "#A2814B", "#C9A15A", "#EBC57A")
 class CanvasViewMixin:
     """主地图画布视口、缩放/拖拽/悬停交互、比例尺、HUD 覆层与点位轨迹渲染。"""
 
-    def view_zoom(self):
-        if self.mode == "compact":
-            return self.overlay.settings["zoom"]
+    def _expanded_view_zoom(self):
         if self.preview_zoom is not None:
             return self.preview_zoom
         if self.fix is None:
@@ -29,6 +27,11 @@ class CanvasViewMixin:
             span = max(w, h) if self.store.data.get("collapsed") else min(w, h)
             return span / SIZE
         return self.zoom
+
+    def view_zoom(self):
+        if self.mode == "compact":
+            return self.overlay.settings["zoom"]
+        return self._expanded_view_zoom()
 
     def view_center(self):
         if self.mode == "compact":
@@ -140,17 +143,38 @@ class CanvasViewMixin:
             self.hide_tooltip()
         self.request_draw()
 
+    def _marker_hit(self, event, item, radius=12):
+        if item is None or self.mode != "expanded":
+            return False
+        c = getattr(self, "canvas", None)
+        if c is None or c.itemcget(item, "state") != "normal":
+            return False
+        coords = c.coords(item)
+        if len(coords) < 2:
+            return False
+        hit_r = max(radius, round(radius * widgets.SCALE))
+        return math.hypot(event.x - coords[0], event.y - coords[1]) <= hit_r
+
     def release(self, event):
         if self.mode != "expanded":
             self.drag_origin = None
+            self.dragged = False
             return
-        was_dragged = bool(self.dragged)
+        was_dragged = bool(getattr(self, "dragged", False))
         if self.drag_origin is not None and not was_dragged:
             point = self.hit(event)
-            if point:
-                self.ensure_sidebar()
-            self.select_point(point)
+            hit_last = self._marker_hit(event, getattr(self, "last_player", None))
+            hit_live = self._marker_hit(event, getattr(self, "player", None), radius=14)
+            locate_z = self._locate_zoom() if hasattr(self, "_locate_zoom") else 0.75
+            zoomed_out = self.view_zoom() < locate_z - 1e-6
+            if (hit_last or hit_live) and (point is None or zoomed_out):
+                self.recenter()
+            else:
+                if point:
+                    self.ensure_sidebar()
+                self.select_point(point)
         self.drag_origin = None
+        self.dragged = False
         if was_dragged and self.current_tab == "sweep":
             self.refresh_sweep_list()
 
@@ -186,10 +210,18 @@ class CanvasViewMixin:
             tip = f"特殊奇波{(' · ' + stamp) if stamp else ''}（{mode_text}）· 右键移除"
         else:
             point = self.hit(event)
-            if not point:
+            hit_last = self._marker_hit(event, getattr(self, "last_player", None))
+            locate_z = self._locate_zoom() if hasattr(self, "_locate_zoom") else 0.75
+            zoomed_out = self.view_zoom() < locate_z - 1e-6
+            if hit_last and (point is None or zoomed_out):
+                tip = "上次定位位置 · 点击放大定位"
+            elif point:
+                tip = point.name
+            elif self._marker_hit(event, getattr(self, "player", None), radius=14) and zoomed_out:
+                tip = "当前位置 · 点击放大定位"
+            else:
                 self.hide_tooltip()
                 return
-            tip = point.name
         c = self.canvas
         c.itemconfigure(self.tooltip, text=tip, state="normal")
         c.coords(self.tooltip, event.x + 14, event.y - 26)
@@ -564,8 +596,19 @@ class CanvasViewMixin:
             c.itemconfigure(self.player, image=self.player_photos[step], state="normal")
             c.coords(self.player, x, y)
             c.tag_raise(self.player)
+            if hasattr(self, "last_player"):
+                c.itemconfigure(self.last_player, state="hidden")
         else:
             c.itemconfigure(self.player, state="hidden")
+            if hasattr(self, "last_player"):
+                last = getattr(self, "last_located_fix", None)
+                if last is not None and last[0] == self.region:
+                    lx, ly = screen(last[1], last[2])
+                    c.itemconfigure(self.last_player, image=self.last_located_image(), state="normal")
+                    c.coords(self.last_player, lx, ly)
+                    c.tag_raise(self.last_player)
+                else:
+                    c.itemconfigure(self.last_player, state="hidden")
         if self.mode == "expanded":
             c.tag_raise("scale")
             if c.itemcget(self.tooltip, "state") == "normal":

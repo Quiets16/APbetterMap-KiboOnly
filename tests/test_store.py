@@ -12,8 +12,8 @@ class StoreTests(unittest.TestCase):
     def test_overlay_settings(self):
         self.assertEqual(sanitize({})["overlay"], overlay_defaults())
         self.assertEqual(overlay_defaults()["hotkey"], "Ctrl+M")
-        self.assertEqual(overlay_defaults()["sweep_hotkey"], "Ctrl+S")
-        self.assertEqual(overlay_defaults()["locate_hotkey"], "Ctrl+F")
+        self.assertEqual(overlay_defaults()["sweep_hotkey"], "Ctrl+Alt+S")
+        self.assertEqual(overlay_defaults()["locate_hotkey"], "Ctrl+Alt+F")
         self.assertEqual(overlay_defaults()["auto_switch_hotkey"], "")
         self.assertEqual(overlay_defaults()["auto_sprint_hotkey"], "")
         self.assertEqual(sanitize({})["update"], {"ignored_version": ""})
@@ -38,19 +38,25 @@ class StoreTests(unittest.TestCase):
             "w": 160, "h": 600, "desktop_x": 120, "desktop_y": 240,
             "opacity": 1.0, "zoom": .5, "hotkey_footer": True,
             "expanded_topmost": False, "hotkey": "Ctrl+Alt+Q",
-            "sweep_hotkey": "Ctrl+S", "locate_hotkey": "Ctrl+F",
-            "auto_switch_hotkey": "Ctrl+1", "auto_sprint_hotkey": ""})
+            "sweep_hotkey": "Ctrl+Alt+S", "locate_hotkey": "Ctrl+Alt+F",
+            "auto_switch_hotkey": "Ctrl+Alt+1", "auto_sprint_hotkey": ""})
         self.assertEqual(sanitize({"overlay": {"hotkey": "ß", "opacity": .1, "w": False}})["overlay"],
                          {**overlay_defaults(), "opacity": .3})
+        # 旧版 user.json 中的 Ctrl+S / Ctrl+F 自动迁移升级为 Ctrl+Alt+S / Ctrl+Alt+F
+        migrated = sanitize({"overlay": {"hotkey": "Ctrl+M", "sweep_hotkey": "Ctrl+S", "locate_hotkey": "Ctrl+F"}})
+        self.assertEqual(migrated["overlay"]["hotkey"], "Ctrl+M")
+        self.assertEqual(migrated["overlay"]["sweep_hotkey"], "Ctrl+Alt+S")
+        self.assertEqual(migrated["overlay"]["locate_hotkey"], "Ctrl+Alt+F")
         # 显式清空 sweep_hotkey / locate_hotkey 应保留空字符串，不回弹为默认值
         cleared = sanitize({"overlay": {"sweep_hotkey": "", "locate_hotkey": ""},
                             "update": {"ignored_version": " v1.4 "}})
         self.assertEqual(cleared["overlay"]["sweep_hotkey"], "")
         self.assertEqual(cleared["overlay"]["locate_hotkey"], "")
         self.assertEqual(cleared["update"]["ignored_version"], "v1.4")
-        # 原先的 Ctrl+Alt+S 现在允许合法读取或自定义
-        self.assertEqual(sanitize({"overlay": {"auto_switch_hotkey": "Ctrl+Alt+S"}})["overlay"]["auto_switch_hotkey"],
-                         "Ctrl+Alt+S")
+        # 显式自定义的 auto_switch_hotkey 若与缺失项的默认 sweep_hotkey 撞键，应保留用户显式配置
+        explicit = sanitize({"overlay": {"auto_switch_hotkey": "Ctrl+Alt+S"}})["overlay"]
+        self.assertEqual(explicit["auto_switch_hotkey"], "Ctrl+Alt+S")
+        self.assertEqual(explicit["sweep_hotkey"], "")
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

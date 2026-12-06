@@ -6,10 +6,22 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from bsm.mapdata import MapData
-from bsm.render import METERS_PER_PIXEL, scale_length, viewport_image
+from bsm.render import METERS_PER_PIXEL, last_located_marker, scale_length, viewport_image
 
 
 class RenderTests(unittest.TestCase):
+    def test_last_located_marker_yellow_core_and_size(self):
+        img = last_located_marker(48)
+        self.assertEqual(img.size, (48, 48))
+        self.assertEqual(img.mode, "RGBA")
+        r, g, b, a = img.getpixel((24, 24))
+        self.assertEqual(a, 255)
+        self.assertGreater(r, 230)
+        self.assertGreater(g, 190)
+        self.assertLess(b, 60)
+        self.assertEqual(img.getpixel((0, 0))[3], 0)
+        self.assertEqual(last_located_marker(72).size, (72, 72))
+
     def test_native_zoom_threshold(self):
         native = Mock(side_effect=lambda x1, y1, x2, y2: np.zeros((y2-y1, x2-x1, 3), np.uint8))
         data = SimpleNamespace(display={2: np.zeros((96, 96, 3), np.uint8)}, original_crop=native)
